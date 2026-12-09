@@ -1,0 +1,541 @@
+//! DLNA is an alternate output of this desktop's queue, not a second player.
+use super::*;
+use limusic_dlna::{Mp3Relay, Renderer};
+use std::net::Ipv4Addr;
+use std::sync::atomic::AtomicI64;
+
+pub(super) struct Output {
+    active: AtomicBool,
+    volume: AtomicI64,
+    session: Mutex<Session>,
+    devices: Mutex<Vec<Renderer>>,
+    scan: Mutex<()>,
+    switch: Mutex<()>,
+}
+
+impl Default for Output {
+    fn default() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            volume: AtomicI64::new(50),
+            session: Mutex::new(Session::default()),
+            devices: Mutex::new(Vec::new()),
+            scan: Mutex::new(()),
+            switch: Mutex::new(()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Session {
+    renderer: Option<Renderer>,
+    track: Option<Track>,
+}
+
+struct Track {
+    relay: Mp3Relay,
+    generation: u64,
+    duration: f64,
+    position: f64,
+    playing: bool,
+    seen_playing: bool,
+    failures: u8,
+}
+
+impl Session {
+    // Do not stop a different controller's stream. Always release our relay, even if a speaker
+    // has disappeared or rejects Stop, so a failed handover cannot leave the HTTP listener alive.
+    async fn stop_owned(&mut self) -> anyhow::Result<()> {
+        let Some(track) = self.track.take() else { return Ok(()) };
+        let result = if let Some(renderer) = &self.renderer {
+            match renderer.current_uri().await {
+                Ok(uri) if uri == track.relay.url() => renderer.stop().await,
+                Ok(_) => Ok(()),
+                Err(error) => Err(error),
+            }
+        } else { Ok(()) };
+        track.relay.shutdown().await;
+        result
+    }
+}
+
+const MANUAL: &str = "dlna_manual_locations";
+const MAX_MP3: u64 = 128 * 1024 * 1024;
+
+fn port(name: &str, default: u16) -> Result<u16, String> {
+    match std::env::var(name) {
+        Ok(value) => value.parse().map_err(|_| format!("Invalid {name}")),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(_) => Err(format!("Invalid {name}")),
+    }
+}
+
+fn seconds(value: &str) -> Option<f64> {
+    let parts: Vec<&str> = value.trim().split(':').collect();
+    if parts.len() != 3 { return None; }
+    let h = parts[0].parse::<u64>().ok()?;
+    let m = parts[1].parse::<u64>().ok()?;
+    let s = parts[2].parse::<f64>().ok()?;
+    if m >= 60 || !(0.0..60.0).contains(&s) { return None; }
+    Some(h as f64 * 3600.0 + m as f64 * 60.0 + s)
+}
+
+fn ended(playing_seen: bool, previous: f64, duration: f64) -> bool {
+    playing_seen && duration > 0.0 && previous > 0.0 && previous + 3.0 >= duration
+}
+
+impl AppState {
+    pub(crate) fn dlna_active(&self) -> bool {
+        self.dlna.active.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn dlna_selected(&self) -> Option<Renderer> {
+        self.dlna.session.lock().await.renderer.clone()
+    }
+
+    pub(crate) fn output_volume(&self) -> i64 {
+        if self.dlna_active() { self.dlna.volume.load(Ordering::Relaxed) } else { self.player.volume() }
+    }
+
+    pub(crate) async fn set_output_volume(&self, volume: i64) -> Result<(), String> {
+        let volume = volume.clamp(0, 100);
+        let session = self.dlna.session.lock().await;
+        if let Some(renderer) = &session.renderer {
+            renderer.set_volume(volume as u8).await.map_err(|e| e.to_string())?;
+            self.dlna.volume.store(volume, Ordering::Relaxed);
+            Ok(())
+        } else {
+            self.player.set_volume(volume).map_err(|e| e.to_string())
+        }
+    }
+
+    pub(crate) async fn dlna_discover(&self) -> Result<Vec<Renderer>, String> {
+        let _scan = self.dlna.scan.lock().await;
+        let interface = match std::env::var("LIMUSIC_DLNA_INTERFACE") {
+            Ok(ip) => Some(ip.parse::<Ipv4Addr>().map_err(|_| "Invalid LIMUSIC_DLNA_INTERFACE")?),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => return Err("Invalid LIMUSIC_DLNA_INTERFACE".into()),
+        };
+        let reply_port = port("LIMUSIC_DLNA_SSDP_PORT", 1901)?;
+        let result = limusic_dlna::discover_with_options(interface, reply_port, false).await;
+        let mut devices = match &result { Ok(v) => v.clone(), Err(_) => Vec::new() };
+        let locations: Vec<String> = self.db.get_setting(MANUAL)
+            .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let mut tasks = tokio::task::JoinSet::new();
+        for url in locations.into_iter().take(16) {
+            tasks.spawn(async move { limusic_dlna::renderer_at(&url).await });
+        }
+        while let Some(task) = tasks.join_next().await {
+            if let Ok(Ok(device)) = task {
+                if !devices.iter().any(|d| d.udn == device.udn) { devices.push(device); }
+            }
+        }
+        devices.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        *self.dlna.devices.lock().await = devices.clone();
+        if devices.is_empty() {
+            if let Err(e) = result { return Err(format!("DLNA discovery: {e}")); }
+        }
+        // Group names are advertised by the leader, not manufactured by this app.
+        let mut session = self.dlna.session.lock().await;
+        if let Some(current) = session.renderer.as_mut() {
+            if let Some(updated) = devices.iter().find(|d| d.udn == current.udn && d.address == current.address) {
+                current.name = updated.name.clone();
+                let _ = self.app.emit("dlna-output", Some(current.clone()));
+            }
+        }
+        Ok(devices)
+    }
+
+    pub(crate) async fn dlna_add_renderer(&self, location: &str) -> Result<Renderer, String> {
+        let _scan = self.dlna.scan.lock().await;
+        let device = limusic_dlna::renderer_at(location).await.map_err(|e| e.to_string())?;
+        let mut urls: Vec<String> = self.db.get_setting(MANUAL)
+            .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        if !urls.iter().any(|u| u == location) {
+            if urls.len() >= 16 { return Err("At most 16 manual renderer URLs are supported".into()); }
+            urls.push(location.to_owned());
+            self.db.set_setting(MANUAL, &serde_json::to_string(&urls).map_err(|e| e.to_string())?);
+        }
+        let mut devices = self.dlna.devices.lock().await;
+        devices.retain(|d| d.udn != device.udn);
+        devices.push(device.clone());
+        Ok(device)
+    }
+
+    /// The device picker hands over the queue, not its contents. A paused queue stays paused.
+    /// No new local audio starts unless the old relay has been released.
+    pub(crate) async fn dlna_select(self: &Arc<Self>, udn: Option<&str>, resume: bool) -> Result<(), String> {
+        let _switch = self.dlna.switch.lock().await;
+        let target = match udn {
+            Some(id) => {
+                if self.showing_remote() || self.lt.in_room().await {
+                    return Err("Select This computer and leave shared listening first".into());
+                }
+                let (speed, semitones, reverb) = self.player.playback_params();
+                if speed != 1.0 || semitones != 0 || reverb.enabled || self.karaoke_active() {
+                    return Err("Turn off tempo, pitch, reverb and karaoke effects before selecting a speaker".into());
+                }
+                Some(self.dlna.devices.lock().await.iter().find(|d| d.udn == id)
+                    .cloned().ok_or("Speaker not found; refresh devices")?)
+            }
+            None => None,
+        };
+        if self.dlna_selected().await.as_ref().map(|r| r.udn.as_str()) == udn { return Ok(()); }
+        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let guard = self.reload_mutex.lock().await;
+        if self.generation.load(Ordering::SeqCst) != gen { return Err("Playback selection superseded".into()); }
+        let position = self.current_position();
+        let was_playing = self.is_playing.load(Ordering::Relaxed);
+        let mut session = self.dlna.session.lock().await;
+        if let Err(error) = session.stop_owned().await {
+            self.dlna_play_state(false);
+            return Err(format!("Could not stop speaker: {error}. Audio relay closed; select the output again."));
+        }
+        if target.is_some() {
+            self.dlna.active.store(true, Ordering::SeqCst);
+            if let Err(error) = self.player.stop() {
+                self.dlna.active.store(session.renderer.is_some(), Ordering::SeqCst);
+                return Err(error.to_string());
+            }
+        }
+        session.renderer = target;
+        self.dlna.active.store(session.renderer.is_some(), Ordering::SeqCst);
+        if let Some(renderer) = &session.renderer {
+            if let Ok(volume) = renderer.volume().await {
+                self.dlna.volume.store(volume as i64, Ordering::Relaxed);
+            }
+        }
+        let _ = self.app.emit("dlna-output", session.renderer.clone());
+        let _ = self.app.emit("volume", self.output_volume());
+        drop(session);
+        self.dlna_play_state(false);
+        self.queue.lock().await.forget_lookahead();
+        if let Some(item) = self.current_item().await {
+            *self.pending_seek.lock().unwrap() = Some((item.video_id, position.max(0.0)));
+        }
+        drop(guard);
+        if resume && was_playing && self.generation.load(Ordering::SeqCst) == gen {
+            if self.start_current(gen).await {
+                self.prime_lookahead(gen).await;
+            } else {
+                return Err("Playback could not be transferred. Select an output or press Play to retry.".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn dlna_play_state(&self, playing: bool) {
+        self.media_set_playing(playing);
+        self.emit_own("playback-state", if playing { "playing" } else { "paused" });
+        crate::tray::set_playing(&self.app, playing);
+        if !playing { self.flush_position(); }
+    }
+
+    pub(crate) async fn dlna_before_load(&self, gen: u64) -> bool {
+        let mut session = self.dlna.session.lock().await;
+        if self.generation.load(Ordering::SeqCst) != gen { return false; }
+        let result = session.stop_owned().await;
+        self.dlna_play_state(false);
+        if let Err(error) = result {
+            self.emit_error("", &format!("DLNA stop: {error}"));
+            return false;
+        }
+        true
+    }
+
+    async fn prepare_mp3(&self, data: &PlaybackData, gen: u64) -> anyhow::Result<(tempfile::TempDir, f64)> {
+        anyhow::ensure!(!data.live && !player::is_hls(&data.stream_url), "Live/HLS audio is not supported on DLNA");
+        let dir = tempfile::Builder::new().prefix("limusic-dlna-").tempdir()?;
+        let path = dir.path().join("track.mp3");
+        let (input, protocols) = if let Some(path) = crate::local::song_path(&data.video_id) {
+            (std::path::Path::new(path).canonicalize()?.to_string_lossy().into_owned(), "file")
+        } else {
+            // The existing proxy keeps cookies/headers and signed YouTube URLs inside Limusic.
+            // Never hand them to a renderer, external executable or log.
+            let url = crate::audioproxy::register(&data.stream_url, &data.headers)
+                .ok_or_else(|| anyhow::anyhow!("The local audio proxy is unavailable for this track"))?;
+            (url, "http,tcp")
+        };
+        let mut command = tokio::process::Command::new("ffmpeg");
+        command.kill_on_drop(true).stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        for key in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
+            command.env_remove(key);
+        }
+        command.env("NO_PROXY", "127.0.0.1").env("no_proxy", "127.0.0.1");
+        command.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", protocols, "-i"])
+            .arg(input).args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1",
+                "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+                "-id3v2_version", "0", "-write_xing", "0", "-fs", "134217728", "-f", "mp3"])
+            .arg(&path);
+        let mut child = command.spawn().map_err(|e| anyhow::anyhow!("Could not start system ffmpeg: {e}"))?;
+        let status = tokio::time::timeout(Duration::from_secs(180), async {
+            loop {
+                if self.generation.load(Ordering::SeqCst) != gen { anyhow::bail!("Playback superseded"); }
+                if let Some(status) = child.try_wait()? { return Ok::<_, anyhow::Error>(status); }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await??;
+        anyhow::ensure!(status.success(), "FFmpeg MP3 conversion failed");
+        let size = std::fs::metadata(&path)?.len();
+        anyhow::ensure!(size > 0 && size < MAX_MP3, "Converted MP3 is empty or too large");
+        // CBR MP3 without tags or Xing headers: duration is byte count / 192 kbit/s.
+        Ok((dir, size as f64 / 24_000.0))
+    }
+
+    pub(super) async fn dlna_start_current(self: &Arc<Self>, gen: u64, item: &mut SongItem, data: &PlaybackData, seek: Option<f64>) -> bool {
+        let result = self.dlna_load(gen, data, seek).await;
+        let (position, duration) = match result {
+            Ok(value) => value,
+            Err(error) => {
+                if self.generation.load(Ordering::SeqCst) == gen {
+                    self.dlna_play_state(false);
+                    self.emit_error(&item.video_id, &format!("DLNA: {error}"));
+                }
+                return false;
+            }
+        };
+        if self.generation.load(Ordering::SeqCst) != gen { return false; }
+        backfill_metadata(item, data.duration.as_deref(), data.artists.as_deref(), data.is_video, data.is_episode);
+        // This output is audio only; don't attach a video surface or start karaoke jobs.
+        item.is_video = false;
+        {
+            let mut q = self.queue.lock().await;
+            if self.generation.load(Ordering::SeqCst) != gen { return false; }
+            q.forget_lookahead();
+            q.current_client = Some(data.stream_client.clone());
+            q.current_loudness_db = None;
+            q.current_is_karaoke = false;
+            q.current_karaoke_model = None;
+            q.karaoke_cur = None;
+            q.karaoke_next = None;
+            q.karaoke_next2 = None;
+            q.playback_ping = data.playback_ping.clone();
+            q.live = false;
+            q.duration = duration;
+            let cur = q.current;
+            if let Some(qi) = q.items.get_mut(cur) {
+                if qi.video_id == item.video_id {
+                    backfill_metadata(qi, data.duration.as_deref(), data.artists.as_deref(), data.is_video, data.is_episode);
+                }
+            }
+            self.new_play(&mut q);
+        }
+        self.latest_position.store(position.to_bits(), Ordering::SeqCst);
+        self.emit_now_playing(item, &data.stream_client, false);
+        self.on_duration(duration).await;
+        self.emit_own("duration", serde_json::json!({"duration": duration}));
+        self.emit_own("position", serde_json::json!({"position": position}));
+        self.dlna_play_state(true);
+        self.lt_broadcast_current_track((position * 1000.0) as i64, true).await;
+        self.refresh_from_next(&item.video_id, gen);
+        self.emit_queue().await;
+        self.persist_queue().await;
+        let me = self.clone();
+        tauri::async_runtime::spawn(async move {
+            me.extend_queue_radio(gen).await;
+            me.top_up_suggestions().await;
+        });
+        true
+    }
+
+    async fn dlna_load(&self, gen: u64, data: &PlaybackData, seek: Option<f64>) -> anyhow::Result<(f64, f64)> {
+        let (dir, duration) = self.prepare_mp3(data, gen).await?;
+        anyhow::ensure!(self.generation.load(Ordering::SeqCst) == gen, "Playback superseded");
+        let mut session = self.dlna.session.lock().await;
+        let renderer = session.renderer.clone().ok_or_else(|| anyhow::anyhow!("No speaker selected"))?;
+        let relay_port = port("LIMUSIC_DLNA_RELAY_PORT", 8765).map_err(|e| anyhow::anyhow!(e))?;
+        let relay = Mp3Relay::start(&dir.path().join("track.mp3"), renderer.address, relay_port).await?;
+        // Relay owns bounded in-memory bytes; the private temporary directory can be removed now.
+        drop(dir);
+        if let Err(e) = renderer.load(relay.url()).await {
+            relay.shutdown().await;
+            return Err(e);
+        }
+        if self.generation.load(Ordering::SeqCst) != gen {
+            let _ = renderer.stop().await;
+            relay.shutdown().await;
+            anyhow::bail!("Playback superseded");
+        }
+        if let Err(e) = renderer.play().await {
+            let _ = renderer.stop().await;
+            relay.shutdown().await;
+            return Err(e);
+        }
+        let mut position = 0.0;
+        if let Some(offset) = seek.filter(|p| p.is_finite() && *p >= 1.0 && *p < duration) {
+            match renderer.seek(offset as u64).await {
+                Ok(()) => position = offset.floor(),
+                Err(error) => self.emit_notice(&format!("Speaker could not resume at the previous position: {error}")),
+            }
+        }
+        session.track = Some(Track { relay, generation: gen, duration, position, playing: true, seen_playing: false, failures: 0 });
+        if self.generation.load(Ordering::SeqCst) != gen {
+            let _ = session.stop_owned().await;
+            anyhow::bail!("Playback superseded");
+        }
+        Ok((position, duration))
+    }
+
+    pub(crate) async fn dlna_toggle(self: &Arc<Self>) {
+        if self.current_loading() {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            let _ = self.dlna_before_load(self.generation.load(Ordering::SeqCst)).await;
+            return;
+        }
+        let mut session = self.dlna.session.lock().await;
+        let Some(renderer) = session.renderer.clone() else { return };
+        let Some(track) = session.track.as_mut() else {
+            drop(session);
+            let (index, exists) = { let q = self.queue.lock().await; (q.current, !q.items.is_empty()) };
+            if exists { self.play_index(index).await; }
+            return;
+        };
+        let playing = !track.playing;
+        let result = if playing { renderer.play().await } else { renderer.pause().await };
+        if let Err(error) = result { self.emit_notice(&format!("DLNA: {error}")); return; }
+        track.playing = playing;
+        drop(session);
+        self.dlna_play_state(playing);
+        self.lt_on_play_state(playing).await;
+    }
+
+    pub(crate) async fn pause_output(&self) {
+        if !self.dlna_active() {
+            let _ = self.player.pause();
+            return;
+        }
+        if self.current_loading() {
+            let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            self.dlna_before_load(gen).await;
+            return;
+        }
+        let mut session = self.dlna.session.lock().await;
+        let Some(renderer) = session.renderer.clone() else { return };
+        if let Some(track) = session.track.as_mut() {
+            if track.playing {
+                if let Err(error) = renderer.pause().await {
+                    self.emit_notice(&format!("DLNA: {error}"));
+                    return;
+                }
+                track.playing = false;
+            }
+        }
+        drop(session);
+        self.dlna_play_state(false);
+        self.lt_on_play_state(false).await;
+    }
+
+    pub(crate) async fn dlna_seek(&self, position: f64) -> Result<(), String> {
+        if !position.is_finite() { return Err("Invalid seek position".into()); }
+        if self.current_loading() { return Err("Wait for the speaker to load the track".into()); }
+        let mut session = self.dlna.session.lock().await;
+        let renderer = session.renderer.clone().ok_or("No speaker selected")?;
+        let position = position.max(0.0);
+        if let Some(track) = session.track.as_mut() {
+            let position = position.min((track.duration - 1.0).max(0.0)).floor();
+            renderer.seek(position as u64).await.map_err(|e| e.to_string())?;
+            track.position = position;
+            self.record_position(position);
+            self.emit_own("position", serde_json::json!({"position": position}));
+        } else if let Some(item) = self.current_item().await {
+            *self.pending_seek.lock().unwrap() = Some((item.video_id, position));
+            self.latest_position.store(position.to_bits(), Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn spawn_dlna_monitor(self: &Arc<Self>) {
+        let me = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(state) = me.upgrade() else { break };
+                if state.dlna_active() { state.dlna_poll().await; }
+            }
+        });
+    }
+
+    async fn dlna_poll(self: &Arc<Self>) {
+        if self.current_loading() { return; }
+        let mut session = self.dlna.session.lock().await;
+        let Some(renderer) = session.renderer.clone() else { return };
+        let Some(track) = session.track.as_mut() else { return };
+        let gen = track.generation;
+        if self.generation.load(Ordering::SeqCst) != gen { return; }
+        let result = async {
+            let status = renderer.state().await?;
+            let pos = renderer.position().await?;
+            let uri = renderer.current_uri().await?;
+            Ok::<_, anyhow::Error>((status, seconds(&pos), uri))
+        }.await;
+        if self.generation.load(Ordering::SeqCst) != gen { return; }
+        let (status, pos, uri) = match result {
+            Ok(result) => { track.failures = 0; result }
+            Err(_) => {
+                track.failures += 1;
+                if track.failures < 3 { return; }
+                if let Some(track) = session.track.take() { track.relay.shutdown().await; }
+                drop(session);
+                self.dlna_play_state(false);
+                self.emit_notice("DLNA speaker disconnected; select it again or return to This computer");
+                return;
+            }
+        };
+        let stopped = matches!(status.as_str(), "STOPPED" | "NO_MEDIA_PRESENT");
+        if !uri.is_empty() && uri != track.relay.url() {
+            // Another controller took over this speaker. Do not send it Stop.
+            if let Some(track) = session.track.take() { track.relay.shutdown().await; }
+            drop(session);
+            self.dlna_play_state(false);
+            return;
+        }
+        if stopped {
+            let finished = ended(track.seen_playing, track.position.max(pos.unwrap_or(0.0)), track.duration);
+            if let Some(track) = session.track.take() { track.relay.shutdown().await; }
+            drop(session);
+            if self.generation.load(Ordering::SeqCst) != gen { return; }
+            self.dlna_play_state(false);
+            if finished {
+                let (one, index) = { let q = self.queue.lock().await; (q.repeat == RepeatMode::One, q.current) };
+                if one { self.play_index_at(index, Some(0.0)).await; } else { self.on_track_ended().await; }
+            } else if let Some(item) = self.current_item().await {
+                *self.pending_seek.lock().unwrap() = Some((item.video_id, self.current_position()));
+            }
+            return;
+        }
+        let playing = status == "PLAYING";
+        if playing { track.seen_playing = true; }
+        if let Some(pos) = pos {
+            track.position = pos;
+            self.emit_own("position", serde_json::json!({"position": pos}));
+        }
+        let changed = matches!(status.as_str(), "PLAYING" | "PAUSED_PLAYBACK") && track.playing != playing;
+        if changed { track.playing = playing; }
+        drop(session);
+        if self.generation.load(Ordering::SeqCst) != gen { return; }
+        if changed { self.dlna_play_state(playing); self.lt_on_play_state(playing).await; }
+        if let Some(pos) = pos { self.on_position(pos).await; }
+    }
+
+    pub(crate) async fn dlna_shutdown(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let mut session = self.dlna.session.lock().await;
+        let _ = session.stop_owned().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn renderer_times_and_end_of_track() {
+        assert_eq!(seconds("01:02:03.5"), Some(3723.5));
+        assert_eq!(seconds("NOT_IMPLEMENTED"), None);
+        assert_eq!(seconds("00:00:NaN"), None);
+        assert_eq!(seconds("00:60:00"), None);
+        assert!(ended(true, 98.0, 100.0));
+        assert!(!ended(true, 20.0, 100.0));
+        assert!(!ended(false, 99.0, 100.0));
+    }
+}

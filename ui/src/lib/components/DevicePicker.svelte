@@ -18,16 +18,54 @@
 	import { t } from '$lib/i18n.svelte';
 
 	let open = $state(false);
+	let renderers = $state<api.DlnaRenderer[]>([]);
+	let scanning = $state(false);
+	let scanError = $state('');
+	let manualLocation = $state('');
+	let switching = $state(false);
+	const selected = $derived(playback.dlna);
 
-	const here = $derived(!link.remote);
+	const here = $derived(!link.remote && !selected);
 	const remotePlayer = $derived(link.remote ? link.player : null);
 	const label = $derived(
-		remotePlayer
+		selected ? selected.name : remotePlayer
 			? link.isPlaying
 				? t('player.link_playing_on', { name: remotePlayer.name })
 				: t('player.link_paused_on', { name: remotePlayer.name })
 			: t('player.devices')
 	);
+
+	async function refreshRenderers() {
+		if (scanning) return;
+		scanning = true;
+		scanError = '';
+		try { renderers = await api.dlnaDiscover(); }
+		catch (e) { scanError = String(e); }
+		finally { scanning = false; }
+	}
+
+	$effect(() => { if (open) void refreshRenderers(); });
+
+	async function selectRenderer(udn: string) {
+		if (switching) return;
+		switching = true;
+		open = false;
+		try { await api.dlnaSelect(udn); }
+		catch (e) { toast.error(String(e)); }
+		finally { switching = false; }
+	}
+
+	async function addRenderer() {
+		if (!manualLocation.trim() || scanning) return;
+		scanning = true;
+		try {
+			const d = await api.dlnaAddRenderer(manualLocation.trim());
+			renderers = [...renderers.filter((r) => r.udn !== d.udn), d];
+			manualLocation = '';
+			scanError = '';
+		} catch (e) { scanError = String(e); }
+		finally { scanning = false; }
+	}
 
 	async function playOn(deviceId: string) {
 		open = false;
@@ -83,14 +121,17 @@
 	     No title: on Hyprland and niri the GTK tooltip opens under the pointer at the bottom
 	     edge, the hover drops, the tooltip hides, and it loops into a flicker. -->
 	<Popover.Trigger
-		class={remotePlayer
+		class={remotePlayer || selected
 			? 'inline-flex h-8 max-w-44 cursor-pointer items-center gap-1.5 rounded-full bg-primary/15 px-3 text-xs font-medium text-primary transition hover:bg-primary/25'
 			: `inline-flex size-8 cursor-pointer items-center justify-center rounded-md transition hover:bg-muted ${here
 					? 'text-muted-foreground hover:text-foreground'
 					: 'text-primary'}`}
 		aria-label={label}
 	>
-		{#if remotePlayer}
+		{#if selected}
+			<HugeiconsIcon icon={VolumeHighIcon} class="size-4 shrink-0" />
+			<span class="truncate">{selected.name}</span>
+		{:else if remotePlayer}
 			<HugeiconsIcon icon={SmartPhone01Icon} class="size-4 shrink-0" />
 			<span class="truncate">{remotePlayer.name}</span>
 		{:else}
@@ -129,7 +170,7 @@
 						: t('player.devices_playing_here')
 					: t('player.devices_this_computer_hint'),
 				here,
-				false,
+				switching,
 				() => (here ? (open = false) : playOn(''))
 			)}
 			{#each link.devices as d (d.id)}
@@ -138,10 +179,26 @@
 					d.name,
 					deviceStatus(d),
 					!here && link.player?.id === d.id,
-					!d.online,
+					!d.online || !!selected || switching,
 					() => (!here && link.player?.id === d.id ? (open = false) : playOn(d.id))
 				)}
 			{/each}
+			<div class="flex items-center justify-between px-2.5 pt-2 text-xs text-muted-foreground">
+				<span>DLNA speakers</span>
+				<Button variant="ghost" size="sm" disabled={scanning} onclick={refreshRenderers}>{scanning ? 'Searching…' : 'Refresh'}</Button>
+			</div>
+			{#each renderers as d (d.udn)}
+				{@render row(VolumeHighIcon, d.name, d.manufacturer || d.address, selected?.udn === d.udn, !!remotePlayer || switching, () => selected?.udn === d.udn ? (open = false) : selectRenderer(d.udn))}
+			{/each}
+			{#if selected && !renderers.some((d) => d.udn === selected.udn)}
+				{@render row(VolumeHighIcon, selected.name, 'Selected DLNA output', true, true, () => {})}
+			{/if}
+			{#if !scanning && renderers.length === 0}<p class="px-2.5 text-xs text-muted-foreground">No speakers found</p>{/if}
+			{#if scanError}<p class="break-words px-2.5 text-xs text-destructive">{scanError}</p>{/if}
+			<form class="flex gap-1 px-2.5 py-1" onsubmit={(e) => { e.preventDefault(); void addRenderer(); }}>
+				<input class="min-w-0 flex-1 rounded border bg-background px-2 text-xs" aria-label="DLNA device description URL" placeholder="http://speaker/description.xml" bind:value={manualLocation} />
+				<Button size="sm" variant="outline" type="submit" disabled={scanning || !manualLocation.trim()}>Add</Button>
+			</form>
 		</div>
 		<div class="border-t p-1.5">
 			<button

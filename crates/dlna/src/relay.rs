@@ -78,6 +78,12 @@ impl Mp3Relay {
     }
 
     pub fn url(&self) -> &str { &self.url }
+
+    /// Wait for the listener to close before another track binds the same fixed port.
+    pub async fn shutdown(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
 }
 
 impl Drop for Mp3Relay {

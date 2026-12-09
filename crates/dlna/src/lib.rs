@@ -258,6 +258,13 @@ impl Renderer {
         self.transport("Seek", &[("Unit", "REL_TIME"), ("Target", &time)]).await?;
         Ok(())
     }
+    pub async fn volume(&self) -> Result<u8> {
+        let service = self.rendering.as_ref().context("renderer has no RenderingControl service")?;
+        let xml = soap(service, "GetVolume", &[("InstanceID", "0"), ("Channel", "Master")]).await?;
+        let volume: u8 = response_field(&xml, "CurrentVolume")?.parse()?;
+        ensure!(volume <= 100, "invalid renderer volume");
+        Ok(volume)
+    }
     pub async fn set_volume(&self, percent: u8) -> Result<()> {
         ensure!(percent <= 100, "volume must be between 0 and 100");
         let service = self.rendering.as_ref().context("renderer has no RenderingControl service")?;
