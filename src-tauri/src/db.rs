@@ -260,6 +260,13 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS local_playlist_tracks_video
                 ON local_playlist_tracks(video_id);
+            -- Automatically imported playlists are identified by source path, not display name.
+            CREATE TABLE IF NOT EXISTS local_m3u_sources (
+                source TEXT PRIMARY KEY,
+                playlist_id INTEGER NOT NULL UNIQUE,
+                snapshot TEXT NOT NULL,
+                cover TEXT
+            );
             -- Spotify import (#375): what each Spotify track turned out to be on YouTube Music,
             -- keyed by Spotify's track id. A cache, apart from the `manual` rows: those are the
             -- user's own picks, which every later import and "Update from Spotify" reuses.
@@ -1363,6 +1370,79 @@ impl Db {
         Ok(conn.last_insert_rowid())
     }
 
+    /// Atomically create or update an imported playlist. Never modify a manually created
+    /// playlist, even if its title happens to match. An unchanged source is a no-op.
+    pub fn sync_m3u_playlist(
+        &self, source: &str, title: &str, songs: &[(String, String)],
+        cover: Option<&str>, complete: bool, now: i64,
+    ) -> rusqlite::Result<()> {
+        let snapshot = serde_json::to_string(&(title, songs, cover))
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let existing = {
+            let mut stmt = tx.prepare(
+                "SELECT s.playlist_id, s.snapshot FROM local_m3u_sources s
+                 JOIN local_playlists p ON p.id = s.playlist_id WHERE s.source = ?1"
+            )?;
+            let mut rows = stmt.query([source])?;
+            if let Some(row) = rows.next()? {
+                Some((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            } else {
+                None
+            }
+        };
+        let id = match existing {
+            Some((_, old)) if !complete || old == snapshot => return Ok(()),
+            Some((id, _)) => {
+                tx.execute("UPDATE local_playlists SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                    rusqlite::params![title, now, id])?;
+                id
+            }
+            None => {
+                tx.execute("INSERT INTO local_playlists(title, created_at, updated_at) VALUES(?1, ?2, ?2)",
+                    rusqlite::params![title, now])?;
+                tx.last_insert_rowid()
+            }
+        };
+        // Preserve the row handles and added_at for retained tracks.
+        let previous = {
+            let mut stmt = tx.prepare("SELECT video_id FROM local_playlist_tracks WHERE playlist_id = ?1")?;
+            let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let desired: std::collections::HashSet<&str> = songs.iter().map(|(vid, _)| vid.as_str()).collect();
+        for vid in previous {
+            if !desired.contains(vid.as_str()) {
+                tx.execute("DELETE FROM local_playlist_tracks WHERE playlist_id = ?1 AND video_id = ?2",
+                    rusqlite::params![id, vid])?;
+            }
+        }
+        for (pos, (vid, json)) in songs.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO local_playlist_tracks(playlist_id, video_id, song_json, added_at, pos)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(playlist_id, video_id) DO UPDATE SET song_json = excluded.song_json, pos = excluded.pos",
+                rusqlite::params![id, vid, json, now, pos as i64 + 1],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO local_m3u_sources(source, playlist_id, snapshot, cover) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(source) DO UPDATE SET playlist_id = excluded.playlist_id,
+                 snapshot = excluded.snapshot, cover = excluded.cover",
+            rusqlite::params![source, id, snapshot, cover],
+        )?;
+        tx.commit()
+    }
+
+    pub fn m3u_cover(&self, id: i64) -> Option<String> {
+        let conn = self.0.lock().unwrap();
+        let path: String = conn.query_row(
+            "SELECT cover FROM local_m3u_sources WHERE playlist_id = ?1", [id], |r| r.get(0)
+        ).ok()?;
+        std::path::Path::new(&path).is_file().then_some(path)
+    }
+
     /// Every playlist, the most recently changed first (YouTube's own library order).
     pub fn local_playlists(&self) -> Vec<LocalPlaylist> {
         self.query_local_playlists(None)
@@ -1579,6 +1659,7 @@ impl Db {
         let mut conn = self.0.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM local_playlist_tracks WHERE playlist_id = ?1", [id])?;
+        tx.execute("DELETE FROM local_m3u_sources WHERE playlist_id = ?1", [id])?;
         tx.execute("DELETE FROM local_playlists WHERE id = ?1", [id])?;
         tx.commit()
     }
