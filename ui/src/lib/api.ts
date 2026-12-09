@@ -1909,6 +1909,7 @@ export interface DlnaRenderer {
 	manufacturer: string;
 	model: string;
 	address: string;
+	qplay_supported: boolean;
 }
 export const dlnaDiscover = () => invoke<DlnaRenderer[]>('dlna_discover');
 export const dlnaAddRenderer = (location: string) => invoke<DlnaRenderer>('dlna_add_renderer', { location });
