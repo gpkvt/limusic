@@ -1,6 +1,6 @@
 //! DLNA is an alternate output of this desktop's queue, not a second player.
 use super::*;
-use limusic_dlna::{Mp3Relay, Renderer};
+use limusic_dlna::{Mp3Relay, QPlayTrack, Renderer};
 use std::net::Ipv4Addr;
 use std::sync::atomic::AtomicI64;
 
@@ -34,6 +34,8 @@ struct Session {
 
 struct Track {
     relay: Mp3Relay,
+    // QPlay owns qplay://<queue-id>, not the HTTP media URL.
+    transport_uri: String,
     generation: u64,
     duration: f64,
     position: f64,
@@ -50,7 +52,7 @@ impl Session {
         let Some(track) = self.track.take() else { return Ok(()) };
         let result = if let Some(renderer) = &self.renderer {
             match renderer.current_uri().await {
-                Ok(uri) if uri == track.relay.url() => renderer.stop().await,
+                Ok(uri) if uri == track.transport_uri.as_str() => renderer.stop().await,
                 Ok(_) => Ok(()),
                 Err(error) => Err(error),
             }
@@ -87,6 +89,10 @@ fn seconds(value: &str) -> Option<f64> {
 // allowed" during startup. Only this specific SOAP fault merits a retry.
 fn startup_seek_retryable(error: &str) -> bool {
     error.starts_with("Seek: HTTP 500 ") && error.contains(", 701 ")
+}
+
+fn use_qplay(requested: bool, supported: bool) -> bool {
+    requested && supported
 }
 
 fn ended(playing_seen: bool, previous: f64, duration: f64) -> bool {
@@ -359,7 +365,7 @@ impl AppState {
     }
 
     pub(super) async fn dlna_start_current(self: &Arc<Self>, gen: u64, item: &mut SongItem, data: &PlaybackData, seek: Option<f64>) -> bool {
-        let result = self.dlna_load(gen, data, seek).await;
+        let result = self.dlna_load(gen, item, data, seek).await;
         let (position, duration) = match result {
             Ok(value) => value,
             Err(error) => {
@@ -414,7 +420,7 @@ impl AppState {
         true
     }
 
-    async fn dlna_load(&self, gen: u64, data: &PlaybackData, seek: Option<f64>) -> anyhow::Result<(f64, f64)> {
+    async fn dlna_load(&self, gen: u64, item: &SongItem, data: &PlaybackData, seek: Option<f64>) -> anyhow::Result<(f64, f64)> {
         let (dir, duration) = self.prepare_mp3(data, gen).await?;
         anyhow::ensure!(self.generation.load(Ordering::SeqCst) == gen, "Playback superseded");
         let mut session = self.dlna.session.lock().await;
@@ -433,46 +439,77 @@ impl AppState {
         let relay = Mp3Relay::start(&dir.path().join("track.mp3"), renderer.address, relay_port).await?;
         // Relay owns bounded in-memory bytes; the private temporary directory can be removed now.
         drop(dir);
-        // Use the previously hardware-tested empty metadata first. On an explicit UPnP
-        // rejection try standard DIDL-Lite once, not on a network timeout.
-        tracing::info!(speaker = %renderer.name, "DLNA: loading relay");
-        if let Err(error) = renderer.load(relay.url()).await {
-            if !error.to_string().contains("HTTP 500") {
-                relay.shutdown().await;
-                return Err(error);
-            }
-            if let Err(error) = renderer.load_mp3(relay.url()).await {
-                relay.shutdown().await;
-                return Err(error);
-            }
-        }
-        if self.generation.load(Ordering::SeqCst) != gen {
-            if renderer.current_uri().await.ok().as_deref() == Some(relay.url()) {
-                let _ = renderer.stop().await;
-            }
-            relay.shutdown().await;
-            anyhow::bail!("Playback superseded");
-        }
-        if let Err(error) = renderer.play().await {
-            // Some renderers accept the URI without metadata but reject Play (716).
-            // Retry only for that explicit resource rejection and only while we own the URI.
-            let retry = error.to_string().contains("716")
-                && self.generation.load(Ordering::SeqCst) == gen
-                && renderer.current_uri().await.ok().as_deref() == Some(relay.url());
-            let result = if retry {
-                match renderer.load_mp3(relay.url()).await {
-                    Ok(()) if self.generation.load(Ordering::SeqCst) == gen => renderer.play().await,
-                    Ok(()) => Err(anyhow::anyhow!("Playback superseded")),
-                    Err(error) => Err(error),
+        anyhow::ensure!(self.generation.load(Ordering::SeqCst) == gen, "Playback superseded");
+        let requested = std::env::var("LIMUSIC_DLNA_QPLAY").as_deref() == Ok("1");
+        let transport_uri = if use_qplay(requested, renderer.supports_qplay()) {
+            // Keep the desktop queue authoritative until native queue advancement and
+            // queue-edit synchronization are verified. Submit only this prepared track.
+            let tracks = [QPlayTrack {
+                uri: relay.url().to_owned(),
+                title: item.title.clone(),
+                creator: item.artists.clone(),
+                album: item.album.clone().unwrap_or_default(),
+                duration_seconds: duration.round().max(1.0) as u64,
+            }];
+            tracing::info!(speaker = %renderer.name, "QPlay: loading current track");
+            match renderer.start_qplay(&tracks).await {
+                Ok(queue) => queue.uri().to_owned(),
+                Err(error) => {
+                    // A partially submitted queue must never trigger a second load.
+                    relay.shutdown().await;
+                    return Err(anyhow::anyhow!("QPlay: {error}. Disable LIMUSIC_DLNA_QPLAY to retry with standard DLNA"));
                 }
-            } else { Err(error) };
-            if let Err(error) = result {
+            }
+        } else {
+            // Use the previously hardware-tested empty metadata first. On an explicit UPnP
+            // rejection try standard DIDL-Lite once, not on a network timeout.
+            tracing::info!(speaker = %renderer.name, "DLNA: loading relay");
+            if let Err(error) = renderer.load(relay.url()).await {
+                if !error.to_string().contains("HTTP 500") {
+                    relay.shutdown().await;
+                    return Err(error);
+                }
+                if let Err(error) = renderer.load_mp3(relay.url()).await {
+                    relay.shutdown().await;
+                    return Err(error);
+                }
+            }
+            if self.generation.load(Ordering::SeqCst) != gen {
                 if renderer.current_uri().await.ok().as_deref() == Some(relay.url()) {
                     let _ = renderer.stop().await;
                 }
                 relay.shutdown().await;
-                return Err(error);
+                anyhow::bail!("Playback superseded");
             }
+            if let Err(error) = renderer.play().await {
+                // Some renderers accept the URI without metadata but reject Play (716).
+                // Retry only for that explicit resource rejection and only while we own the URI.
+                let retry = error.to_string().contains("716")
+                    && self.generation.load(Ordering::SeqCst) == gen
+                    && renderer.current_uri().await.ok().as_deref() == Some(relay.url());
+                let result = if retry {
+                    match renderer.load_mp3(relay.url()).await {
+                        Ok(()) if self.generation.load(Ordering::SeqCst) == gen => renderer.play().await,
+                        Ok(()) => Err(anyhow::anyhow!("Playback superseded")),
+                        Err(error) => Err(error),
+                    }
+                } else { Err(error) };
+                if let Err(error) = result {
+                    if renderer.current_uri().await.ok().as_deref() == Some(relay.url()) {
+                        let _ = renderer.stop().await;
+                    }
+                    relay.shutdown().await;
+                    return Err(error);
+                }
+            }
+            relay.url().to_owned()
+        };
+        if self.generation.load(Ordering::SeqCst) != gen {
+            if renderer.current_uri().await.ok().as_deref() == Some(transport_uri.as_str()) {
+                let _ = renderer.stop().await;
+            }
+            relay.shutdown().await;
+            anyhow::bail!("Playback superseded");
         }
         tracing::info!(speaker = %renderer.name, "DLNA: Play accepted");
         let mut position = 0.0;
@@ -486,10 +523,10 @@ impl AppState {
                     anyhow::ensure!(self.generation.load(Ordering::SeqCst) == gen, "Playback superseded");
                     let state = renderer.state().await?;
                     let uri = renderer.current_uri().await?;
-                    if !uri.is_empty() && uri != relay.url() {
+                    if !uri.is_empty() && uri != transport_uri {
                         return Ok::<_, anyhow::Error>(false);
                     }
-                    if state != "PLAYING" || uri != relay.url() { continue; }
+                    if state != "PLAYING" || uri != transport_uri { continue; }
                     anyhow::ensure!(self.generation.load(Ordering::SeqCst) == gen, "Playback superseded");
                     match renderer.seek(offset as u64).await {
                         Ok(()) => return Ok(true),
@@ -521,7 +558,7 @@ impl AppState {
                 }
             }
         }
-        session.track = Some(Track { relay, generation: gen, duration, position, playing: true, seen_playing: false, failures: 0, started: std::time::Instant::now() });
+        session.track = Some(Track { relay, transport_uri, generation: gen, duration, position, playing: true, seen_playing: false, failures: 0, started: std::time::Instant::now() });
         if self.generation.load(Ordering::SeqCst) != gen {
             let _ = session.stop_owned().await;
             anyhow::bail!("Playback superseded");
@@ -544,7 +581,7 @@ impl AppState {
             return;
         };
         let playing = !track.playing;
-        if renderer.current_uri().await.ok().as_deref() != Some(track.relay.url()) {
+        if renderer.current_uri().await.ok().as_deref() != Some(track.transport_uri.as_str()) {
             self.emit_notice("The speaker is no longer playing Limusic's stream; select it again.");
             return;
         }
@@ -570,7 +607,7 @@ impl AppState {
         let Some(renderer) = session.renderer.clone() else { return };
         if let Some(track) = session.track.as_mut() {
             if track.playing {
-                if renderer.current_uri().await.ok().as_deref() != Some(track.relay.url()) {
+                if renderer.current_uri().await.ok().as_deref() != Some(track.transport_uri.as_str()) {
                     self.emit_notice("The speaker is no longer playing Limusic's stream.");
                     return;
                 }
@@ -594,7 +631,7 @@ impl AppState {
         let position = position.max(0.0);
         if let Some(track) = session.track.as_mut() {
             let position = position.min((track.duration - 1.0).max(0.0)).floor();
-            if renderer.current_uri().await.ok().as_deref() != Some(track.relay.url()) {
+            if renderer.current_uri().await.ok().as_deref() != Some(track.transport_uri.as_str()) {
                 return Err("The speaker is no longer playing Limusic's stream".into());
             }
             renderer.seek(position as u64).await.map_err(|e| e.to_string())?;
@@ -651,7 +688,7 @@ impl AppState {
             }
         };
         let stopped = matches!(status.as_str(), "STOPPED" | "NO_MEDIA_PRESENT");
-        if !uri.is_empty() && uri != track.relay.url() {
+        if !uri.is_empty() && uri != track.transport_uri.as_str() {
             // Another controller took over this speaker. Do not send it Stop.
             if let Some(track) = session.track.take() { track.relay.shutdown().await; }
             drop(session);
@@ -707,6 +744,14 @@ mod tests {
         assert!(!startup_seek_retryable("Seek: HTTP 500 Internal Server Error, 710 Seek mode not supported"));
         assert!(!startup_seek_retryable("Play: HTTP 500 Internal Server Error, 701 Transition not available"));
         assert!(!startup_seek_retryable("Seek to 192.168.42.132:49152 failed: error sending request"));
+    }
+
+    #[test]
+    fn qplay_requires_opt_in_and_advertised_service() {
+        assert!(!use_qplay(false, false));
+        assert!(!use_qplay(false, true));
+        assert!(!use_qplay(true, false));
+        assert!(use_qplay(true, true));
     }
 
     #[test]
