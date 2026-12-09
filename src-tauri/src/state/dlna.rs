@@ -165,9 +165,16 @@ impl AppState {
         }
         // Group names are advertised by the leader, not manufactured by this app.
         let mut session = self.dlna.session.lock().await;
+        let idle = session.track.is_none();
         if let Some(current) = session.renderer.as_mut() {
-            if let Some(updated) = devices.iter().find(|d| d.udn == current.udn && d.address == current.address) {
-                current.name = updated.name.clone();
+            if let Some(updated) = devices.iter().find(|d| d.udn == current.udn) {
+                // A native group can change its control endpoint. Do not retarget an active relay,
+                // but an idle selection should use the entire freshly validated description.
+                if idle {
+                    *current = updated.clone();
+                } else if updated.address == current.address {
+                    current.name = updated.name.clone();
+                }
                 let _ = self.app.emit("dlna-output", Some(current.clone()));
             }
         }
@@ -405,7 +412,17 @@ impl AppState {
         let (dir, duration) = self.prepare_mp3(data, gen).await?;
         anyhow::ensure!(self.generation.load(Ordering::SeqCst) == gen, "Playback superseded");
         let mut session = self.dlna.session.lock().await;
-        let renderer = session.renderer.clone().ok_or_else(|| anyhow::anyhow!("No speaker selected"))?;
+        let selected = session.renderer.clone().ok_or_else(|| anyhow::anyhow!("No speaker selected"))?;
+        let candidate = self.dlna.devices.lock().await.iter()
+            .find(|device| device.udn == selected.udn).cloned().unwrap_or(selected);
+        // Group/ungroup may replace the service URLs. Check the actual description just before
+        // playback and refuse to send commands if that endpoint now belongs to another device.
+        let renderer = limusic_dlna::renderer_at(candidate.description_url()).await
+            .map_err(|error| anyhow::anyhow!("Speaker {} ({}) is unavailable: {error}", candidate.name, candidate.address))?;
+        anyhow::ensure!(renderer.udn == candidate.udn, "Speaker identity changed; refresh devices and select the group again");
+        anyhow::ensure!(self.generation.load(Ordering::SeqCst) == gen, "Playback superseded");
+        session.renderer = Some(renderer.clone());
+        let _ = self.app.emit("dlna-output", Some(renderer.clone()));
         let relay_port = port("LIMUSIC_DLNA_RELAY_PORT", 8765).map_err(|e| anyhow::anyhow!(e))?;
         let relay = Mp3Relay::start(&dir.path().join("track.mp3"), renderer.address, relay_port).await?;
         // Relay owns bounded in-memory bytes; the private temporary directory can be removed now.
@@ -424,7 +441,9 @@ impl AppState {
             }
         }
         if self.generation.load(Ordering::SeqCst) != gen {
-            let _ = renderer.stop().await;
+            if renderer.current_uri().await.ok().as_deref() == Some(relay.url()) {
+                let _ = renderer.stop().await;
+            }
             relay.shutdown().await;
             anyhow::bail!("Playback superseded");
         }
@@ -572,7 +591,8 @@ impl AppState {
         if self.generation.load(Ordering::SeqCst) != gen { return; }
         let (status, pos, uri) = match result {
             Ok(result) => { track.failures = 0; result }
-            Err(_) => {
+            Err(error) => {
+                tracing::warn!(speaker = %renderer.name, address = %renderer.address, %error, "DLNA status request failed");
                 track.failures += 1;
                 if track.failures < 3 { return; }
                 if let Some(track) = session.track.take() { track.relay.shutdown().await; }

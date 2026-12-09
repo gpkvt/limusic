@@ -131,7 +131,9 @@ pub async fn renderer_at(url: &str) -> Result<Renderer> {
 
 async fn fetch_renderer(client: &Client, url: Url, ip: Ipv4Addr) -> Result<Renderer> {
     validate_url(&url, ip)?;
-    let response = client.get(url.clone()).send().await?.error_for_status()?;
+    let response = client.get(url.clone()).send().await
+        .map_err(|error| anyhow!("description request to {ip} failed: {}", error.without_url()))?
+        .error_for_status().map_err(|error| anyhow!("description request to {ip} failed: {}", error.without_url()))?;
     parse_description(&limited_text(response).await?, &url, ip)
 }
 
@@ -349,7 +351,8 @@ async fn soap(service: &Service, action: &str, arguments: &[(&str, &str)]) -> Re
     let response = client()?.post(service.control.clone())
         .header("Content-Type", "text/xml; charset=utf-8")
         .header("SOAPAction", format!("\"{}#{action}\"", service.kind))
-        .body(body).send().await?;
+        .body(body).send().await
+        .map_err(|error| anyhow!("{action} to {}:{} failed: {}", service.control.host_str().unwrap_or("speaker"), service.control.port_or_known_default().unwrap_or(80), error.without_url()))?;
     let status = response.status();
     let xml = limited_text(response).await?;
     let document = Document::parse(&xml).context("invalid SOAP response")?;
