@@ -16,9 +16,13 @@ async fn main() -> Result<()> {
     let mut file: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--interface" => interface = Some(args.next().context("missing interface IPv4 address")?.parse()?),
+            "--interface" => {
+                interface = Some(args.next().context("missing interface IPv4 address")?.parse()?)
+            }
             "--location" => location = Some(args.next().context("missing description URL")?),
-            "--ssdp-port" => reply_port = args.next().context("missing SSDP reply port")?.parse()?,
+            "--ssdp-port" => {
+                reply_port = args.next().context("missing SSDP reply port")?.parse()?
+            }
             "--verbose" => verbose = true,
             "--device" => device = Some(args.next().context("missing device UDN")?),
             "--port" => port = args.next().context("missing port")?.parse()?,
@@ -35,15 +39,27 @@ async fn main() -> Result<()> {
         discover_with_options(interface, reply_port, verbose).await?
     };
     if command == "discover" {
-        if devices.is_empty() { eprintln!("No renderers found; retry with --verbose or use --location URL"); }
-        for d in devices { println!("{}\t{}\t{}\t{}", d.udn, d.name, d.address, d.manufacturer); }
+        if devices.is_empty() {
+            eprintln!("No renderers found; retry with --verbose or use --location URL");
+        }
+        for d in devices {
+            println!("{}\t{}\t{}\t{}", d.udn, d.name, d.address, d.manufacturer);
+        }
         return Ok(());
     }
     let file = file.context("play requires a prepared MP3 path")?;
     let renderer = if let Some(udn) = device {
-        devices.into_iter().find(|d| d.udn == udn).context("selected renderer was not discovered")?
+        devices
+            .into_iter()
+            .find(|d| d.udn == udn)
+            .context("selected renderer was not discovered")?
     } else {
-        if devices.len() != 1 { bail!("{} renderers found; run discover and select one with --device UDN", devices.len()); }
+        if devices.len() != 1 {
+            bail!(
+                "{} renderers found; run discover and select one with --device UDN",
+                devices.len()
+            );
+        }
         devices.into_iter().next().unwrap()
     };
     let relay = Mp3Relay::start(&file, renderer.address, port).await?;

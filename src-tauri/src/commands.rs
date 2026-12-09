@@ -2975,7 +2975,9 @@ pub async fn link_sync_look(
 
 #[tauri::command]
 pub async fn link_continue_here(state: St<'_>) -> Result<(), String> {
-    if state.dlna_active() { return state.inner().clone().dlna_select(None, true).await; }
+    if state.dlna_active() {
+        return state.inner().clone().dlna_select(None, true).await;
+    }
     state.inner().clone().link_continue_here().await;
     Ok(())
 }
@@ -2984,7 +2986,9 @@ pub async fn link_continue_here(state: St<'_>) -> Result<(), String> {
 #[tauri::command]
 pub async fn link_play_on(state: St<'_>, device_id: String) -> Result<(), String> {
     if state.dlna_active() {
-        if device_id.is_empty() { return state.inner().clone().dlna_select(None, true).await; }
+        if device_id.is_empty() {
+            return state.inner().clone().dlna_select(None, true).await;
+        }
         return Err("Select This computer before handing playback to a linked device".into());
     }
     state.inner().clone().link_play_on(device_id).await;
@@ -2997,7 +3001,10 @@ pub async fn dlna_discover(state: St<'_>) -> Result<Vec<limusic_dlna::Renderer>,
 }
 
 #[tauri::command]
-pub async fn dlna_add_renderer(state: St<'_>, location: String) -> Result<limusic_dlna::Renderer, String> {
+pub async fn dlna_add_renderer(
+    state: St<'_>,
+    location: String,
+) -> Result<limusic_dlna::Renderer, String> {
     state.dlna_add_renderer(&location).await
 }
 
@@ -3041,14 +3048,18 @@ pub async fn lt_set_allow_guests(state: St<'_>, on: bool) -> Result<(), String> 
 
 #[tauri::command]
 pub async fn lt_create_room(state: St<'_>, username: String) -> Result<(), String> {
-    if state.dlna_active() { return Err("Select This computer before joining shared listening".into()); }
+    if state.dlna_active() {
+        return Err("Select This computer before joining shared listening".into());
+    }
     state.lt.create_room(username).await;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn lt_join_room(state: St<'_>, code: String, username: String) -> Result<(), String> {
-    if state.dlna_active() { return Err("Select This computer before joining shared listening".into()); }
+    if state.dlna_active() {
+        return Err("Select This computer before joining shared listening".into());
+    }
     state.lt.join_room(code, username).await;
     Ok(())
 }

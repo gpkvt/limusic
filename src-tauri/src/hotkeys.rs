@@ -222,14 +222,17 @@ pub fn execute_action(app: &AppHandle, action: HotkeyAction) {
             }
             HotkeyAction::VolumeUp => change_volume(&state, &app, |v| v + 5).await,
             HotkeyAction::VolumeDown => change_volume(&state, &app, |v| v - 5).await,
-            HotkeyAction::MuteToggle => change_volume(&state, &app, |v| {
-                if v > 0 {
-                    LAST_NONZERO_VOLUME.store(v, Ordering::Relaxed);
-                    0
-                } else {
-                    LAST_NONZERO_VOLUME.load(Ordering::Relaxed)
-                }
-            }).await,
+            HotkeyAction::MuteToggle => {
+                change_volume(&state, &app, |v| {
+                    if v > 0 {
+                        LAST_NONZERO_VOLUME.store(v, Ordering::Relaxed);
+                        0
+                    } else {
+                        LAST_NONZERO_VOLUME.load(Ordering::Relaxed)
+                    }
+                })
+                .await
+            }
             HotkeyAction::SeekForward => {
                 let pos = state.current_position();
                 let _ = state.user_seek((pos + 10.0).max(0.0)).await;
@@ -515,7 +518,11 @@ async fn find_set_video_id(
 
 /// Read, change, set, persist and echo the volume, the same as a slider commit. Serialized: each
 /// press is its own task, so a held key would otherwise lose steps and two mutes could both mute.
-pub(crate) async fn change_volume(state: &AppState, app: &AppHandle, f: impl FnOnce(i64) -> i64 + Send) {
+pub(crate) async fn change_volume(
+    state: &AppState,
+    app: &AppHandle,
+    f: impl FnOnce(i64) -> i64 + Send,
+) {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LOCK.lock().await;
     let volume = f(state.output_volume()).clamp(0, 100);
@@ -523,7 +530,9 @@ pub(crate) async fn change_volume(state: &AppState, app: &AppHandle, f: impl FnO
         if volume > 0 {
             LAST_NONZERO_VOLUME.store(volume, Ordering::Relaxed);
         }
-        if !state.dlna_active() { state.db.set_setting("volume", &volume.to_string()); }
+        if !state.dlna_active() {
+            state.db.set_setting("volume", &volume.to_string());
+        }
         let _ = app.emit("volume", volume);
         state.media_set_volume(volume);
     }

@@ -2583,7 +2583,9 @@ impl AppState {
             return false; // user moved on
         }
         let pending = LoadInFlight::new(&self.loading, gen);
-        if self.dlna_active() && !self.dlna_before_load(gen).await { return false; }
+        if self.dlna_active() && !self.dlna_before_load(gen).await {
+            return false;
+        }
         // The old track's next is not the new one's. Dropped now rather than at the load, so that
         // if the old track ends during the resolve mpv goes idle instead of starting it, and with
         // crossfade on no fade into it begins (`playlist-clear` keeps the playing file and
@@ -2824,7 +2826,9 @@ impl AppState {
     /// waterfall fails again on the event pump (and used to wedge until a manual skip).
     /// ponytail: at most 3 removals per prime so a network outage can't eat the whole queue.
     async fn prime_lookahead(self: &std::sync::Arc<Self>, gen: u64) {
-        if self.dlna_active() { return; }
+        if self.dlna_active() {
+            return;
+        }
         // A guest plays whatever the host announces next, and a primed entry would let mpv move on
         // by itself into a track the room may not be playing.
         if self.lt.is_guest().await {
@@ -3105,7 +3109,9 @@ impl AppState {
     }
 
     fn karaoke_active(&self) -> bool {
-        !self.dlna_active() && self.karaoke_engine().map_or(false, |e| e.is_enabled()) && !crate::http::has_proxy()
+        !self.dlna_active()
+            && self.karaoke_engine().map_or(false, |e| e.is_enabled())
+            && !crate::http::has_proxy()
     }
 
     /// What mpv is handed for `video_id` in `slot`: the prepared instrumental when karaoke has
@@ -3157,7 +3163,9 @@ impl AppState {
     }
 
     pub async fn reload_current_source(self: &std::sync::Arc<Self>) {
-        if self.dlna_active() { return; }
+        if self.dlna_active() {
+            return;
+        }
         let gen = self.generation.load(Ordering::SeqCst);
         let Some(item) = self.current_item().await else { return };
         let resolved = self
@@ -3265,7 +3273,9 @@ impl AppState {
     }
 
     pub async fn set_karaoke_active(self: &std::sync::Arc<Self>, on: bool) -> Result<(), String> {
-        if on && self.dlna_active() { return Err("Karaoke is unavailable on DLNA outputs".into()); }
+        if on && self.dlna_active() {
+            return Err("Karaoke is unavailable on DLNA outputs".into());
+        }
         let prev = self.karaoke_engine().map_or(false, |e| e.is_enabled());
         let requested = on;
         tracing::trace!(target: "app_lib::karaoke", requested, prev, "karaoke active set");
@@ -3700,7 +3710,9 @@ impl AppState {
             (q.duration, q.items.get(q.current).cloned(), q.live)
         };
         if self.dlna_active() {
-            if let Some(item) = &mut item { item.is_video = false; }
+            if let Some(item) = &mut item {
+                item.is_video = false;
+            }
         }
         serde_json::json!({
             "now": item.as_ref().map(|i| Self::now_playing_json(i, "current", live)),
@@ -3943,7 +3955,9 @@ impl AppState {
         reverb: player::Reverb,
     ) -> Result<(), String> {
         let _effects = self.playback_effects.lock().await;
-        if self.dlna_active() { return Err("Playback effects are unavailable on DLNA outputs".into()); }
+        if self.dlna_active() {
+            return Err("Playback effects are unavailable on DLNA outputs".into());
+        }
         if self.lt.in_room().await && speed != 1.0 {
             return Err("Tempo cannot be changed during shared listening".into());
         }
@@ -5464,7 +5478,9 @@ impl AppState {
     /// way (spawned: callers don't wait on a resolve).
     pub async fn apply_crossfade(self: &Arc<Self>) -> bool {
         let _turn = self.crossfade_apply.lock().await;
-        let held = self.dlna_active() || self.crossfade_hold.load(Ordering::SeqCst) || self.lt.in_room().await;
+        let held = self.dlna_active()
+            || self.crossfade_hold.load(Ordering::SeqCst)
+            || self.lt.in_room().await;
         let secs = if held { None } else { saved_crossfade(&self.db) };
         // On a flip, the next track was primed (or refused) for the other mode. Turning it off
         // drops the idle deck's preload while `lookahead_loaded` still names that track, so at
@@ -5557,7 +5573,9 @@ impl AppState {
             }
             return Ok(());
         }
-        if self.dlna_active() { return self.dlna_seek(position).await; }
+        if self.dlna_active() {
+            return self.dlna_seek(position).await;
+        }
         if self.player.is_idle() {
             // Nothing loaded to seek, as with a track restored at launch: move where it will
             // start instead, which an exit before play also saves (#502).
@@ -6240,7 +6258,9 @@ impl AppState {
             LinkCommand::TakeOver => self.link_continue_here().await,
             LinkCommand::Changed => self.link_remote_refresh().await,
             LinkCommand::HostLost => {
-                if self.is_playing.load(Ordering::Relaxed) { self.pause_output().await; }
+                if self.is_playing.load(Ordering::Relaxed) {
+                    self.pause_output().await;
+                }
             }
             LinkCommand::Republish => {
                 if self.is_playing.load(Ordering::Relaxed) {
@@ -6261,7 +6281,9 @@ impl AppState {
     /// is the player, online and recent (`LinkSession::remote_view`) and nothing plays here. Runs on
     /// every link change and every play/pause here.
     pub async fn link_remote_refresh(self: &std::sync::Arc<Self>) {
-        if self.dlna_active() { return; }
+        if self.dlna_active() {
+            return;
+        }
         let view =
             if self.is_playing.load(Ordering::Relaxed) { None } else { self.link.remote_view() };
         match view {

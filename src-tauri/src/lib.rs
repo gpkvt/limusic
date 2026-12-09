@@ -1957,7 +1957,9 @@ fn spawn_event_pump(
     tauri::async_runtime::spawn(async move {
         let mut throttle = PositionThrottle::new();
         while let Some(ev) = events.recv().await {
-            if state.dlna_active() { continue; } // the renderer monitor owns playback events
+            if state.dlna_active() {
+                continue;
+            } // the renderer monitor owns playback events
             match ev {
                 PlayerEvent::Position(p) => {
                     // Quiet while the windows show another linked device's playback.
