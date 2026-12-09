@@ -57,8 +57,9 @@ impl Mp3Relay {
         let listener = TcpListener::bind(SocketAddrV4::new(local, port)).await?;
         let port = listener.local_addr()?.port();
         let token = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
+        let single = assets.len() == 1;
         let tracks: Vec<Track> = assets.into_iter().enumerate().map(|(i, data)| {
-            let path = format!("/{token}/track{}.mp3", i + 1);
+            let path = if single { format!("/{token}/test.mp3") } else { format!("/{token}/track{}.mp3", i + 1) };
             Track { data, path }
         }).collect();
         let urls = tracks.iter().map(|track| format!("http://{local}:{port}{}", track.path)).collect();

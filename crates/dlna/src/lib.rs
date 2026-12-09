@@ -355,7 +355,10 @@ fn mp3_metadata(uri: &str) -> String {
 async fn soap(service: &Service, action: &str, arguments: &[(&str, &str)]) -> Result<String> {
     let mut fields = String::new();
     for (key, val) in arguments { fields.push_str(&format!("<{key}>{}</{key}>", escape(val))); }
-    let body = format!(r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:{action} xmlns:u="{}">{fields}</u:{action}></s:Body></s:Envelope>"#, service.kind);
+    let encoding = if service.kind == "urn:schemas-tencent-com:service:QPlay:1" {
+        r#" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/""#
+    } else { "" };
+    let body = format!(r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"{encoding}><s:Body><u:{action} xmlns:u="{}">{fields}</u:{action}></s:Body></s:Envelope>"#, service.kind);
     let response = client()?.post(service.control.clone())
         .header("Content-Type", "text/xml; charset=utf-8")
         .header("SOAPAction", format!("\"{}#{action}\"", service.kind))
