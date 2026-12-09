@@ -286,9 +286,21 @@ impl AppState {
                 .ok_or_else(|| anyhow::anyhow!("The local audio proxy is unavailable for this track"))?;
             (url, "http,tcp")
         };
-        let mut command = tokio::process::Command::new("ffmpeg");
+        // AppImage's bundled libraries can be incompatible with the host FFmpeg executable.
+        #[cfg(target_os = "linux")]
+        let executable = if std::path::Path::new("/usr/bin/ffmpeg").is_file() { "/usr/bin/ffmpeg" } else { "ffmpeg" };
+        #[cfg(not(target_os = "linux"))]
+        let executable = "ffmpeg";
+        let mut command = tokio::process::Command::new(executable);
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("APPIMAGE").is_some() {
+            command.env_remove("LD_LIBRARY_PATH").env_remove("LD_PRELOAD");
+        }
+        let stderr_path = dir.path().join("ffmpeg.stderr");
+        let stderr_file = std::fs::File::create(&stderr_path)?;
         command.kill_on_drop(true).stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::from(stderr_file));
+        tracing::info!("DLNA: preparing MP3 with system FFmpeg");
         for key in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
             command.env_remove(key);
         }
@@ -306,10 +318,30 @@ impl AppState {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }).await??;
-        anyhow::ensure!(status.success(), "FFmpeg MP3 conversion failed");
+        if !status.success() {
+            // Read a bounded error prefix; do not emit raw FFmpeg output containing filenames or URLs.
+            use std::io::Read;
+            let mut diagnostic = String::new();
+            if let Ok(file) = std::fs::File::open(&stderr_path) {
+                let _ = file.take(8192).read_to_string(&mut diagnostic);
+            }
+            let reason = if diagnostic.contains("error while loading shared libraries") || diagnostic.contains("symbol lookup error") {
+                "system FFmpeg library loading failed"
+            } else if diagnostic.contains("not on whitelist") {
+                "input protocol is not supported"
+            } else if diagnostic.contains("403 Forbidden") || diagnostic.contains("401 Unauthorized") {
+                "audio source rejected the request"
+            } else if diagnostic.contains("Invalid data") {
+                "audio source returned invalid data"
+            } else {
+                "audio conversion failed"
+            };
+            anyhow::bail!("FFmpeg: {reason} ({status})");
+        }
         let size = std::fs::metadata(&path)?.len();
         anyhow::ensure!(size > 0 && size < MAX_MP3, "Converted MP3 is empty or too large");
         // CBR MP3 without tags or Xing headers: duration is byte count / 192 kbit/s.
+        tracing::info!(bytes = size, "DLNA: MP3 prepared");
         Ok((dir, size as f64 / 24_000.0))
     }
 
@@ -378,20 +410,46 @@ impl AppState {
         let relay = Mp3Relay::start(&dir.path().join("track.mp3"), renderer.address, relay_port).await?;
         // Relay owns bounded in-memory bytes; the private temporary directory can be removed now.
         drop(dir);
-        if let Err(e) = renderer.load(relay.url()).await {
-            relay.shutdown().await;
-            return Err(e);
+        // Use the previously hardware-tested empty metadata first. On an explicit UPnP
+        // rejection try standard DIDL-Lite once, not on a network timeout.
+        tracing::info!(speaker = %renderer.name, "DLNA: loading relay");
+        if let Err(error) = renderer.load(relay.url()).await {
+            if !error.to_string().contains("HTTP 500") {
+                relay.shutdown().await;
+                return Err(error);
+            }
+            if let Err(error) = renderer.load_mp3(relay.url()).await {
+                relay.shutdown().await;
+                return Err(error);
+            }
         }
         if self.generation.load(Ordering::SeqCst) != gen {
             let _ = renderer.stop().await;
             relay.shutdown().await;
             anyhow::bail!("Playback superseded");
         }
-        if let Err(e) = renderer.play().await {
-            let _ = renderer.stop().await;
-            relay.shutdown().await;
-            return Err(e);
+        if let Err(error) = renderer.play().await {
+            // Some renderers accept the URI without metadata but reject Play (716).
+            // Retry only for that explicit resource rejection and only while we own the URI.
+            let retry = error.to_string().contains("716")
+                && self.generation.load(Ordering::SeqCst) == gen
+                && renderer.current_uri().await.ok().as_deref() == Some(relay.url());
+            let result = if retry {
+                match renderer.load_mp3(relay.url()).await {
+                    Ok(()) if self.generation.load(Ordering::SeqCst) == gen => renderer.play().await,
+                    Ok(()) => Err(anyhow::anyhow!("Playback superseded")),
+                    Err(error) => Err(error),
+                }
+            } else { Err(error) };
+            if let Err(error) = result {
+                if renderer.current_uri().await.ok().as_deref() == Some(relay.url()) {
+                    let _ = renderer.stop().await;
+                }
+                relay.shutdown().await;
+                return Err(error);
+            }
         }
+        tracing::info!(speaker = %renderer.name, "DLNA: Play accepted");
         let mut position = 0.0;
         if let Some(offset) = seek.filter(|p| p.is_finite() && *p >= 1.0 && *p < duration) {
             match renderer.seek(offset as u64).await {
@@ -539,6 +597,9 @@ impl AppState {
             // Some renderers still report STOPPED briefly after accepting Play.
             if !track.seen_playing && track.started.elapsed() < Duration::from_secs(5) { return; }
             let finished = ended(track.seen_playing, track.position.max(pos.unwrap_or(0.0)), track.duration);
+            if !track.seen_playing {
+                self.emit_notice("Speaker accepted Play but did not start playback. Check the DLNA relay and speaker.");
+            }
             if let Some(track) = session.track.take() { track.relay.shutdown().await; }
             drop(session);
             if self.generation.load(Ordering::SeqCst) != gen { return; }

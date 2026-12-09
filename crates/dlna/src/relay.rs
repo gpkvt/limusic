@@ -46,6 +46,7 @@ impl Mp3Relay {
         let token = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
         let path = format!("/{token}/test.mp3");
         let url = format!("http://{local}:{port}{path}");
+        eprintln!("DLNA relay: {local}:{port}, renderer {renderer}, {} bytes", data.len());
         let track = Arc::new(Track { data, path });
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
@@ -57,12 +58,23 @@ impl Mp3Relay {
                             Ok(pair) => pair,
                             Err(_) => { tokio::time::sleep(Duration::from_millis(100)).await; continue; }
                         };
-                        if peer.ip() != IpAddr::V4(renderer) || connections.len() >= MAX_CONNECTIONS { continue; }
+                        if peer.ip() != IpAddr::V4(renderer) {
+                            if std::env::var_os("LIMUSIC_DLNA_VERBOSE").is_some() {
+                                eprintln!("DLNA relay: rejected connection from {}", peer.ip());
+                            }
+                            continue;
+                        }
+                        if connections.len() >= MAX_CONNECTIONS { continue; }
                         let track = track.clone();
                         connections.spawn(async move {
                             let service = service_fn(move |request| {
                                 let track = track.clone();
-                                async move { Ok::<_, Infallible>(serve(request, &track)) }
+                                async move {
+                                    let method = request.method().clone();
+                                    let response = serve(request, &track);
+                                    eprintln!("DLNA relay: {method} from {} -> {}", peer.ip(), response.status());
+                                    Ok::<_, Infallible>(response)
+                                }
                             });
                             let _ = http1::Builder::new()
                                 .timer(hyper_util::rt::TokioTimer::new())

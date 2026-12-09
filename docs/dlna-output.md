@@ -9,3 +9,9 @@ Linux firewall example: allow UDP replies to port 1901 from the trusted LAN (any
 This first integration supports finite tracks, local files, play/pause, seeking, volume, queue progression and repeat, with a conversion delay between tracks. It does not support gapless/crossfade, live/HLS, video, karaoke, tempo/pitch/reverb, or simultaneous Listen Together and DLNA. Return to the computer before handing off to linked devices. Some renderers may not implement pause, seek or volume; failures are reported rather than silently falling back to local playback. The speaker's volume is not automatically set to the computer's volume. Manual renderer locations are kept locally.
 
 Build/test: `cargo test -p limusic-dlna --lib`, `cargo test -p limusic-app --lib`, and the ordinary Limusic desktop/UI build. Hardware-test switching outputs, skips, pause/resume, seeking, EOF/repeat, volume, group/ungroup and renderer disconnection before merging.
+
+## Playback and group discovery diagnostics
+
+Linux also checks the Libratone description endpoint (TCP 49152) on up to 16 already-contacted ARP neighbours per selected LAN interface, without scanning the subnet. It lists only validated MediaRenderer descriptions from Libratone; the native group name must come from the speaker. If the leader's DLNA service is stopped or refuses connections, Limusic cannot restore or emulate the group. No group membership is changed.
+
+The Linux AppImage uses the host `/usr/bin/ffmpeg` when present, without AppImage library overrides. On explicit SOAP rejection the player can retry with standard MP3 DIDL-Lite metadata. Terminal logs identify MP3 preparation, relay listening address and HTTP requests/status, and Play acceptance; they exclude upstream media URLs and relay tokens. The selected speaker IP remains the only authorized relay client.

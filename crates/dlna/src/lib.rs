@@ -219,6 +219,56 @@ pub async fn discover_with_options(interface: Option<Ipv4Addr>, reply_port: u16,
     Ok(devices.into_values().collect())
 }
 
+// Linux's existing ARP table provides a small list of already-contacted LAN peers.
+// No subnet sweep, hostname lookup, or arbitrary port scan is needed.
+#[cfg(target_os = "linux")]
+fn neighbor_candidates(table: &str, local: Ipv4Addr) -> Vec<Ipv4Addr> {
+    let mut peers = Vec::new();
+    for line in table.lines().skip(1) {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() != 6 || fields[2] != "0x2" { continue; }
+        let Ok(ip) = fields[0].parse::<Ipv4Addr>() else { continue; };
+        if !lan_address(ip) || ip == local || peers.contains(&ip) { continue; }
+        peers.push(ip);
+    }
+    peers
+}
+
+#[cfg(target_os = "linux")]
+async fn libratone_neighbors(local: Ipv4Addr, verbose: bool) -> Vec<Renderer> {
+    let Ok(table) = std::fs::read_to_string("/proc/net/arp") else { return Vec::new(); };
+    let Ok(client) = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .local_address(std::net::IpAddr::V4(local))
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(3))
+        .build() else { return Vec::new(); };
+    let mut tasks = tokio::task::JoinSet::new();
+    for ip in neighbor_candidates(&table, local) {
+        // Only peers reached from this LAN interface, never the default VPN route.
+        let Ok(route) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else { continue; };
+        if route.connect((ip, 1900)).is_err()
+            || route.local_addr().ok().map(|addr| addr.ip()) != Some(std::net::IpAddr::V4(local)) { continue; }
+        if tasks.len() >= 16 { break; }
+        let url = Url::parse(&format!("http://{ip}:49152/description.xml")).expect("numeric LAN URL");
+        let client = client.clone();
+        tasks.spawn(async move { fetch_renderer(&client, url, ip).await });
+    }
+    let mut devices = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        if let Ok(Ok(device)) = result {
+            // This fallback uses the Libratone description endpoint; never invent a group
+            // or advertise a non-DLNA device based on its address alone.
+            if device.manufacturer.to_ascii_lowercase().contains("libratone") {
+                if verbose { eprintln!("DLNA direct Libratone description: {} ({})", device.name, device.address); }
+                devices.push(device);
+            }
+        }
+    }
+    devices
+}
+
 async fn discover_on(interface: Option<Ipv4Addr>, reply_port: u16, verbose: bool) -> Result<Vec<Renderer>> {
     if let Some(ip) = interface { ensure!(lan_address(ip), "expected LAN IPv4 address"); }
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -242,6 +292,8 @@ async fn discover_on(interface: Option<Ipv4Addr>, reply_port: u16, verbose: bool
     let mut seen = HashSet::new();
     let mut tasks = tokio::task::JoinSet::new();
     let client = client()?;
+    #[cfg(target_os = "linux")]
+    let neighbors = interface.map(|ip| tokio::spawn(libratone_neighbors(ip, verbose)));
     let mut packets = 0usize;
     while let Ok(result) = timeout_at(end, socket.recv_from(&mut buffer)).await {
         let (size, peer) = result?;
@@ -272,12 +324,22 @@ async fn discover_on(interface: Option<Ipv4Addr>, reply_port: u16, verbose: bool
         }
     }
     eprintln!("DLNA SSDP {local}: {packets} packets, {} unique descriptions, {} renderers", seen.len(), devices.len());
+    #[cfg(target_os = "linux")]
+    if let Some(neighbors) = neighbors {
+        if let Ok(found) = neighbors.await {
+            for device in found { devices.entry(device.udn.clone()).or_insert(device); }
+        }
+    }
     Ok(devices.into_values().collect())
 }
 
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
         .replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+fn mp3_metadata(uri: &str) -> String {
+    format!(r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1"><dc:title>Limusic</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class><res protocolInfo="http-get:*:audio/mpeg:DLNA.ORG_PN=MP3;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000">{}</res></item></DIDL-Lite>"#, escape(uri))
 }
 
 async fn soap(service: &Service, action: &str, arguments: &[(&str, &str)]) -> Result<String> {
@@ -321,6 +383,12 @@ impl Renderer {
     /// Verified sequence on Libratone: set the HTTP MP3 URI, then play only if accepted.
     pub async fn load(&self, uri: &str) -> Result<()> {
         self.transport("SetAVTransportURI", &[("CurrentURI", uri), ("CurrentURIMetaData", "")]).await?;
+        Ok(())
+    }
+    /// Standard DIDL-Lite metadata for a finite MP3, for renderers requiring a resource descriptor.
+    pub async fn load_mp3(&self, uri: &str) -> Result<()> {
+        let metadata = mp3_metadata(uri);
+        self.transport("SetAVTransportURI", &[("CurrentURI", uri), ("CurrentURIMetaData", &metadata)]).await?;
         Ok(())
     }
     pub async fn play(&self) -> Result<()> { self.transport("Play", &[("Speed", "1")]).await?; Ok(()) }
@@ -388,6 +456,21 @@ mod tests {
     fn ssdp_case_insensitive_location() {
         assert_eq!(location(b"HTTP/1.1 200 OK\r\nLoCaTiOn: http://192.168.42.131:49152/\r\n\r\n").unwrap().host_str(), Some("192.168.42.131"));
         assert!(location(b"NOTIFY * HTTP/1.1\r\nLOCATION: http://192.168.42.131/\r\n").is_none());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn neighbor_candidates_ignore_incomplete_and_duplicate_entries() {
+        let table = "IP address HW type Flags HW address Mask Device\n192.168.42.131 0x1 0x2 aa:bb:cc:dd:ee:ff * wlan0\n192.168.42.132 0x1 0x0 00:00:00:00:00:00 * wlan0\n192.168.42.131 0x1 0x2 aa:bb:cc:dd:ee:ff * wlan0\n192.168.42.127 0x1 0x2 aa:bb:cc:dd:ee:ff * wlan0\n8.8.8.8 0x1 0x2 aa:bb:cc:dd:ee:ff * wlan0";
+        assert_eq!(neighbor_candidates(table, Ipv4Addr::new(192,168,42,127)), vec![addr()]);
+    }
+    #[test]
+    fn mp3_metadata_is_valid_and_preserves_resource_uri() {
+        let uri = "http://192.168.42.127:8765/test.mp3?a=1&b=2";
+        let metadata = mp3_metadata(uri);
+        let doc = Document::parse(&metadata).unwrap();
+        let res = doc.descendants().find(|n| n.has_tag_name("res")).unwrap();
+        assert_eq!(res.text(), Some(uri));
+        assert!(res.attribute("protocolInfo").unwrap().contains("audio/mpeg:DLNA.ORG_PN=MP3"));
     }
     #[test]
     fn escape_uri() { assert_eq!(escape("http://a/b?x=1&y=<2>"), "http://a/b?x=1&amp;y=&lt;2&gt;"); }
