@@ -155,9 +155,7 @@ impl AppState {
         }
         known.truncate(MAX_KNOWN);
         if let Ok(json) = serde_json::to_string(&known) {
-            if let Err(error) = self.db.set_setting(KNOWN, &json) {
-                tracing::warn!("Could not save DLNA discovery cache: {error}");
-            }
+            self.db.set_setting(KNOWN, &json);
         }
         tracing::info!(renderers = devices.len(), "DLNA discovery complete");
         devices.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
