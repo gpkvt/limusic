@@ -49,4 +49,13 @@ for (const other of [
 	ok(swap(other) === other, `passed through untouched: ${other}`);
 }
 
+// A LAN speaker failure is not evidence that YouTube is unreachable.
+for (const error of [
+	'DLNA: Play to 192.168.42.131:49152 failed: error sending request',
+	'DLNA stop: connection refused',
+	'DLNA discovery: network is unreachable'
+]) {
+	ok(swap(error) === error, 'preserve DLNA diagnostics: ' + error);
+}
+
 console.log('ok');
