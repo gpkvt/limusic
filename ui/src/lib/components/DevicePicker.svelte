@@ -45,7 +45,15 @@
 		finally { scanning = false; }
 	}
 
-	$effect(() => { if (open) untrack(() => { void refreshRenderers(); }); });
+	$effect(() => {
+		if (!open) return;
+		untrack(() => { void refreshRenderers(); });
+		// Speakers can wake or rejoin a native group while the picker is open.
+		const timer = setInterval(() => {
+			if (!manualLocation.trim()) void refreshRenderers();
+		}, 15000);
+		return () => clearInterval(timer);
+	});
 
 	async function selectRenderer(udn: string) {
 		if (switching) return;
@@ -198,7 +206,7 @@
 			{#if selected && !renderers.some((d) => d.udn === selected.udn)}
 				{@render row(VolumeHighIcon, selected.name, 'Selected DLNA output', true, true, () => {})}
 			{/if}
-			{#if !scanning && renderers.length === 0}<p class="px-2.5 text-xs text-muted-foreground">No speakers found</p>{/if}
+			{#if !scanning && renderers.length === 0}<p class="px-2.5 text-xs text-muted-foreground">No speakers found. Wake the speaker or check its DLNA service; discovery retries while this menu is open.</p>{/if}
 			{#if scanError}<p class="break-words px-2.5 text-xs text-destructive">{scanError}</p>{/if}
 			<form class="flex gap-1 px-2.5 py-1" onsubmit={(e) => { e.preventDefault(); void addRenderer(); }}>
 				<input class="min-w-0 flex-1 rounded border bg-background px-2 text-xs" aria-label="DLNA device description URL" placeholder="http://speaker/description.xml" bind:value={manualLocation} />

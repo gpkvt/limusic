@@ -61,6 +61,8 @@ impl Session {
 }
 
 const MANUAL: &str = "dlna_manual_locations";
+const KNOWN: &str = "dlna_known_renderers";
+const MAX_KNOWN: usize = 16;
 const MAX_MP3: u64 = 128 * 1024 * 1024;
 
 fn port(name: &str, default: u16) -> Result<u16, String> {
@@ -118,19 +120,46 @@ impl AppState {
             Err(_) => return Err("Invalid LIMUSIC_DLNA_INTERFACE".into()),
         };
         let reply_port = port("LIMUSIC_DLNA_SSDP_PORT", 1901)?;
-        let result = limusic_dlna::discover_with_options(interface, reply_port, false).await;
-        let mut devices = match &result { Ok(v) => v.clone(), Err(_) => Vec::new() };
+        let verbose = std::env::var("LIMUSIC_DLNA_VERBOSE").as_deref() == Ok("1");
+        let mut known: Vec<(String, String)> = self.db.get_setting(KNOWN)
+            .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        known.truncate(MAX_KNOWN);
         let locations: Vec<String> = self.db.get_setting(MANUAL)
             .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let mut tasks = tokio::task::JoinSet::new();
         for url in locations.into_iter().take(16) {
-            tasks.spawn(async move { limusic_dlna::renderer_at(&url).await });
+            tasks.spawn(async move { (None, limusic_dlna::renderer_at(&url).await) });
         }
+        // Known descriptions bypass multicast, but a reused IP must still return the same UDN.
+        for (udn, url) in known.iter().cloned() {
+            tasks.spawn(async move { (Some(udn), limusic_dlna::renderer_at(&url).await) });
+        }
+        let result = limusic_dlna::discover_with_options(interface, reply_port, verbose).await;
+        let mut devices = match &result { Ok(v) => v.clone(), Err(_) => Vec::new() };
         while let Some(task) = tasks.join_next().await {
-            if let Ok(Ok(device)) = task {
-                if !devices.iter().any(|d| d.udn == device.udn) { devices.push(device); }
+            match task {
+                Ok((expected, Ok(device))) => {
+                    if expected.as_ref().is_some_and(|id| id != &device.udn) { continue; }
+                    if !devices.iter().any(|d| d.udn == device.udn) { devices.push(device); }
+                }
+                Ok((_, Err(error))) => {
+                    if verbose { eprintln!("DLNA saved endpoint: {error:#}"); }
+                }
+                Err(error) => eprintln!("DLNA endpoint task: {error}"),
             }
         }
+        // Never show cached devices as online without a fresh description response.
+        for device in &devices {
+            known.retain(|(id, _)| id != &device.udn);
+            known.insert(0, (device.udn.clone(), device.description_url().to_owned()));
+        }
+        known.truncate(MAX_KNOWN);
+        if let Ok(json) = serde_json::to_string(&known) {
+            if let Err(error) = self.db.set_setting(KNOWN, &json) {
+                tracing::warn!("Could not save DLNA discovery cache: {error}");
+            }
+        }
+        tracing::info!(renderers = devices.len(), "DLNA discovery complete");
         devices.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         *self.dlna.devices.lock().await = devices.clone();
         if devices.is_empty() {

@@ -26,6 +26,8 @@ pub struct Renderer {
     pub model: String,
     pub address: Ipv4Addr,
     #[serde(skip)]
+    description: Url,
+    #[serde(skip)]
     transport: Service,
     #[serde(skip)]
     rendering: Option<Service>,
@@ -104,7 +106,7 @@ fn parse_description(xml: &str, url: &Url, source: Ipv4Addr) -> Result<Renderer>
         if name.is_empty() || udn.is_empty() { continue; }
         let Some(transport) = service(device, &base, source, "AVTransport") else { continue; };
         return Ok(Renderer { name, udn, address: source, manufacturer: value(device, "manufacturer"),
-            model: value(device, "modelDescription"), transport,
+            model: value(device, "modelDescription"), description: url.clone(), transport,
             rendering: service(device, &base, source, "RenderingControl") });
     }
     bail!("no usable MediaRenderer in description")
@@ -138,9 +140,86 @@ pub async fn discover(interface: Option<Ipv4Addr>) -> Result<Vec<Renderer>> {
     discover_with_options(interface, 0, false).await
 }
 
+/// Linux: enumerate active physical LAN interfaces, avoiding point-to-point VPNs and
+/// virtual container adapters. Explicit interface overrides remain available for bridges.
+#[cfg(target_os = "linux")]
+fn lan_interfaces() -> Result<Vec<Ipv4Addr>> {
+    let mut list = std::ptr::null_mut();
+    // getifaddrs owns a linked list until freeifaddrs; copy only IPv4 addresses out.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    struct Interfaces(*mut libc::ifaddrs);
+    impl Drop for Interfaces {
+        fn drop(&mut self) { unsafe { libc::freeifaddrs(self.0) }; }
+    }
+    let _guard = Interfaces(list);
+    let mut ips = Vec::new();
+    let mut entry = list;
+    while !entry.is_null() {
+        let iface = unsafe { &*entry };
+        entry = iface.ifa_next;
+        let required = (libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_MULTICAST | libc::IFF_BROADCAST) as u32;
+        let excluded = (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) as u32;
+        if iface.ifa_flags & required != required || iface.ifa_flags & excluded != 0
+            || iface.ifa_addr.is_null() || iface.ifa_name.is_null() { continue; }
+        if unsafe { (*iface.ifa_addr).sa_family } as i32 != libc::AF_INET { continue; }
+        let name = unsafe { std::ffi::CStr::from_ptr(iface.ifa_name) }.to_string_lossy();
+        let sysfs = std::path::Path::new("/sys/class/net").join(name.as_ref());
+        if !sysfs.join("device").exists() && !sysfs.join("bridge").exists() { continue; }
+        if name == "docker0" || name.starts_with("br-") { continue; }
+        let addr = unsafe { &*iface.ifa_addr.cast::<libc::sockaddr_in>() };
+        let ip = Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes());
+        if lan_address(ip) { ips.push(ip); }
+    }
+    ips.sort_unstable();
+    ips.dedup();
+    ips.truncate(8);
+    Ok(ips)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lan_interfaces() -> Result<Vec<Ipv4Addr>> { Ok(Vec::new()) }
+
 /// Use a fixed reply port if a firewall requires an explicit inbound UDP rule.
 /// Search multiple standard targets because not all renderers answer a device-type query.
 pub async fn discover_with_options(interface: Option<Ipv4Addr>, reply_port: u16, verbose: bool) -> Result<Vec<Renderer>> {
+    if let Some(ip) = interface {
+        return discover_on(Some(ip), reply_port, verbose).await;
+    }
+    let ips = match lan_interfaces() {
+        Ok(ips) => ips,
+        Err(error) => {
+            eprintln!("DLNA: cannot enumerate LAN interfaces: {error:#}; using default route");
+            Vec::new()
+        }
+    };
+    if ips.is_empty() {
+        return discover_on(None, reply_port, verbose).await;
+    }
+    let mut scans = tokio::task::JoinSet::new();
+    for ip in ips {
+        scans.spawn(async move { (ip, discover_on(Some(ip), reply_port, verbose).await) });
+    }
+    let mut devices = BTreeMap::new();
+    let mut successful = false;
+    let mut errors = Vec::new();
+    while let Some(scan) = scans.join_next().await {
+        match scan {
+            Ok((_, Ok(found))) => {
+                successful = true;
+                for device in found { devices.insert(device.udn.clone(), device); }
+            }
+            Ok((ip, Err(error))) => errors.push(format!("{ip}: {error:#}")),
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+    for error in &errors { eprintln!("DLNA discovery: {error}"); }
+    ensure!(successful, "all LAN discovery scans failed: {}", errors.join("; "));
+    Ok(devices.into_values().collect())
+}
+
+async fn discover_on(interface: Option<Ipv4Addr>, reply_port: u16, verbose: bool) -> Result<Vec<Renderer>> {
     if let Some(ip) = interface { ensure!(lan_address(ip), "expected LAN IPv4 address"); }
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.bind(&SocketAddrV4::new(interface.unwrap_or(Ipv4Addr::UNSPECIFIED), reply_port).into())?;
@@ -148,7 +227,8 @@ pub async fn discover_with_options(interface: Option<Ipv4Addr>, reply_port: u16,
     socket.set_multicast_ttl_v4(2)?;
     socket.set_nonblocking(true)?;
     let socket = UdpSocket::from_std(socket.into())?;
-    if verbose { eprintln!("SSDP socket: {}", socket.local_addr()?); }
+    let local = socket.local_addr()?;
+    eprintln!("DLNA SSDP socket: {local}");
     for _ in 0..2 {
         for target in [TARGET, "urn:schemas-upnp-org:service:AVTransport:1", "upnp:rootdevice", "ssdp:all"] {
             let message = format!("M-SEARCH * HTTP/1.1\r\nHOST: {SSDP}\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: {target}\r\n\r\n");
@@ -191,7 +271,7 @@ pub async fn discover_with_options(interface: Option<Ipv4Addr>, reply_port: u16,
             Err(error) => { if verbose { eprintln!("Description task failed: {error}"); } }
         }
     }
-    if verbose { eprintln!("SSDP: {packets} packets, {} unique descriptions, {} renderers", seen.len(), devices.len()); }
+    eprintln!("DLNA SSDP {local}: {packets} packets, {} unique descriptions, {} renderers", seen.len(), devices.len());
     Ok(devices.into_values().collect())
 }
 
@@ -229,6 +309,9 @@ fn response_field(xml: &str, field: &str) -> Result<String> {
 }
 
 impl Renderer {
+    /// Validated numeric LAN description URL for rechecking a previously discovered device.
+    pub fn description_url(&self) -> &str { self.description.as_str() }
+
     async fn transport(&self, action: &str, args: &[(&str, &str)]) -> Result<String> {
         let mut fields = vec![("InstanceID", "0")];
         fields.extend_from_slice(args);
@@ -290,6 +373,7 @@ mod tests {
         let standalone = parse_description(&XML.replace("LINK Bad &amp; Links", "Links"), &url, addr()).unwrap();
         assert_eq!(group.name, "LINK Bad & Links");
         assert_eq!(group.udn, standalone.udn);
+        assert_eq!(group.description_url(), url.as_str());
         assert_eq!(group.transport.control.as_str(), "http://192.168.42.131:49152/upnp/control/rendertransport1");
     }
     #[test]
