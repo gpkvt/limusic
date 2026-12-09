@@ -11,7 +11,9 @@ import { canSelfUpdate, checkBetaUpdate, getSettings, openExternal, releaseNotes
 import { isNewer, isPrerelease } from './version';
 import { getVersion } from '@tauri-apps/api/app';
 
-const RELEASES_URL = 'https://github.com/SimoHypers/limusic/releases/latest';
+// Fork builds must not install upstream binaries that omit our patches.
+const RELEASES_URL = 'https://github.com/gpkvt/limusic';
+const FORK_BUILD = true;
 
 /** How often the quiet check repeats while the app stays open. */
 export const QUIET_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -29,6 +31,7 @@ export const updateState = $state({
 let pending: Update | null = null;
 
 async function look(): Promise<boolean> {
+	if (FORK_BUILD) return false;
 	let u: Update | null;
 	const beta = (await getSettings()).update_channel === 'beta';
 	const current = await getVersion();
@@ -112,6 +115,7 @@ export function availableMessage(a: { version: string; rollback: boolean }): str
  *  is running. With `update_banner` off the check is skipped entirely (no banner, no request),
  *  leaving Settings > About > Check for updates as the only way to find one. */
 export async function checkForUpdatesQuiet() {
+	if (FORK_BUILD) return;
 	try {
 		if (updateState.available) return; // one is already on screen; don't re-fetch behind it
 		if ((await getSettings()).update_banner === 'false') return;
@@ -131,6 +135,7 @@ export async function recheckForUpdates() {
 /** From Settings: return the outcome so the modal can show it inline (a toast renders behind the
  *  dialog). `error` picks the Alert variant. */
 export async function checkForUpdatesInteractive(): Promise<{ message: string; error: boolean }> {
+	if (FORK_BUILD) return { message: "This fork is updated from github.com/gpkvt/limusic. Upstream self-updates are disabled to preserve local features.", error: false };
 	updateState.checking = true;
 	try {
 		if (await look()) return { message: availableMessage(updateState.available!), error: false };
@@ -153,7 +158,7 @@ export function openDownloadPage() {
 
 /** Download + install the pending update, then relaunch into the new version. */
 export async function installUpdate() {
-	if (!pending) return;
+	if (FORK_BUILD || !pending) return;
 	updateState.installing = true;
 	try {
 		// Re-read the manifest first. A banner can sit on screen for hours, and an installer replaced

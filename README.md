@@ -31,6 +31,10 @@ YouTube Music client, and grew from there.
 
 ---
 
+## This fork
+
+This fork preserves local WebM/MKA support and adds [automatic local playlist and artwork import](docs/local-music-import.md) and [DLNA speaker playback](docs/dlna-output.md). Install system FFmpeg for the WebM metadata reader and DLNA conversion. Build from this repository rather than installing upstream releases, which do not include these changes. The upstream project and its credits remain below.
+
 ## Community
 
 Help, ideas, bug hunting and the first word on new versions and betas all happen on the Limusic

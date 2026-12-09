@@ -2187,15 +2187,15 @@ impl AppState {
             self.emit_guest_hint(); // guest playback is host-driven
             return;
         }
-        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let video_id = {
+        let (gen, video_id) = {
             let mut q = self.queue.lock().await;
             if index >= q.items.len() {
                 return;
             }
+            let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
             q.seek_to(index);
             q.lookahead_loaded = None;
-            q.items[index].video_id.clone()
+            (gen, q.items[index].video_id.clone())
         };
         if let Some(pos) = start.filter(|s| s.is_finite() && *s > 0.0) {
             *self.pending_seek.lock().unwrap() = Some((video_id.clone(), pos));
@@ -3695,10 +3695,13 @@ impl AppState {
                 "live": false,
             });
         }
-        let (duration, item, live) = {
+        let (duration, mut item, live) = {
             let q = self.queue.lock().await;
             (q.duration, q.items.get(q.current).cloned(), q.live)
         };
+        if self.dlna_active() {
+            if let Some(item) = &mut item { item.is_video = false; }
+        }
         serde_json::json!({
             "now": item.as_ref().map(|i| Self::now_playing_json(i, "current", live)),
             "paused": !self.is_playing.load(Ordering::Relaxed),
@@ -4089,7 +4092,7 @@ impl AppState {
         if self.dlna_active() {
             if active && self.is_playing.load(Ordering::Relaxed) {
                 self.pause_output().await;
-                self.auto_paused.store(true, Ordering::Relaxed);
+                self.auto_paused.store(!self.is_playing.load(Ordering::Relaxed), Ordering::Relaxed);
             } else if !active && self.auto_paused.swap(false, Ordering::Relaxed) {
                 self.dlna_toggle().await;
             }
@@ -4374,7 +4377,7 @@ impl AppState {
             pos,
             playing,
             std::time::Instant::now(),
-            self.player.volume(),
+            self.output_volume(),
         );
         self.send_watchtime(due);
         // On a karaoke stream, the playhead must stay where it is written. Every seek lands here
@@ -5023,7 +5026,7 @@ impl AppState {
         let pos = f64::from_bits(self.latest_position.load(Ordering::SeqCst));
         self.db.set_setting("queue_position", &pos.to_string());
         self.save_listen(&mut self.listen.lock().unwrap());
-        let due = self.watch.lock().unwrap().pause(std::time::Instant::now(), self.player.volume());
+        let due = self.watch.lock().unwrap().pause(std::time::Instant::now(), self.output_volume());
         self.send_watchtime(due);
     }
 
@@ -5067,7 +5070,7 @@ impl AppState {
         let now = std::time::Instant::now();
         let old =
             std::mem::replace(&mut *self.watch.lock().unwrap(), Watch::new(q.cpn.clone(), now));
-        self.send_watchtime(old.close(now, self.player.volume()));
+        self.send_watchtime(old.close(now, self.output_volume()));
     }
 
     /// A new track starts: settle the play before it and count this one from zero.

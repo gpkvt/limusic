@@ -259,15 +259,14 @@ fn import_playlists(db: &Db, sources: &[PathBuf], tracks: &[LocalTrack]) {
             let text = std::str::from_utf8(&bytes)?;
             let (rows, missing) = playlist_entries(text, source, &indexed);
             // Do not empty or truncate a previously imported playlist when a disk is unplugged
-            // or some tracks cannot be resolved. Retry once those entries are available.
+            // or some tracks cannot be resolved. New sources may import their known tracks.
             if missing > 0 {
-                tracing::warn!(count = missing, "M3U has unresolved entries");
-                return Ok(());
+                tracing::warn!(count = missing, "M3U has unresolved entries; preserving previous import if present");
             }
             if rows.is_empty() { return Ok(()); }
             let title = format!("local: {}", source.file_stem().and_then(|s| s.to_str()).unwrap_or("Playlist"));
             let cover = folder_cover(source.parent());
-            db.sync_m3u_playlist(&canonical.to_string_lossy(), &title, &rows, cover.as_deref(), crate::db::now_secs())?;
+            db.sync_m3u_playlist(&canonical.to_string_lossy(), &title, &rows, cover.as_deref(), missing == 0, crate::db::now_secs())?;
             Ok(())
         })();
         if let Err(error) = result { tracing::warn!(%error, "local M3U import failed"); }
@@ -762,7 +761,9 @@ pub fn album_page(db: &Db, album_key: &str) -> AlbumPage {
     let tracks = db.local_tracks(Some(album_key));
     let title = tracks.first().map(|t| t.album.clone());
     let artist = (!tracks.is_empty()).then(|| album_artist(&tracks.iter().collect::<Vec<_>>()));
-    page_of(title, artist, &tracks)
+    let mut page = page_of(title, artist, &tracks);
+    page.artist_thumbnail = artist_picture(&tracks);
+    page
 }
 
 /// One local artist's page: everything of theirs on this disk, grouped by album (the query's own
@@ -1127,7 +1128,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_with_no_album_never_borrows_artwork() {
+    fn embedded_cover_fallback_does_not_borrow_other_tracks_artwork() {
         let dir = std::env::temp_dir().join("limusic-cover-test");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("cover.jpg"), b"not really a jpeg").unwrap();
@@ -1135,8 +1136,8 @@ mod tests {
 
         // A real album takes the picture sitting next to its tracks.
         assert!(cover_for("band--album", None, Some(dir.as_path()), &covers).is_some());
-        // A file with no album tag and no picture of its own gets nothing — not the folder's
-        // cover.jpg, and not whatever a neighbouring download extracted earlier.
+        // Embedded fallback by itself must not borrow a different track's extraction.
+        // Explicit folder artwork is handled before this fallback in read_track.
         assert_eq!(embedded_cover("file-deadbeef", None, &covers), None);
         std::fs::remove_dir_all(&dir).ok();
     }

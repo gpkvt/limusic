@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Where the music plays, Spotify Connect style: this desktop or a linked device. Picking one
 	// moves what plays there, where it is (src-tauri/src/devicelink.rs).
+	import { untrack } from 'svelte';
 	import { HugeiconsIcon } from '@hugeicons/svelte';
 	import {
 		ComputerIcon,
@@ -44,7 +45,7 @@
 		finally { scanning = false; }
 	}
 
-	$effect(() => { if (open) void refreshRenderers(); });
+	$effect(() => { if (open) untrack(() => { void refreshRenderers(); }); });
 
 	async function selectRenderer(udn: string) {
 		if (switching) return;
@@ -68,11 +69,15 @@
 	}
 
 	async function playOn(deviceId: string) {
+		if (switching) return;
+		switching = true;
 		open = false;
 		try {
 			await api.linkPlayOn(deviceId);
 		} catch (e) {
 			toast.error(String(e));
+		} finally {
+			switching = false;
 		}
 	}
 

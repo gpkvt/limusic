@@ -1374,7 +1374,7 @@ impl Db {
     /// playlist, even if its title happens to match. An unchanged source is a no-op.
     pub fn sync_m3u_playlist(
         &self, source: &str, title: &str, songs: &[(String, String)],
-        cover: Option<&str>, now: i64,
+        cover: Option<&str>, complete: bool, now: i64,
     ) -> rusqlite::Result<()> {
         let snapshot = serde_json::to_string(&(title, songs, cover))
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
@@ -1393,7 +1393,7 @@ impl Db {
             }
         };
         let id = match existing {
-            Some((_, old)) if old == snapshot => return Ok(()),
+            Some((_, old)) if !complete || old == snapshot => return Ok(()),
             Some((id, _)) => {
                 tx.execute("UPDATE local_playlists SET title = ?1, updated_at = ?2 WHERE id = ?3",
                     rusqlite::params![title, now, id])?;

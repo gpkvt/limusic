@@ -40,6 +40,7 @@ struct Track {
     playing: bool,
     seen_playing: bool,
     failures: u8,
+    started: std::time::Instant,
 }
 
 impl Session {
@@ -181,11 +182,12 @@ impl AppState {
             None => None,
         };
         if self.dlna_selected().await.as_ref().map(|r| r.udn.as_str()) == udn { return Ok(()); }
+        let loading = self.current_loading();
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let guard = self.reload_mutex.lock().await;
         if self.generation.load(Ordering::SeqCst) != gen { return Err("Playback selection superseded".into()); }
         let position = self.current_position();
-        let was_playing = self.is_playing.load(Ordering::Relaxed);
+        let was_playing = loading || self.is_playing.load(Ordering::Relaxed);
         let mut session = self.dlna.session.lock().await;
         if let Err(error) = session.stop_owned().await {
             self.dlna_play_state(false);
@@ -201,9 +203,9 @@ impl AppState {
         session.renderer = target;
         self.dlna.active.store(session.renderer.is_some(), Ordering::SeqCst);
         if let Some(renderer) = &session.renderer {
-            if let Ok(volume) = renderer.volume().await {
-                self.dlna.volume.store(volume as i64, Ordering::Relaxed);
-            }
+            // Never push the computer's volume to a newly selected speaker.
+            let volume = renderer.volume().await.unwrap_or(50);
+            self.dlna.volume.store(volume as i64, Ordering::Relaxed);
         }
         let _ = self.app.emit("dlna-output", session.renderer.clone());
         let _ = self.app.emit("volume", self.output_volume());
@@ -214,6 +216,7 @@ impl AppState {
             *self.pending_seek.lock().unwrap() = Some((item.video_id, position.max(0.0)));
         }
         drop(guard);
+        drop(_switch);
         if resume && was_playing && self.generation.load(Ordering::SeqCst) == gen {
             if self.start_current(gen).await {
                 self.prime_lookahead(gen).await;
@@ -369,7 +372,7 @@ impl AppState {
                 Err(error) => self.emit_notice(&format!("Speaker could not resume at the previous position: {error}")),
             }
         }
-        session.track = Some(Track { relay, generation: gen, duration, position, playing: true, seen_playing: false, failures: 0 });
+        session.track = Some(Track { relay, generation: gen, duration, position, playing: true, seen_playing: false, failures: 0, started: std::time::Instant::now() });
         if self.generation.load(Ordering::SeqCst) != gen {
             let _ = session.stop_owned().await;
             anyhow::bail!("Playback superseded");
@@ -392,6 +395,10 @@ impl AppState {
             return;
         };
         let playing = !track.playing;
+        if renderer.current_uri().await.ok().as_deref() != Some(track.relay.url()) {
+            self.emit_notice("The speaker is no longer playing Limusic's stream; select it again.");
+            return;
+        }
         let result = if playing { renderer.play().await } else { renderer.pause().await };
         if let Err(error) = result { self.emit_notice(&format!("DLNA: {error}")); return; }
         track.playing = playing;
@@ -414,6 +421,10 @@ impl AppState {
         let Some(renderer) = session.renderer.clone() else { return };
         if let Some(track) = session.track.as_mut() {
             if track.playing {
+                if renderer.current_uri().await.ok().as_deref() != Some(track.relay.url()) {
+                    self.emit_notice("The speaker is no longer playing Limusic's stream.");
+                    return;
+                }
                 if let Err(error) = renderer.pause().await {
                     self.emit_notice(&format!("DLNA: {error}"));
                     return;
@@ -434,10 +445,14 @@ impl AppState {
         let position = position.max(0.0);
         if let Some(track) = session.track.as_mut() {
             let position = position.min((track.duration - 1.0).max(0.0)).floor();
+            if renderer.current_uri().await.ok().as_deref() != Some(track.relay.url()) {
+                return Err("The speaker is no longer playing Limusic's stream".into());
+            }
             renderer.seek(position as u64).await.map_err(|e| e.to_string())?;
             track.position = position;
             self.record_position(position);
             self.emit_own("position", serde_json::json!({"position": position}));
+            self.link.publish(Playback::at(PlaybackKind::Seek, (position * 1000.0) as i64));
         } else if let Some(item) = self.current_item().await {
             *self.pending_seek.lock().unwrap() = Some((item.video_id, position));
             self.latest_position.store(position.to_bits(), Ordering::SeqCst);
@@ -478,7 +493,10 @@ impl AppState {
                 if let Some(track) = session.track.take() { track.relay.shutdown().await; }
                 drop(session);
                 self.dlna_play_state(false);
-                self.emit_notice("DLNA speaker disconnected; select it again or return to This computer");
+                if let Some(item) = self.current_item().await {
+                    *self.pending_seek.lock().unwrap() = Some((item.video_id, self.current_position()));
+                }
+                self.emit_notice("DLNA speaker disconnected; press Play to retry or return to This computer");
                 return;
             }
         };
@@ -491,6 +509,8 @@ impl AppState {
             return;
         }
         if stopped {
+            // Some renderers still report STOPPED briefly after accepting Play.
+            if !track.seen_playing && track.started.elapsed() < Duration::from_secs(5) { return; }
             let finished = ended(track.seen_playing, track.position.max(pos.unwrap_or(0.0)), track.duration);
             if let Some(track) = session.track.take() { track.relay.shutdown().await; }
             drop(session);
