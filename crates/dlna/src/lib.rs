@@ -27,6 +27,7 @@ pub struct Renderer {
     pub manufacturer: String,
     pub model: String,
     pub address: Ipv4Addr,
+    pub qplay_supported: bool,
     #[serde(skip)]
     description: Url,
     #[serde(skip)]
@@ -112,10 +113,11 @@ fn parse_description(xml: &str, url: &Url, source: Ipv4Addr) -> Result<Renderer>
         let udn = value(device, "UDN");
         if name.is_empty() || udn.is_empty() { continue; }
         let Some(transport) = service(device, &base, source, "AVTransport") else { continue; };
-        return Ok(Renderer { name, udn, address: source, manufacturer: value(device, "manufacturer"),
+        let qplay = service(device, &base, source, "QPlay");
+        return Ok(Renderer { name, udn, address: source, qplay_supported: qplay.is_some(), manufacturer: value(device, "manufacturer"),
             model: value(device, "modelDescription"), description: url.clone(), transport,
             rendering: service(device, &base, source, "RenderingControl"),
-            qplay: service(device, &base, source, "QPlay") });
+            qplay });
     }
     bail!("no usable MediaRenderer in description")
 }
@@ -462,7 +464,11 @@ mod tests {
     fn qplay_service_is_exact_and_same_host() {
         let url = Url::parse("http://192.168.42.131:49152/").unwrap();
         let xml = XML.replace("</serviceList>", "<service><serviceType>urn:schemas-tencent-com:service:QPlay:1</serviceType><controlURL>/qplay</controlURL></service></serviceList>");
-        assert!(parse_description(&xml, &url, addr()).unwrap().supports_qplay());
+        let renderer = parse_description(&xml, &url, addr()).unwrap();
+        assert!(renderer.supports_qplay());
+        assert_eq!(serde_json::to_value(&renderer).unwrap()["qplay_supported"], true);
+        let plain = parse_description(XML, &url, addr()).unwrap();
+        assert_eq!(serde_json::to_value(&plain).unwrap()["qplay_supported"], false);
         assert!(!parse_description(&xml.replace("/qplay", "http://192.168.42.132/qplay"), &url, addr()).unwrap().supports_qplay());
         assert!(!parse_description(XML, &url, addr()).unwrap().supports_qplay());
     }
