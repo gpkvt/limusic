@@ -53,7 +53,7 @@ Discord.
 - Radio and automix keep the queue going
 - Music videos, live radio and podcasts
 - Tempo, pitch and reverb, with presets
-- Your own local files too
+- Your own local files too, including [M3U playlists, WebM/MKA metadata and folder artwork](docs/local-music-import.md)
 - [DLNA speaker playback](docs/dlna-output.md) (requires system FFmpeg)
 
 </td>

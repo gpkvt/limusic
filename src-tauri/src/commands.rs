@@ -2608,7 +2608,7 @@ fn local_playlist_card(state: &Arc<AppState>, p: &crate::db::LocalPlaylist) -> B
     let id = format!("{LOCAL_PLAYLIST_PREFIX}{}", p.id);
     // A cover the user picked, else the first track's art, which is what YouTube shows for a
     // playlist too short for its four-track collage.
-    let thumbnail = custom_cover(state, &id).or_else(|| {
+    let thumbnail = custom_cover(state, &id).or_else(|| state.db.m3u_cover(p.id)).or_else(|| {
         let first = p.first_song.as_deref()?;
         serde_json::from_str::<SongItem>(first).ok()?.thumbnail
     });
@@ -2648,7 +2648,7 @@ fn local_playlist_page(state: &Arc<AppState>, id: &str) -> Result<PlaylistPage, 
         thumbnail: items.first().and_then(|s| s.thumbnail.clone()),
         description: (!p.description.is_empty()).then_some(p.description),
         privacy: None,
-        cover: custom_cover(state, id),
+        cover: custom_cover(state, id).or_else(|| state.db.m3u_cover(key)),
         items,
         continuation: None, // it is all here: nothing to page through
         owned: true,
@@ -2906,6 +2906,14 @@ async fn scan_local(state: &Arc<AppState>) -> Result<crate::local::LocalLibrary,
         .map_err(|e| e.to_string())?;
     // Artwork reaches the page over the asset protocol, which starts out allowing nothing.
     crate::local::allow_covers(&app, &lib.songs);
+    // Artist portraits are separate from song thumbnails.
+    let scope = app.asset_protocol_scope();
+    for path in lib.artists.iter().filter_map(|a| a.thumbnail.as_deref()) {
+        let _ = scope.allow_file(path);
+        if let Ok(real) = std::path::Path::new(path).canonicalize() {
+            let _ = scope.allow_file(real);
+        }
+    }
     Ok(lib)
 }
 
