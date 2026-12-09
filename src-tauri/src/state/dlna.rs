@@ -83,6 +83,12 @@ fn seconds(value: &str) -> Option<f64> {
     Some(h as f64 * 3600.0 + m as f64 * 60.0 + s)
 }
 
+// UPnP error 701 (Transition not available) is reported by Libratone as "Seek not
+// allowed" during startup. Only this specific SOAP fault merits a retry.
+fn startup_seek_retryable(error: &str) -> bool {
+    error.starts_with("Seek: HTTP 500 ") && error.contains(", 701 ")
+}
+
 fn ended(playing_seen: bool, previous: f64, duration: f64) -> bool {
     playing_seen && duration > 0.0 && previous > 0.0 && previous + 3.0 >= duration
 }
@@ -471,9 +477,48 @@ impl AppState {
         tracing::info!(speaker = %renderer.name, "DLNA: Play accepted");
         let mut position = 0.0;
         if let Some(offset) = seek.filter(|p| p.is_finite() && *p >= 1.0 && *p < duration) {
-            match renderer.seek(offset as u64).await {
-                Ok(()) => position = offset.floor(),
-                Err(error) => self.emit_notice(&format!("Speaker could not resume at the previous position: {error}")),
+            // Play acceptance does not mean the renderer can seek yet. Give the group time to
+            // initialize, and retry only a startup-specific 701. Bound the total wait, including
+            // network requests, so a failed seek never prevents ordinary playback indefinitely.
+            let resume = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    anyhow::ensure!(self.generation.load(Ordering::SeqCst) == gen, "Playback superseded");
+                    let state = renderer.state().await?;
+                    let uri = renderer.current_uri().await?;
+                    if !uri.is_empty() && uri != relay.url() {
+                        return Ok::<_, anyhow::Error>(false);
+                    }
+                    if state != "PLAYING" || uri != relay.url() { continue; }
+                    anyhow::ensure!(self.generation.load(Ordering::SeqCst) == gen, "Playback superseded");
+                    match renderer.seek(offset as u64).await {
+                        Ok(()) => return Ok(true),
+                        Err(error) if startup_seek_retryable(&error.to_string()) => {
+                            tracing::debug!(speaker = %renderer.name, "DLNA: waiting for startup seek");
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }).await;
+            if self.generation.load(Ordering::SeqCst) == gen {
+                match resume {
+                    Ok(Ok(true)) => {
+                        position = offset.floor();
+                        tracing::info!(position, "DLNA: resumed at previous position");
+                    }
+                    Ok(Ok(false)) => {
+                        relay.shutdown().await;
+                        anyhow::bail!("Another controller changed the speaker's stream");
+                    }
+                    Ok(Err(error)) => self.emit_notice(&format!("Speaker could not resume at the previous position: {error}")),
+                    Err(_) => self.emit_notice("Speaker is not ready to seek; playback continues"),
+                }
+                // Failed resume is nonfatal. Report the actual playhead, not the requested offset.
+                if position == 0.0 {
+                    if let Ok(Ok(actual)) = tokio::time::timeout(Duration::from_secs(1), renderer.position()).await {
+                        position = seconds(&actual).filter(|p| *p <= duration).unwrap_or(0.0);
+                    }
+                }
             }
         }
         session.track = Some(Track { relay, generation: gen, duration, position, playing: true, seen_playing: false, failures: 0, started: std::time::Instant::now() });
@@ -656,6 +701,14 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_seek_retries_only_upnp_701() {
+        assert!(startup_seek_retryable("Seek: HTTP 500 Internal Server Error, 701 Seek not allowed"));
+        assert!(!startup_seek_retryable("Seek: HTTP 500 Internal Server Error, 710 Seek mode not supported"));
+        assert!(!startup_seek_retryable("Play: HTTP 500 Internal Server Error, 701 Transition not available"));
+        assert!(!startup_seek_retryable("Seek to 192.168.42.132:49152 failed: error sending request"));
+    }
+
     #[test]
     fn renderer_times_and_end_of_track() {
         assert_eq!(seconds("01:02:03.5"), Some(3723.5));
