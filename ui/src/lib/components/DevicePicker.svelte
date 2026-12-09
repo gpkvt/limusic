@@ -201,7 +201,7 @@
 				<Button variant="ghost" size="sm" disabled={scanning} onclick={refreshRenderers}>{scanning ? 'Searching…' : 'Refresh'}</Button>
 			</div>
 			{#each renderers as d (d.udn)}
-				{@render row(VolumeHighIcon, d.name, d.manufacturer || d.address, selected?.udn === d.udn, !!remotePlayer || switching, () => selected?.udn === d.udn ? (open = false) : selectRenderer(d.udn))}
+				{@render row(VolumeHighIcon, d.name, d.qplay_supported ? `${d.manufacturer || d.address} · QPlay capable` : d.manufacturer || d.address, selected?.udn === d.udn, !!remotePlayer || switching, () => selected?.udn === d.udn ? (open = false) : selectRenderer(d.udn))}
 			{/each}
 			{#if selected && !renderers.some((d) => d.udn === selected.udn)}
 				{@render row(VolumeHighIcon, selected.name, 'Selected DLNA output', true, true, () => {})}
