@@ -35,6 +35,9 @@ export function isUnreachable(raw: string): boolean {
  * an issue beats a vague "something went wrong".
  */
 export function friendlyNetError(raw: string, friendly: string): string {
+	// DLNA errors concern the LAN renderer/relay, not YouTube. Keep the actual operation and
+	// endpoint diagnosis instead of replacing it with the Internet connectivity message.
+	if (/^DLNA\b/i.test(raw.trim())) return raw;
 	const m = UNREACHABLE.exec(raw);
 	if (!m) return raw;
 	const head = raw.slice(0, m.index).trim();

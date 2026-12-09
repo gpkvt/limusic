@@ -54,6 +54,7 @@ Discord.
 - Music videos, live radio and podcasts
 - Tempo, pitch and reverb, with presets
 - Your own local files too
+- [DLNA speaker playback](docs/dlna-output.md) (requires system FFmpeg)
 
 </td>
 <td width="50%" valign="top">
