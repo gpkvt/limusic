@@ -56,6 +56,13 @@ impl Mp3Relay {
             Ok(Bytes::from(data))
         })
         .await??;
+        Self::start_bytes(data, renderer, port).await
+    }
+
+    /// Serve one complete MP3 resource without opening any path from an HTTP request.
+    pub async fn start_bytes(data: Bytes, renderer: Ipv4Addr, port: u16) -> Result<Self> {
+        ensure!(super::lan_address(renderer), "expected a private/link-local renderer address");
+        ensure!(!data.is_empty() && data.len() as u64 <= MAX_FILE, "MP3 data outside limits");
         let route = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         route.connect((renderer, 1900))?;
         let IpAddr::V4(local) = route.local_addr()?.ip() else { unreachable!() };

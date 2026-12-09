@@ -19,3 +19,29 @@ The Linux AppImage uses the host `/usr/bin/ffmpeg` when present, without AppImag
 Before starting a track, Limusic revalidates the selected renderer's description and service URLs against its UDN. Idle selections follow newly discovered endpoints for the same UDN; active relays are never retargeted mid-track. If regrouping creates a different UDN, refresh and select the new group. DLNA connection errors retain their LAN-specific operation instead of being presented as YouTube connectivity failures.
 
 Startup resume waits until the renderer reports PLAYING and owns the current relay URI. UPnP Seek error 701 is retried within an eight-second total readiness budget. A renderer that still cannot seek continues playing, with a single notice rather than a warning on the initial transient failure. The app does not seek a stream owned by another controller.
+
+## Experimental autonomous playback (standalone helper)
+
+Standard DLNA `SetAVTransportURI` plus `Play` can hand an ordinary HTTP audio URL to a renderer, then exit without polling or stopping it. This was confirmed on a grouped Libratone. The corresponding HTTPS radio URL was rejected with UPnP error 716. No QPlay is needed.
+
+```sh
+cargo run -p limusic-dlna --bin limusic-dlna-autonomous -- \
+    http http://192.168.1.50:49152/description.xml \
+    http://ice5.somafm.com/groovesalad-128-mp3
+```
+
+Use a public, credential-free HTTP audio URL, not a signed YouTube URL. The renderer fetches it independently. This command deliberately replaces the selected renderer's playback; stop it with the speaker's normal controls.
+
+For a finite local playlist, the standalone helper converts 1–64 local audio files in order with system FFmpeg into one continuous 192 kbit/s MP3. It serves that single resource through the existing renderer-IP-restricted, random-path relay. The helper sends only the initial standard DLNA load/play commands; no per-track commands, polling, or QPlay are used. Output is bounded to 128 MiB and preparation to ten minutes.
+
+```sh
+cargo run -p limusic-dlna --bin limusic-dlna-autonomous -- \
+    playlist http://192.168.1.50:49152/description.xml 8765 \
+    /path/to/first.flac /path/to/second.mp3 /path/to/third.webm
+```
+
+Run the helper on a reachable always-on LAN host with the audio files available there if the notebook needs to shut down. The relay host must remain online. It needs no running Limusic desktop or account login. Ctrl+C/SIGTERM attempts to stop only its own URI and closes the relay. The relay remains available after playback ends until terminated. Individual tracks are not exposed as native queue entries; skip, per-track metadata, editing, repeat and desktop queue handoff are not implemented. This does not bypass HTTPS restrictions or implement autonomous YouTube Music streaming. Direct HTTP radio was hardware-confirmed; the new multi-track helper requires compilation and hardware validation.
+
+```sh
+cargo test -p limusic-dlna --all-targets
+```
