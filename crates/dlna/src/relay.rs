@@ -1,4 +1,4 @@
-//! A per-session, single-file HTTP server. Never exposes the loopback proxy or local filesystem.
+//! A per-session, bounded MP3 HTTP server. Never exposes the loopback proxy or local filesystem.
 use anyhow::{ensure, Context, Result};
 use http_body_util::Full;
 use hyper::{body::{Bytes, Incoming}, header, server::conn::http1, service::service_fn, Method, Request, Response, StatusCode};
@@ -11,7 +11,7 @@ const FEATURES: &str = "DLNA.ORG_PN=MP3;DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FL
 const MAX_CONNECTIONS: usize = 8;
 
 pub struct Mp3Relay {
-    url: String,
+    urls: Vec<String>,
     task: JoinHandle<()>,
 }
 
@@ -24,18 +24,31 @@ impl Mp3Relay {
     /// `port=0` lets the OS pick a port; use a fixed port if a firewall rule is needed.
     /// The socket is bound to the local IPv4 address selected by the route to the renderer.
     pub async fn start(file: &Path, renderer: Ipv4Addr, port: u16) -> Result<Self> {
+        Self::start_many(&[file], renderer, port).await
+    }
+
+    /// One listener, one random path per prepared file, a shared 128 MiB memory limit.
+    /// No filesystem paths from requests are ever opened.
+    pub async fn start_many(files: &[&Path], renderer: Ipv4Addr, port: u16) -> Result<Self> {
         ensure!(super::lan_address(renderer), "expected a private/link-local renderer address");
-        let file = std::fs::File::open(file).context("open prepared MP3")?;
-        let meta = file.metadata()?;
-        ensure!(meta.is_file() && meta.len() > 0 && meta.len() <= MAX_FILE,
-            "expected a nonempty regular MP3 file, at most 128 MiB");
-        // Bounded even if the file grows between metadata and read. No blocking disk reads on tokio.
-        let data = tokio::task::spawn_blocking(move || -> Result<Bytes> {
+        ensure!(!files.is_empty() && files.len() <= 200, "expected 1 to 200 MP3s");
+        let paths: Vec<_> = files.iter().map(|p| p.to_path_buf()).collect();
+        let assets = tokio::task::spawn_blocking(move || -> Result<Vec<Bytes>> {
             use std::io::Read;
-            let mut data = Vec::new();
-            file.take(MAX_FILE + 1).read_to_end(&mut data)?;
-            ensure!(!data.is_empty() && data.len() as u64 <= MAX_FILE, "MP3 size outside limits");
-            Ok(Bytes::from(data))
+            let mut assets = Vec::new();
+            let mut remaining = MAX_FILE;
+            for path in paths {
+                let file = std::fs::File::open(path).context("open prepared MP3")?;
+                let meta = file.metadata()?;
+                ensure!(meta.is_file() && meta.len() > 0 && meta.len() <= remaining,
+                    "MP3 queue exceeds shared 128 MiB limit or contains an invalid file");
+                let mut data = Vec::new();
+                file.take(remaining + 1).read_to_end(&mut data)?;
+                ensure!(!data.is_empty() && data.len() as u64 <= remaining, "MP3 queue size outside limits");
+                remaining -= data.len() as u64;
+                assets.push(Bytes::from(data));
+            }
+            Ok(assets)
         }).await??;
         let route = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
         route.connect((renderer, 1900))?;
@@ -44,10 +57,13 @@ impl Mp3Relay {
         let listener = TcpListener::bind(SocketAddrV4::new(local, port)).await?;
         let port = listener.local_addr()?.port();
         let token = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
-        let path = format!("/{token}/test.mp3");
-        let url = format!("http://{local}:{port}{path}");
-        eprintln!("DLNA relay: {local}:{port}, renderer {renderer}, {} bytes", data.len());
-        let track = Arc::new(Track { data, path });
+        let tracks: Vec<Track> = assets.into_iter().enumerate().map(|(i, data)| {
+            let path = format!("/{token}/track{}.mp3", i + 1);
+            Track { data, path }
+        }).collect();
+        let urls = tracks.iter().map(|track| format!("http://{local}:{port}{}", track.path)).collect();
+        eprintln!("DLNA relay: {local}:{port}, renderer {renderer}, {} bytes", tracks.iter().map(|t| t.data.len()).sum::<usize>());
+        let tracks = Arc::new(tracks);
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -65,13 +81,16 @@ impl Mp3Relay {
                             continue;
                         }
                         if connections.len() >= MAX_CONNECTIONS { continue; }
-                        let track = track.clone();
+                        let tracks = tracks.clone();
                         connections.spawn(async move {
-                            let service = service_fn(move |request| {
-                                let track = track.clone();
+                            let service = service_fn(move |request: Request<Incoming>| {
+                                let tracks = tracks.clone();
                                 async move {
                                     let method = request.method().clone();
-                                    let response = serve(request, &track);
+                                    let response = match tracks.iter().find(|t| request.uri().path_and_query().map(|p| p.as_str()) == Some(t.path.as_str())) {
+                                        Some(track) => serve(request, track),
+                                        None => empty(StatusCode::NOT_FOUND),
+                                    };
                                     eprintln!("DLNA relay: {method} from {} -> {}", peer.ip(), response.status());
                                     Ok::<_, Infallible>(response)
                                 }
@@ -86,10 +105,11 @@ impl Mp3Relay {
                 }
             }
         });
-        Ok(Self { url, task })
+        Ok(Self { urls, task })
     }
 
-    pub fn url(&self) -> &str { &self.url }
+    pub fn url(&self) -> &str { &self.urls[0] }
+    pub fn urls(&self) -> &[String] { &self.urls }
 
     /// Wait for the listener to close before another track binds the same fixed port.
     pub async fn shutdown(mut self) {

@@ -3601,6 +3601,7 @@ dependencies = [
  "reqwest 0.12.28",
  "roxmltree",
  "serde",
+ "serde_json",
  "socket2 0.6.4",
  "tokio",
 ]

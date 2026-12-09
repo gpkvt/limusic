@@ -19,3 +19,17 @@ The Linux AppImage uses the host `/usr/bin/ffmpeg` when present, without AppImag
 Before starting a track, Limusic revalidates the selected renderer's description and service URLs against its UDN. Idle selections follow newly discovered endpoints for the same UDN; active relays are never retargeted mid-track. If regrouping creates a different UDN, refresh and select the new group. DLNA connection errors retain their LAN-specific operation instead of being presented as YouTube connectivity failures.
 
 Startup resume waits until the renderer reports PLAYING and owns the current relay URI. UPnP Seek error 701 is retried within an eight-second total readiness budget. A renderer that still cannot seek continues playing, with a single notice rather than a warning on the initial transient failure. The app does not seek a stream owned by another controller.
+
+## Experimental QPlay queue API
+
+Libratone hardware tests confirmed the QPlay JSON queue schema and sequence SetAVTransportURI, SetTracksInfo (StartingIndex=-1, NextIndex=-1), Seek TRACK_NR 1, Play. Automatic advancement worked on three local MP3s; grouped audible playback was confirmed with Links as leader. One earlier attempt lost the group endpoint; the cause is unresolved. HTTP Internet radio works without a notebook relay; HTTPS radio and a finite HTTPS MP3 both failed at track selection (710), while ordinary DLNA rejected HTTPS (716). YouTube Music currently resolves HTTPS Opus/WebM URLs with IP and token parameters, so autonomous YouTube playback is not supported.
+
+The Rust crate now exposes opt-in QPlay discovery and queue submission and a bounded multi-file MP3 relay (128 MiB aggregate, selected renderer IP only). The experimental example uses explicit stopped-queue replacement, verifies insertion/selection, and never sends Next to advance the queue. It is not wired into the desktop device picker or queue monitor yet; the existing desktop DLNA path remains the default. No automatic fallback from a partially submitted native queue is attempted. If a group endpoint changes, rediscover before retrying. The relay mode requires the notebook to stay online. HTTP mode hands over media and exits; only use resources that may be transmitted without TLS. No credentials or signed YouTube URLs should be submitted.
+
+```sh
+cargo test -p limusic-dlna --lib
+cargo run -p limusic-dlna --example qplay -- http http://192.168.42.131:49152/description.xml 0 http://ice5.somafm.com/groovesalad-128-mp3
+cargo run -p limusic-dlna --example qplay -- relay http://192.168.42.131:49152/description.xml 12 /tmp/track1.mp3 12 /tmp/track2.mp3
+```
+
+Close Limusic and stop playback first. The HTTP example leaves the radio playing; stop it with the speaker's normal controls. Relay mode uses prepared MP3s only and stops its owned queue on exit where possible. No FRITZ!Box is required. Rust implementation has not yet been compiled or hardware-tested; the sequence itself was validated using the Python experiments.

@@ -12,6 +12,8 @@ use tokio::{net::UdpSocket, time::{timeout_at, Instant}};
 
 mod relay;
 pub use relay::Mp3Relay;
+mod qplay;
+pub use qplay::{QPlayQueue, QPlayTrack};
 
 const SSDP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
 const TARGET: &str = "urn:schemas-upnp-org:device:MediaRenderer:1";
@@ -31,6 +33,8 @@ pub struct Renderer {
     transport: Service,
     #[serde(skip)]
     rendering: Option<Service>,
+    #[serde(skip)]
+    qplay: Option<Service>,
 }
 
 #[derive(Clone, Debug)]
@@ -83,7 +87,10 @@ fn service(device: Node<'_, '_>, base: &Url, source: Ipv4Addr, kind: &str) -> Op
     let list = child(device, "serviceList")?;
     for node in list.children().filter(|n| n.is_element() && n.tag_name().name() == "service") {
         let ty = value(node, "serviceType");
-        if !versioned_type(&ty, "service", kind) { continue; }
+        let matches = if kind == "QPlay" {
+            ty == "urn:schemas-tencent-com:service:QPlay:1"
+        } else { versioned_type(&ty, "service", kind) };
+        if !matches { continue; }
         let path = value(node, "controlURL");
         if path.is_empty() { continue; }
         if let Ok(url) = base.join(&path) {
@@ -107,7 +114,8 @@ fn parse_description(xml: &str, url: &Url, source: Ipv4Addr) -> Result<Renderer>
         let Some(transport) = service(device, &base, source, "AVTransport") else { continue; };
         return Ok(Renderer { name, udn, address: source, manufacturer: value(device, "manufacturer"),
             model: value(device, "modelDescription"), description: url.clone(), transport,
-            rendering: service(device, &base, source, "RenderingControl") });
+            rendering: service(device, &base, source, "RenderingControl"),
+            qplay: service(device, &base, source, "QPlay") });
     }
     bail!("no usable MediaRenderer in description")
 }
@@ -347,7 +355,7 @@ fn mp3_metadata(uri: &str) -> String {
 async fn soap(service: &Service, action: &str, arguments: &[(&str, &str)]) -> Result<String> {
     let mut fields = String::new();
     for (key, val) in arguments { fields.push_str(&format!("<{key}>{}</{key}>", escape(val))); }
-    let body = format!(r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:{action} xmlns:u="{}">{fields}</u:{action}></s:Body></s:Envelope>"#, service.kind);
+    let body = format!(r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:{action} xmlns:u="{}">{fields}</u:{action}></s:Body></s:Envelope>"#, service.kind);
     let response = client()?.post(service.control.clone())
         .header("Content-Type", "text/xml; charset=utf-8")
         .header("SOAPAction", format!("\"{}#{action}\"", service.kind))
@@ -446,6 +454,14 @@ mod tests {
         assert_eq!(group.udn, standalone.udn);
         assert_eq!(group.description_url(), url.as_str());
         assert_eq!(group.transport.control.as_str(), "http://192.168.42.131:49152/upnp/control/rendertransport1");
+    }
+    #[test]
+    fn qplay_service_is_exact_and_same_host() {
+        let url = Url::parse("http://192.168.42.131:49152/").unwrap();
+        let xml = XML.replace("</serviceList>", "<service><serviceType>urn:schemas-tencent-com:service:QPlay:1</serviceType><controlURL>/qplay</controlURL></service></serviceList>");
+        assert!(parse_description(&xml, &url, addr()).unwrap().supports_qplay());
+        assert!(!parse_description(&xml.replace("/qplay", "http://192.168.42.132/qplay"), &url, addr()).unwrap().supports_qplay());
+        assert!(!parse_description(XML, &url, addr()).unwrap().supports_qplay());
     }
     #[test]
     fn reject_other_hosts_and_credentials() {
