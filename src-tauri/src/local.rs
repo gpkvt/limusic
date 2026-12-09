@@ -28,19 +28,18 @@ const FOLDERS_SETTING: &str = "local_folders";
 /// Bumped whenever `read_track` starts producing different titles, artists or album keys. The scan
 /// normally trusts stored rows whose file hasn't changed; after a bump it re-reads everything once,
 /// so a library isn't left half-parsed by the old rules and half by the new ones.
-const SCAN_VERSION: &str = "8";
+const SCAN_VERSION: &str = "9";
 const SCAN_VERSION_SETTING: &str = "local_scan_version";
 
 /// Extensions we pick up. Playback itself is mpv, which decodes far more than this — the list is
 /// only about what a music folder plausibly holds, so a scan doesn't try to probe every stray file.
 const AUDIO_EXT: [&str; 16] = [
     "mp3", "flac", "m4a", "m4b", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "ape",
-    "wv", "mka",
-    "webm",
+    "wv", "mka", "webm",
 ];
 /// Cover images sitting next to the tracks, in preference order (used when nothing is embedded).
 const COVER_FILES: [&str; 6] =
-    ["cover.jpg", "cover.png", "folder.jpg", "folder.png", "front.jpg", "album.jpg"];
+    ["cover.png", "cover.jpg", "folder.png", "folder.jpg", "front.jpg", "album.jpg"];
 
 /// What an untagged file's artist reads as. Shared so the scrobbler can refuse to send it: a
 /// Last.fm profile full of "Unknown artist" is worse than a gap.
@@ -116,6 +115,9 @@ pub fn remove_folder(db: &Db, path: &str) {
 pub fn scan(db: &Db, covers_dir: &Path) -> LocalLibrary {
     let before: HashSet<String> = card_ids_of(&db.local_tracks(None));
     let known = db.local_mtimes();
+    let previous: HashMap<String, Option<String>> = db.local_tracks(None).into_iter()
+        .map(|t| (t.path, t.cover)).collect();
+    let mut playlists = Vec::new();
     let reparse = db.get_setting(SCAN_VERSION_SETTING).as_deref() != Some(SCAN_VERSION);
     let mut found: HashSet<String> = HashSet::new();
     let mut fresh: Vec<LocalTrack> = Vec::new();
@@ -123,10 +125,15 @@ pub fn scan(db: &Db, covers_dir: &Path) -> LocalLibrary {
     let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
     for folder in folders(db) {
         walk(Path::new(&folder), 0, &mut seen_dirs, &mut |file| {
+            if is_playlist(file) {
+                playlists.push(file.to_path_buf());
+                return;
+            }
             let path = file.to_string_lossy().to_string();
             let mtime = mtime_of(file);
             found.insert(path.clone());
-            if !reparse && known.get(&path) == Some(&mtime) {
+            if !reparse && known.get(&path) == Some(&mtime)
+                && !folder_cover_changed(file, previous.get(&path).and_then(|p| p.as_deref()), covers_dir) {
                 return; // unchanged since the last scan
             }
             fresh.push(read_track(file, &path, mtime, covers_dir));
@@ -146,6 +153,7 @@ pub fn scan(db: &Db, covers_dir: &Path) -> LocalLibrary {
     }
 
     let tracks = db.local_tracks(None);
+    import_playlists(db, &playlists, &tracks);
     let after: HashSet<String> = card_ids_of(&tracks);
     // Ids the UI may still be showing: the deleted songs, plus the albums and artists that lost
     // their last track.
@@ -180,7 +188,7 @@ fn walk(dir: &Path, depth: usize, seen: &mut HashSet<PathBuf>, on_file: &mut imp
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         if meta.is_dir() {
             walk(&path, depth + 1, seen, on_file);
-        } else if meta.is_file() && is_audio(&path) {
+        } else if meta.is_file() && (is_audio(&path) || is_playlist(&path)) {
             on_file(&path);
         }
     }
@@ -191,6 +199,79 @@ fn is_audio(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|e| AUDIO_EXT.contains(&e.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
+}
+
+fn is_playlist(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
+}
+
+/// Read only local, indexed audio files. Relative entries are relative to the playlist itself,
+/// not the current directory; no URL fetching, shell expansion or arbitrary file import.
+fn playlist_entries(text: &str, source: &Path, tracks: &HashMap<PathBuf, &LocalTrack>)
+    -> (Vec<(String, String)>, usize)
+{
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    let mut missing = 0;
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let path = if line.starts_with("file:") {
+            reqwest::Url::parse(line).ok().and_then(|u| {
+                if u.host_str().is_some_and(|h| h != "localhost") { return None; }
+                u.to_file_path().ok()
+            })
+        } else if line.contains("://") {
+            None
+        } else {
+            Some(source.parent().unwrap_or_else(|| Path::new(".")).join(line))
+        };
+        let track = path.and_then(|p| p.canonicalize().ok())
+            .and_then(|p| tracks.get(&p).copied());
+        let Some(track) = track else { missing += 1; continue; };
+        let song = to_song(track);
+        if seen.insert(song.video_id.clone()) {
+            if let Ok(json) = serde_json::to_string(&song) {
+                rows.push((song.video_id, json));
+            }
+        }
+    }
+    (rows, missing)
+}
+
+fn import_playlists(db: &Db, sources: &[PathBuf], tracks: &[LocalTrack]) {
+    if sources.is_empty() { return; }
+    use std::io::Read;
+    let mut indexed = HashMap::new();
+    for track in tracks {
+        if let Ok(path) = Path::new(&track.path).canonicalize() {
+            indexed.entry(path).or_insert(track);
+        }
+    }
+    for source in sources {
+        let result = (|| -> anyhow::Result<()> {
+            let canonical = source.canonicalize()?;
+            anyhow::ensure!(canonical.is_file(), "not a regular playlist");
+            let mut bytes = Vec::new();
+            std::fs::File::open(&canonical)?.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes.len() <= 4 * 1024 * 1024, "playlist too large");
+            let text = std::str::from_utf8(&bytes)?;
+            let (rows, missing) = playlist_entries(text, source, &indexed);
+            // Do not empty or truncate a previously imported playlist when a disk is unplugged
+            // or some tracks cannot be resolved. Retry once those entries are available.
+            if missing > 0 {
+                tracing::warn!(count = missing, "M3U has unresolved entries");
+                return Ok(());
+            }
+            if rows.is_empty() { return Ok(()); }
+            let title = format!("local: {}", source.file_stem().and_then(|s| s.to_str()).unwrap_or("Playlist"));
+            let cover = folder_cover(source.parent());
+            db.sync_m3u_playlist(&canonical.to_string_lossy(), &title, &rows, cover.as_deref(), crate::db::now_secs())?;
+            Ok(())
+        })();
+        if let Err(error) = result { tracing::warn!(%error, "local M3U import failed"); }
+    }
 }
 
 fn mtime_of(path: &Path) -> i64 {
@@ -341,15 +422,15 @@ fn read_track(file: &Path, path: &str, mtime: i64, covers_dir: &Path) -> LocalTr
             (name, key)
         }
     };
-    // Artwork comes from the file itself, or from a real album it belongs to. A file with no album
-    // tag has neither: it sits in a folder next to unrelated downloads, so neither the folder's
-    // picture nor a neighbour's embedded art is its cover. Its own picture (cached per file, not
-    // per pseudo-album) or nothing, and the UI draws a music note for nothing.
-    let cover = if tagged_album {
-        cover_for(&album_key, tag, dir, covers_dir)
-    } else {
-        embedded_cover(&format!("file-{}", short_digest(path)), tag, covers_dir)
-    };
+    // Explicit folder artwork takes precedence, including untagged tracks. Otherwise use the
+    // existing embedded album or per-file picture fallback.
+    let cover = folder_cover(dir).or_else(|| {
+        if tagged_album {
+            cover_for(&album_key, tag, dir, covers_dir)
+        } else {
+            embedded_cover(&format!("file-{}", short_digest(path)), tag, covers_dir)
+        }
+    });
 
     LocalTrack {
         path: path.to_owned(),
@@ -466,6 +547,27 @@ fn short_digest(s: &str) -> String {
     }
     // Low 48 bits: exactly 12 hex digits, so a key's length is predictable.
     format!("{:012x}", h & 0xffff_ffff_ffff)
+}
+
+fn folder_cover(dir: Option<&Path>) -> Option<String> {
+    let dir = dir?;
+    COVER_FILES.iter().map(|name| dir.join(name)).find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn folder_cover_changed(file: &Path, old: Option<&str>, covers_dir: &Path) -> bool {
+    let current = folder_cover(file.parent());
+    match current.as_deref() {
+        Some(cover) => old != Some(cover),
+        None => old.is_some_and(|p| !Path::new(p).starts_with(covers_dir)),
+    }
+}
+
+fn artist_picture<'a>(tracks: impl IntoIterator<Item = &'a LocalTrack>) -> Option<String> {
+    tracks.into_iter().filter_map(|t| {
+        let path = Path::new(&t.path).parent()?.join("artist.png");
+        path.is_file().then(|| path.to_string_lossy().into_owned())
+    }).min()
 }
 
 /// The album's cover: the first embedded picture (written once into `covers_dir`), else an image
@@ -620,7 +722,7 @@ fn artists_of(tracks: &[LocalTrack]) -> Vec<BrowseItem> {
                 subtitle: Some(format!("{} song{}", n, if n == 1 { "" } else { "s" })),
                 // The face is the first track that has artwork — an artist has no portrait of
                 // their own on disk, so a cover from their music is the closest thing.
-                thumbnail: ts.iter().find_map(|t| t.cover.clone()),
+                thumbnail: artist_picture(ts.iter().copied()).or_else(|| ts.iter().find_map(|t| t.cover.clone())),
                 duration: None,
                 album_id: None,
                 artist_runs: Vec::new(),
@@ -669,7 +771,9 @@ pub fn album_page(db: &Db, album_key: &str) -> AlbumPage {
 pub fn artist_page(db: &Db, name: &str) -> AlbumPage {
     let tracks: Vec<LocalTrack> =
         db.local_tracks(None).into_iter().filter(|t| primary_artist(&t.artist) == name).collect();
-    page_of(Some(name.to_owned()), None, &tracks)
+    let mut page = page_of(Some(name.to_owned()), None, &tracks);
+    if let Some(picture) = artist_picture(&tracks) { page.thumbnail = Some(picture); }
+    page
 }
 
 /// The shared body of both: a title, a track list, and nothing YouTube-shaped.
@@ -787,6 +891,38 @@ pub fn covers_dir(app: &tauri::AppHandle) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_playlist_once_and_preserves_order() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let dir = std::env::temp_dir().join(format!("limusic-m3u-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.mp3", "b.mp3", "cover.png", "artist.png"] {
+            std::fs::write(dir.join(name), b"test").unwrap();
+        }
+        std::fs::write(dir.join("Mix.m3u8"), "\u{feff}#EXTM3U\nb.mp3\na.mp3\nb.mp3\n").unwrap();
+        add_folder(&db, dir.to_string_lossy().into_owned());
+        let lib = scan(&db, &dir.join("cache"));
+        assert_eq!(lib.songs.len(), 2);
+        assert!(lib.songs.iter().all(|s| s.thumbnail.as_deref().unwrap().ends_with("cover.png")));
+        assert!(lib.artists.iter().all(|s| s.thumbnail.as_deref().unwrap().ends_with("artist.png")));
+        let playlist = db.local_playlists().pop().unwrap();
+        assert_eq!(playlist.title, "local: Mix");
+        let first = db.local_playlist_tracks(playlist.id);
+        assert_eq!(first.len(), 2);
+        assert!(first[0].1.contains("b.mp3"));
+        scan(&db, &dir.join("cache"));
+        assert_eq!(db.local_playlists().len(), 1);
+        assert_eq!(db.local_playlist_tracks(playlist.id), first);
+        std::fs::write(dir.join("Mix.m3u8"), "a.mp3\nb.mp3\n").unwrap();
+        scan(&db, &dir.join("cache"));
+        let second = db.local_playlist_tracks(playlist.id);
+        assert_eq!(second[0].0, first[1].0);
+        std::fs::write(dir.join("Mix.m3u8"), "missing.mp3\n").unwrap();
+        scan(&db, &dir.join("cache"));
+        assert_eq!(db.local_playlist_tracks(playlist.id), second);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn webm_and_mka_are_scanned_case_insensitively() {

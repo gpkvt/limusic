@@ -731,6 +731,7 @@ async function runLocal(call: () => Promise<api.LocalLibrary>) {
 	local.loading = true;
 	try {
 		applyLocal(await call());
+		await refreshLocalPlaylists();
 	} catch (e) {
 		local.error = String(e);
 	} finally {
