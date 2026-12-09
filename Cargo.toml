@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/innertube",
     "crates/player",
+    "crates/dlna",
     "crates/listen-protocol",
     "crates/sync-server",
     "crates/karaoke",

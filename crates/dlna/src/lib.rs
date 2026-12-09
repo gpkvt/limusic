@@ -1,0 +1,303 @@
+//! IPv4 LAN DLNA renderer discovery, AVTransport control and a single-track MP3 relay.
+//! The renderer's advertised name/UDN are authoritative: native groups need no vendor logic.
+//! No Spotify protocol, external server, or arbitrary HTTP proxy.
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use reqwest::{Client, Url};
+use roxmltree::{Document, Node};
+use serde::Serialize;
+use socket2::{Domain, Protocol, Socket, Type};
+use std::{collections::{BTreeMap, HashSet}, net::{Ipv4Addr, SocketAddrV4}, time::Duration};
+use tokio::{net::UdpSocket, time::{timeout_at, Instant}};
+
+mod relay;
+pub use relay::Mp3Relay;
+
+const SSDP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
+const TARGET: &str = "urn:schemas-upnp-org:device:MediaRenderer:1";
+const MAX_XML: usize = 256 * 1024;
+const MAX_LOCATIONS: usize = 64;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Renderer {
+    pub udn: String,
+    pub name: String,
+    pub manufacturer: String,
+    pub model: String,
+    pub address: Ipv4Addr,
+    #[serde(skip)]
+    transport: Service,
+    #[serde(skip)]
+    rendering: Option<Service>,
+}
+
+#[derive(Clone, Debug)]
+struct Service {
+    kind: String,
+    control: Url,
+}
+
+fn client() -> Result<Client> {
+    // LAN control must not use the application's Internet proxy or follow a redirect.
+    Ok(Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(12)).build()?)
+}
+
+fn lan_address(ip: Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_link_local()
+}
+
+fn validate_url(url: &Url, source: Ipv4Addr) -> Result<()> {
+    ensure!(lan_address(source) && url.scheme() == "http"
+        && url.host_str().and_then(|host| host.parse::<Ipv4Addr>().ok()) == Some(source)
+        && url.username().is_empty() && url.password().is_none() && url.fragment().is_none(),
+        "unsafe or unsupported renderer URL");
+    Ok(())
+}
+
+fn location(packet: &[u8]) -> Option<Url> {
+    let mut lines = std::str::from_utf8(packet).ok()?.lines();
+    let mut status = lines.next()?.split_whitespace();
+    if !status.next()?.starts_with("HTTP/") || status.next()? != "200" { return None; }
+    lines.filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("location"))
+        .and_then(|(_, value)| Url::parse(value.trim()).ok())
+}
+
+fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
+    node.children().find(|n| n.is_element() && n.tag_name().name() == name)
+}
+
+fn value(node: Node<'_, '_>, name: &str) -> String {
+    child(node, name).and_then(|n| n.text()).unwrap_or_default().trim().to_owned()
+}
+
+fn versioned_type(value: &str, category: &str, kind: &str) -> bool {
+    let prefix = format!("urn:schemas-upnp-org:{category}:{kind}:");
+    value.strip_prefix(&prefix).and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| v >= 1)
+}
+
+fn service(device: Node<'_, '_>, base: &Url, source: Ipv4Addr, kind: &str) -> Option<Service> {
+    let list = child(device, "serviceList")?;
+    for node in list.children().filter(|n| n.is_element() && n.tag_name().name() == "service") {
+        let ty = value(node, "serviceType");
+        if !versioned_type(&ty, "service", kind) { continue; }
+        let path = value(node, "controlURL");
+        if path.is_empty() { continue; }
+        if let Ok(url) = base.join(&path) {
+            if validate_url(&url, source).is_ok() { return Some(Service { kind: ty, control: url }); }
+        }
+    }
+    None
+}
+
+fn parse_description(xml: &str, url: &Url, source: Ipv4Addr) -> Result<Renderer> {
+    validate_url(url, source)?;
+    let doc = Document::parse(xml).context("invalid UPnP description")?;
+    let base_text = value(doc.root_element(), "URLBase");
+    let base = if base_text.is_empty() { url.clone() } else { url.join(&base_text)? };
+    validate_url(&base, source)?;
+    for device in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "device") {
+        if !versioned_type(&value(device, "deviceType"), "device", "MediaRenderer") { continue; }
+        let name = value(device, "friendlyName");
+        let udn = value(device, "UDN");
+        if name.is_empty() || udn.is_empty() { continue; }
+        let Some(transport) = service(device, &base, source, "AVTransport") else { continue; };
+        return Ok(Renderer { name, udn, address: source, manufacturer: value(device, "manufacturer"),
+            model: value(device, "modelDescription"), transport,
+            rendering: service(device, &base, source, "RenderingControl") });
+    }
+    bail!("no usable MediaRenderer in description")
+}
+
+async fn limited_text(mut response: reqwest::Response) -> Result<String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(bytes.len() + chunk.len() <= MAX_XML, "oversized UPnP response");
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
+/// Load a renderer from a known description URL, without SSDP. Only private IPv4 HTTP
+/// endpoints are accepted, with the same restrictions as discovered renderers.
+pub async fn renderer_at(url: &str) -> Result<Renderer> {
+    let url = Url::parse(url)?;
+    let ip: Ipv4Addr = url.host_str().context("missing renderer host")?.parse()?;
+    fetch_renderer(&client()?, url, ip).await
+}
+
+async fn fetch_renderer(client: &Client, url: Url, ip: Ipv4Addr) -> Result<Renderer> {
+    validate_url(&url, ip)?;
+    let response = client.get(url.clone()).send().await?.error_for_status()?;
+    parse_description(&limited_text(response).await?, &url, ip)
+}
+
+/// Fresh SSDP scan, replacing the previous snapshot. IPv4 LAN only.
+pub async fn discover(interface: Option<Ipv4Addr>) -> Result<Vec<Renderer>> {
+    discover_with_options(interface, 0, false).await
+}
+
+/// Use a fixed reply port if a firewall requires an explicit inbound UDP rule.
+/// Search multiple standard targets because not all renderers answer a device-type query.
+pub async fn discover_with_options(interface: Option<Ipv4Addr>, reply_port: u16, verbose: bool) -> Result<Vec<Renderer>> {
+    if let Some(ip) = interface { ensure!(lan_address(ip), "expected LAN IPv4 address"); }
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.bind(&SocketAddrV4::new(interface.unwrap_or(Ipv4Addr::UNSPECIFIED), reply_port).into())?;
+    if let Some(ip) = interface { socket.set_multicast_if_v4(&ip)?; }
+    socket.set_multicast_ttl_v4(2)?;
+    socket.set_nonblocking(true)?;
+    let socket = UdpSocket::from_std(socket.into())?;
+    if verbose { eprintln!("SSDP socket: {}", socket.local_addr()?); }
+    for _ in 0..2 {
+        for target in [TARGET, "urn:schemas-upnp-org:service:AVTransport:1", "upnp:rootdevice", "ssdp:all"] {
+            let message = format!("M-SEARCH * HTTP/1.1\r\nHOST: {SSDP}\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: {target}\r\n\r\n");
+            socket.send_to(message.as_bytes(), SSDP).await?;
+            if verbose { eprintln!("Sent M-SEARCH: {target}"); }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut buffer = [0u8; 8192];
+    let mut seen = HashSet::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    let client = client()?;
+    let mut packets = 0usize;
+    while let Ok(result) = timeout_at(end, socket.recv_from(&mut buffer)).await {
+        let (size, peer) = result?;
+        packets += 1;
+        let std::net::IpAddr::V4(ip) = peer.ip() else { continue; };
+        let Some(url) = location(&buffer[..size]) else {
+            if verbose { eprintln!("SSDP from {peer}: no usable LOCATION"); }
+            continue;
+        };
+        if let Err(error) = validate_url(&url, ip) {
+            if verbose { eprintln!("SSDP from {peer}: rejected LOCATION: {error}"); }
+            continue;
+        }
+        if seen.len() >= MAX_LOCATIONS || !seen.insert(url.clone()) { continue; }
+        if verbose { eprintln!("SSDP from {peer}: fetching {url}"); }
+        let client = client.clone();
+        tasks.spawn(async move {
+            let result = fetch_renderer(&client, url, ip).await;
+            (ip, result)
+        });
+    }
+    let mut devices = BTreeMap::new();
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok((_, Ok(device))) => { devices.insert(device.udn.clone(), device); }
+            Ok((ip, Err(error))) => { if verbose { eprintln!("Description from {ip}: {error:#}"); } }
+            Err(error) => { if verbose { eprintln!("Description task failed: {error}"); } }
+        }
+    }
+    if verbose { eprintln!("SSDP: {packets} packets, {} unique descriptions, {} renderers", seen.len(), devices.len()); }
+    Ok(devices.into_values().collect())
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        .replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+async fn soap(service: &Service, action: &str, arguments: &[(&str, &str)]) -> Result<String> {
+    let mut fields = String::new();
+    for (key, val) in arguments { fields.push_str(&format!("<{key}>{}</{key}>", escape(val))); }
+    let body = format!(r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:{action} xmlns:u="{}">{fields}</u:{action}></s:Body></s:Envelope>"#, service.kind);
+    let response = client()?.post(service.control.clone())
+        .header("Content-Type", "text/xml; charset=utf-8")
+        .header("SOAPAction", format!("\"{}#{action}\"", service.kind))
+        .body(body).send().await?;
+    let status = response.status();
+    let xml = limited_text(response).await?;
+    let document = Document::parse(&xml).context("invalid SOAP response")?;
+    if let Some(fault) = document.descendants().find(|n| n.is_element() && n.tag_name().name() == "Fault") {
+        let error = fault.descendants().find(|n| n.is_element() && n.tag_name().name() == "UPnPError");
+        let details = error.map(|n| format!("{} {}", value(n, "errorCode"), value(n, "errorDescription"))).unwrap_or_else(|| "SOAP fault".into());
+        bail!("{action}: HTTP {status}, {details}");
+    }
+    ensure!(status.is_success(), "{action}: HTTP {status}");
+    let expected = format!("{action}Response");
+    ensure!(document.descendants().any(|n| n.is_element() && n.tag_name().name() == expected.as_str()), "missing {expected}");
+    Ok(xml)
+}
+
+fn response_field(xml: &str, field: &str) -> Result<String> {
+    let doc = Document::parse(xml)?;
+    Ok(doc.descendants().find(|n| n.is_element() && n.tag_name().name() == field)
+        .ok_or_else(|| anyhow!("missing {field}"))?.text().unwrap_or_default().to_owned())
+}
+
+impl Renderer {
+    async fn transport(&self, action: &str, args: &[(&str, &str)]) -> Result<String> {
+        let mut fields = vec![("InstanceID", "0")];
+        fields.extend_from_slice(args);
+        soap(&self.transport, action, &fields).await
+    }
+
+    /// Verified sequence on Libratone: set the HTTP MP3 URI, then play only if accepted.
+    pub async fn load(&self, uri: &str) -> Result<()> {
+        self.transport("SetAVTransportURI", &[("CurrentURI", uri), ("CurrentURIMetaData", "")]).await?;
+        Ok(())
+    }
+    pub async fn play(&self) -> Result<()> { self.transport("Play", &[("Speed", "1")]).await?; Ok(()) }
+    pub async fn pause(&self) -> Result<()> { self.transport("Pause", &[]).await?; Ok(()) }
+    pub async fn stop(&self) -> Result<()> { self.transport("Stop", &[]).await?; Ok(()) }
+    pub async fn state(&self) -> Result<String> {
+        response_field(&self.transport("GetTransportInfo", &[]).await?, "CurrentTransportState")
+    }
+    pub async fn current_uri(&self) -> Result<String> {
+        response_field(&self.transport("GetMediaInfo", &[]).await?, "CurrentURI")
+    }
+    pub async fn position(&self) -> Result<String> {
+        response_field(&self.transport("GetPositionInfo", &[]).await?, "RelTime")
+    }
+    /// Standard UPnP commands below are implemented, but not yet tested on the user's hardware.
+    pub async fn seek(&self, seconds: u64) -> Result<()> {
+        let time = format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+        self.transport("Seek", &[("Unit", "REL_TIME"), ("Target", &time)]).await?;
+        Ok(())
+    }
+    pub async fn set_volume(&self, percent: u8) -> Result<()> {
+        ensure!(percent <= 100, "volume must be between 0 and 100");
+        let service = self.rendering.as_ref().context("renderer has no RenderingControl service")?;
+        soap(service, "SetVolume", &[("InstanceID", "0"), ("Channel", "Master"), ("DesiredVolume", &percent.to_string())]).await?;
+        Ok(())
+    }
+    pub async fn set_mute(&self, muted: bool) -> Result<()> {
+        let service = self.rendering.as_ref().context("renderer has no RenderingControl service")?;
+        soap(service, "SetMute", &[("InstanceID", "0"), ("Channel", "Master"), ("DesiredMute", if muted { "1" } else { "0" })]).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const XML: &str = r#"<root xmlns="urn:schemas-upnp-org:device-1-0"><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType><friendlyName>LINK Bad &amp; Links</friendlyName><UDN>uuid:leader</UDN><manufacturer>Libratone</manufacturer><modelDescription>Libratone Zipp</modelDescription><serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/upnp/control/rendertransport1</controlURL></service></serviceList></device></root>"#;
+    fn addr() -> Ipv4Addr { Ipv4Addr::new(192, 168, 42, 131) }
+    #[test]
+    fn name_and_udn_are_authoritative() {
+        let url = Url::parse("http://192.168.42.131:49152/").unwrap();
+        let group = parse_description(XML, &url, addr()).unwrap();
+        let standalone = parse_description(&XML.replace("LINK Bad &amp; Links", "Links"), &url, addr()).unwrap();
+        assert_eq!(group.name, "LINK Bad & Links");
+        assert_eq!(group.udn, standalone.udn);
+        assert_eq!(group.transport.control.as_str(), "http://192.168.42.131:49152/upnp/control/rendertransport1");
+    }
+    #[test]
+    fn reject_other_hosts_and_credentials() {
+        for value in ["http://192.168.42.132/", "http://127.0.0.1/", "http://user:pass@192.168.42.131/", "https://192.168.42.131/", "http://example.com/"] {
+            assert!(validate_url(&Url::parse(value).unwrap(), addr()).is_err());
+        }
+        let url = Url::parse("http://192.168.42.131:49152/").unwrap();
+        assert!(parse_description(&XML.replace("/upnp/control/rendertransport1", "http://192.168.42.132/control"), &url, addr()).is_err());
+    }
+    #[test]
+    fn ssdp_case_insensitive_location() {
+        assert_eq!(location(b"HTTP/1.1 200 OK\r\nLoCaTiOn: http://192.168.42.131:49152/\r\n\r\n").unwrap().host_str(), Some("192.168.42.131"));
+        assert!(location(b"NOTIFY * HTTP/1.1\r\nLOCATION: http://192.168.42.131/\r\n").is_none());
+    }
+    #[test]
+    fn escape_uri() { assert_eq!(escape("http://a/b?x=1&y=<2>"), "http://a/b?x=1&amp;y=&lt;2&gt;"); }
+}
