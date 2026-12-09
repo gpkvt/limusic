@@ -28,14 +28,15 @@ const FOLDERS_SETTING: &str = "local_folders";
 /// Bumped whenever `read_track` starts producing different titles, artists or album keys. The scan
 /// normally trusts stored rows whose file hasn't changed; after a bump it re-reads everything once,
 /// so a library isn't left half-parsed by the old rules and half by the new ones.
-const SCAN_VERSION: &str = "7";
+const SCAN_VERSION: &str = "8";
 const SCAN_VERSION_SETTING: &str = "local_scan_version";
 
 /// Extensions we pick up. Playback itself is mpv, which decodes far more than this — the list is
 /// only about what a music folder plausibly holds, so a scan doesn't try to probe every stray file.
-const AUDIO_EXT: [&str; 15] = [
+const AUDIO_EXT: [&str; 16] = [
     "mp3", "flac", "m4a", "m4b", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "ape",
     "wv", "mka",
+    "webm",
 ];
 /// Cover images sitting next to the tracks, in preference order (used when nothing is embedded).
 const COVER_FILES: [&str; 6] =
@@ -201,15 +202,107 @@ fn mtime_of(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
+/// Lofty does not read Matroska/WebM tags. Use ffprobe for these containers only.
+fn is_matroska(file: &Path) -> bool {
+    file.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("webm") || e.eq_ignore_ascii_case("mka"))
+}
+
+fn matroska_metadata(file: &Path) -> Option<(lofty::tag::Tag, i64)> {
+    // Use a local absolute path, no shell, and no network protocols. Do not decode audio.
+    let file = file.canonicalize().ok()?;
+    let mut command = std::process::Command::new("ffprobe");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let output = match command
+        .args([
+            "-v", "error", "-protocol_whitelist", "file", "-f", "matroska",
+            "-select_streams", "a:0", "-show_entries",
+            "format=duration:format_tags:stream=duration:stream_tags", "-of", "json", "-i",
+        ])
+        .arg(file)
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| tracing::warn!(%error, "WebM/MKA tags require ffprobe"));
+            return None;
+        }
+    };
+    if !output.status.success() {
+        return None;
+    }
+    parse_matroska_metadata(&serde_json::from_slice(&output.stdout).ok()?)
+}
+
+fn parse_matroska_metadata(data: &serde_json::Value) -> Option<(lofty::tag::Tag, i64)> {
+    let format = &data["format"];
+    let stream = data["streams"].as_array()?.first()?;
+    // FFmpeg writes container tags; some taggers instead use audio-stream tags.
+    // Prefer a nonempty container value, then fall back to the first audio stream.
+    let find = |names: &[&str]| -> Option<String> {
+        for source in [&format["tags"], &stream["tags"]] {
+            if let Some(tags) = source.as_object() {
+                for name in names {
+                    if let Some(value) = tags.iter().find_map(|(key, value)| {
+                        if !key.eq_ignore_ascii_case(name) {
+                            return None;
+                        }
+                        let value = value.as_str()?.trim();
+                        (!value.is_empty()).then(|| value.to_owned())
+                    }) {
+                        return Some(value);
+                    }
+                }
+            }
+        }
+        None
+    };
+    // In-memory adapter only: this tag is never written to the source file.
+    let mut tag = lofty::tag::Tag::new(lofty::tag::TagType::VorbisComments);
+    for (key, names) in [
+        (ItemKey::TrackTitle, &["title"][..]),
+        (ItemKey::TrackArtist, &["artist"][..]),
+        (ItemKey::AlbumTitle, &["album"][..]),
+        (ItemKey::AlbumArtist, &["album_artist", "albumartist", "album artist"][..]),
+        (ItemKey::TrackNumber, &["track", "tracknumber", "track_number", "part_number"][..]),
+        (ItemKey::DiscNumber, &["disc", "discnumber", "disc_number", "disk"][..]),
+    ] {
+        if let Some(value) = find(names) {
+            tag.insert_text(key, value);
+        }
+    }
+    let duration_secs = [format, stream]
+        .iter()
+        .filter_map(|source| source["duration"].as_str()?.parse::<f64>().ok())
+        .find(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value as i64)
+        .unwrap_or(0);
+    Some((tag, duration_secs))
+}
+
 /// Read one file's tags. Missing tags fall back to the filename and the parent folder, and a file
 /// lofty can't parse at all is still listed from its filename — mpv plays far more formats than
 /// any tag reader understands, and a track that silently never appears is worse than one with a
 /// thin label.
 fn read_track(file: &Path, path: &str, mtime: i64, covers_dir: &Path) -> LocalTrack {
-    let tagged = lofty::probe::Probe::open(file).ok().and_then(|p| p.read().ok());
-    let duration_secs =
-        tagged.as_ref().map(|t| t.properties().duration().as_secs() as i64).unwrap_or(0);
-    let tag = tagged.as_ref().and_then(|t| t.primary_tag().or_else(|| t.first_tag()));
+    let matroska = if is_matroska(file) { matroska_metadata(file) } else { None };
+    let tagged = if matroska.is_none() {
+        lofty::probe::Probe::open(file).ok().and_then(|p| p.read().ok())
+    } else {
+        None
+    };
+    let duration_secs = matroska.as_ref().map(|(_, duration)| *duration).unwrap_or_else(|| {
+        tagged.as_ref().map(|t| t.properties().duration().as_secs() as i64).unwrap_or(0)
+    });
+    let tag = matroska.as_ref().map(|(tag, _)| tag)
+        .or_else(|| tagged.as_ref().and_then(|t| t.primary_tag().or_else(|| t.first_tag())));
     let str_tag = |get: fn(&lofty::tag::Tag) -> Option<std::borrow::Cow<'_, str>>| {
         tag.and_then(get).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     };
@@ -694,6 +787,62 @@ pub fn covers_dir(app: &tauri::AppHandle) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webm_and_mka_are_scanned_case_insensitively() {
+        for name in ["track.webm", "track.WEBM", "track.mka", "track.MKA"] {
+            assert!(is_audio(Path::new(name)));
+            assert!(is_matroska(Path::new(name)));
+        }
+        assert!(!is_matroska(Path::new("track.opus")));
+        assert!(!is_audio(Path::new("notes.txt")));
+    }
+
+    #[test]
+    fn matroska_tags_prefer_container_and_fall_back_to_audio_stream() {
+        let data = serde_json::json!({
+            "format": {"duration": "123.9", "tags": {
+                "title": "  Écho  ", "ARTIST": "Band", "ALBUM": "Record",
+                "ALBUM_ARTIST": "Various Artists", "track": "07/12", "DISC": "2/3"
+            }},
+            "streams": [{"tags": {"TITLE": "Wrong title", "ARTIST": "Wrong artist"}}]
+        });
+        let (tag, duration) = parse_matroska_metadata(&data).unwrap();
+        assert_eq!(tag.title().as_deref(), Some("Écho"));
+        assert_eq!(tag.artist().as_deref(), Some("Band"));
+        assert_eq!(tag.album().as_deref(), Some("Record"));
+        assert_eq!(tag.get_string(&ItemKey::AlbumArtist), Some("Various Artists"));
+        assert_eq!(number(Some(&tag), &ItemKey::TrackNumber), 7);
+        assert_eq!(number(Some(&tag), &ItemKey::DiscNumber), 2);
+        assert_eq!(duration, 123);
+
+        let data = serde_json::json!({
+            "format": {"duration": "N/A", "tags": {"ARTIST": "  "}},
+            "streams": [{"duration": "42.5", "tags": {
+                "artist": "Stream Artist", "TRACKNUMBER": "3", "albumartist": "Owner"
+            }}]
+        });
+        let (tag, duration) = parse_matroska_metadata(&data).unwrap();
+        assert_eq!(tag.title(), None);
+        assert_eq!(tag.artist().as_deref(), Some("Stream Artist"));
+        assert_eq!(tag.get_string(&ItemKey::AlbumArtist), Some("Owner"));
+        assert_eq!(number(Some(&tag), &ItemKey::TrackNumber), 3);
+        assert_eq!(duration, 42);
+    }
+
+    #[test]
+    fn matroska_missing_or_malformed_metadata_is_safe() {
+        assert!(parse_matroska_metadata(&serde_json::json!({})).is_none());
+        assert!(parse_matroska_metadata(&serde_json::json!({"streams": []})).is_none());
+        let data = serde_json::json!({"streams": [{}], "format": {
+            "duration": "NaN", "tags": {"TITLE": 123, "ARTIST": null}
+        }});
+        let (tag, duration) = parse_matroska_metadata(&data).unwrap();
+        assert_eq!(tag.title(), None);
+        assert_eq!(tag.artist(), None);
+        assert_eq!(duration, 0);
+    }
+
 
     /// Test helper: the fields a grouping test cares about, the rest defaulted.
     fn track(path: &str, artist: &str, album: &str, key: &str) -> LocalTrack {
