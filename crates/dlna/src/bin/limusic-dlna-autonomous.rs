@@ -15,7 +15,7 @@ fn http_url(value: &str) -> Result<Url> {
         url.scheme() == "http" && url.host_str().is_some()
             && url.username().is_empty() && url.password().is_none()
             && url.query().is_none() && url.fragment().is_none(),
-        "use a public HTTP audio URL without credentials, query parameters or fragments"
+        "use an HTTP audio URL without credentials, query parameters or fragments"
     );
     Ok(url)
 }
@@ -138,21 +138,22 @@ async fn main() -> Result<()> {
             let data = prepare(&files).await?;
             let renderer = renderer_at(&description).await?;
             let relay = Mp3Relay::start_bytes(data, renderer.address, port).await?;
-            // Register shutdown before issuing playback so termination closes the owned relay.
-            let signal = shutdown_signal();
-            tokio::pin!(signal);
-            let result = tokio::select! {
-                result = start(&renderer, relay.url()) => {
-                    match result {
-                        Ok(()) => {
-                            println!("Playing on {}. No track-advance commands will be sent.", renderer.name);
-                            println!("Relay host must stay online; Ctrl+C or SIGTERM stops the owned stream.");
-                            signal.await
-                        }
-                        Err(error) => Err(error),
+            // Let the bounded SOAP sequence finish before stopping it. Cancelling an
+            // in-flight Play request could race a subsequent Stop on the renderer.
+            let signal = tokio::spawn(shutdown_signal());
+            let result = match start(&renderer, relay.url()).await {
+                Ok(()) => {
+                    println!("Playing on {}. No track-advance commands will be sent.", renderer.name);
+                    println!("Relay host must stay online; Ctrl+C or SIGTERM stops the owned stream.");
+                    match signal.await {
+                        Ok(result) => result,
+                        Err(error) => Err(error.into()),
                     }
                 }
-                result = &mut signal => result,
+                Err(error) => {
+                    signal.abort();
+                    Err(error)
+                }
             };
             stop_owned(&renderer, relay.url()).await;
             relay.shutdown().await;
