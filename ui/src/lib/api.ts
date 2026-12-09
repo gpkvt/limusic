@@ -563,6 +563,7 @@ export const ambientFrame = (after: number) =>
 
 /** What the event stream already reported, for a webview that started after it did. */
 export interface PlaybackSnapshot {
+	dlna?: DlnaRenderer | null;
 	speed: number;
 	semitones: number;
 	reverb: Reverb;
@@ -1902,6 +1903,18 @@ export const linkForget = () => invoke<void>('link_forget');
 export const linkContinueHere = () => invoke<void>('link_continue_here');
 /** The device picker: play on `deviceId`, or on this desktop when it is empty. */
 export const linkPlayOn = (deviceId: string) => invoke<void>('link_play_on', { deviceId });
+export interface DlnaRenderer {
+	udn: string;
+	name: string;
+	manufacturer: string;
+	model: string;
+	address: string;
+}
+export const dlnaDiscover = () => invoke<DlnaRenderer[]>('dlna_discover');
+export const dlnaAddRenderer = (location: string) => invoke<DlnaRenderer>('dlna_add_renderer', { location });
+export const dlnaSelect = (udn: string) => invoke<void>('dlna_select', { udn });
+export const onDlnaOutput = (cb: (renderer: DlnaRenderer | null) => void) =>
+	listen<DlnaRenderer | null>('dlna-output', (e) => cb(e.payload));
 export const onLinkState = (cb: (s: LinkState) => void): Promise<UnlistenFn> =>
 	listen<LinkState>('link-state', (e) => cb(e.payload));
 

@@ -1478,6 +1478,7 @@ pub fn run() {
             // Pump mpv events → UI events + queue advance. context/11 events, context/14 §TrackEnded.
             #[cfg(any(target_os = "linux", windows))]
             let video_state = app_state.clone();
+            app_state.spawn_dlna_monitor();
             spawn_event_pump(app_state, handle, events);
 
             // Prewarm the webviews off the first-play path (context/04 §startup). The delays let
@@ -1751,6 +1752,9 @@ pub fn run() {
             commands::link_sync_look,
             commands::link_continue_here,
             commands::link_play_on,
+            commands::dlna_discover,
+            commands::dlna_add_renderer,
+            commands::dlna_select,
             commands::get_lyrics,
             commands::choose_lyrics_source,
             commands::set_lyrics_offset,
@@ -1879,6 +1883,11 @@ pub fn run() {
             if let tauri::RunEvent::Exit = &event {
                 if let Some(state) = handle.try_state::<Arc<AppState>>() {
                     state.flush_position();
+                    if state.dlna_active() {
+                        tauri::async_runtime::block_on(async {
+                            let _ = tokio::time::timeout(Duration::from_secs(3), state.dlna_shutdown()).await;
+                        });
+                    }
                 }
                 mini::save_position(handle);
             }
@@ -1948,6 +1957,7 @@ fn spawn_event_pump(
     tauri::async_runtime::spawn(async move {
         let mut throttle = PositionThrottle::new();
         while let Some(ev) = events.recv().await {
+            if state.dlna_active() { continue; } // the renderer monitor owns playback events
             match ev {
                 PlayerEvent::Position(p) => {
                     // Quiet while the windows show another linked device's playback.

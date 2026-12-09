@@ -36,6 +36,7 @@ export const playback = $state({
 	positionAt: 0,
 	duration: 0,
 	volume: 100,
+	dlna: null as api.DlnaRenderer | null,
 	// Session effects, seeded from the backend and mirrored between windows. Never persisted.
 	speed: 1,
 	semitones: 0,
@@ -731,6 +732,7 @@ async function runLocal(call: () => Promise<api.LocalLibrary>) {
 	local.loading = true;
 	try {
 		applyLocal(await call());
+		await refreshLocalPlaylists();
 	} catch (e) {
 		local.error = String(e);
 	} finally {
@@ -1162,6 +1164,7 @@ let volFrame: number | null = null;
 
 export function dragVolume(v: number) {
 	playback.volume = v;
+	if (playback.dlna) return; // one SOAP command on release rather than one per frame
 	if (volFrame !== null) return;
 	volFrame = requestAnimationFrame(() => {
 		volFrame = null;
@@ -1176,7 +1179,8 @@ export function commitVolume(v: number) {
 		volFrame = null;
 	}
 	playback.volume = v;
-	api.setVolume(v);
+	api.setVolume(v).catch((e) => toast.error(String(e)));
+	if (playback.dlna) return;
 	// Persisted here rather than in Rust's `set_volume`: a drag calls that once per frame and every
 	// settings write is an fsync. A commit is one per gesture, and it's the level to reopen at.
 	api.setSetting('volume', String(v)).catch(() => {});
@@ -2073,6 +2077,7 @@ export function initApp(mini = false): () => void {
 		}),
 		api.onDuration((d) => (playback.duration = d)),
 		api.onPlaybackState((s) => (playback.paused = s === 'paused')),
+		api.onDlnaOutput((device) => { playback.dlna = device; }),
 		api.onVolume((v) => {
 			// Not while our own drag is in flight: the echo is a value the pointer has already
 			// moved past, and applying it would yank the thumb backwards mid-drag.
@@ -2259,6 +2264,7 @@ export function initApp(mini = false): () => void {
 				Object.assign(playback, { speed: s.speed, semitones: s.semitones, reverb: s.reverb });
 			}
 			playback.volume = s.volume; // before the guard below: the slider is stale either way
+			playback.dlna = s.dlna ?? null;
 			if (playback.now) return; // a real now-playing event beat us to it
 			playback.now = s.now;
 			playback.rating = s.now?.rating ?? 'indifferent';
