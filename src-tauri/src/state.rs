@@ -2827,6 +2827,8 @@ impl AppState {
     /// ponytail: at most 3 removals per prime so a network outage can't eat the whole queue.
     async fn prime_lookahead(self: &std::sync::Arc<Self>, gen: u64) {
         if self.dlna_active() {
+            let me = self.clone();
+            tauri::async_runtime::spawn(async move { me.dlna_prime(gen).await });
             return;
         }
         // A guest plays whatever the host announces next, and a primed entry would let mpv move on

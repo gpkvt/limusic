@@ -3021,6 +3021,21 @@ pub async fn dlna_select(state: St<'_>, udn: String) -> Result<(), String> {
     state.inner().clone().dlna_select(Some(&udn), true).await
 }
 
+#[tauri::command]
+pub async fn dlna_autonomous_status(state: St<'_>) -> Result<serde_json::Value, String> {
+    state.dlna_autonomous_status().await
+}
+
+#[tauri::command]
+pub async fn dlna_autonomous_start(state: St<'_>, udn: String, count: usize) -> Result<usize, String> {
+    state.inner().clone().dlna_autonomous_start(&udn, count).await
+}
+
+#[tauri::command]
+pub async fn dlna_autonomous_stop(state: St<'_>) -> Result<(), String> {
+    state.dlna_autonomous_stop().await
+}
+
 // --- Listen Together (context/19) ----------------------------------------------------------
 
 /// Current client-side LT state (status, role, room, participants, pending joins, suggestions).
