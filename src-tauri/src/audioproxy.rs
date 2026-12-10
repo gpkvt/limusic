@@ -186,12 +186,19 @@ pub(crate) async fn register_lan(audio: &limusic_dlna::media_server::Audio) -> R
     if meta.total == 0 || meta.total > 2 * 1024 * 1024 * 1024 {
         return Err("Invalid or oversized network audio resource".to_owned());
     }
-    let ct = meta.content_type.as_deref().unwrap_or("").split(';').next().unwrap_or("").to_ascii_lowercase();
-    if !(ct.starts_with("audio/") && !ct.contains("mpegurl") && !ct.contains("playlist"))
-        && ct != "application/octet-stream" {
+    if !lan_audio_type(meta.content_type.as_deref().unwrap_or("")) {
         return Err("Media server returned a non-audio response".to_owned());
     }
     store_registration(reg).ok_or_else(|| "Local audio proxy is unavailable".to_owned())
+}
+
+fn lan_audio_type(value: &str) -> bool {
+    let ct = value.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    matches!(ct.as_str(), "audio/mpeg" | "audio/mp3" | "audio/flac" | "audio/x-flac" |
+        "audio/mp4" | "audio/x-m4a" | "audio/aac" | "audio/ogg" |
+        "audio/opus" | "audio/wav" | "audio/x-wav" | "audio/vnd.wave" |
+        "audio/x-ms-wma" | "audio/aiff" | "audio/x-aiff" | "audio/webm" |
+        "application/octet-stream" | "application/ogg")
 }
 
 fn store_registration(reg: Arc<Registration>) -> Option<String> {
@@ -425,20 +432,19 @@ async fn probe(reg: &Registration) -> Result<Meta, StatusCode> {
     let resp = upstream_get(reg, 0, 0).await?;
     let status = resp.status();
     if status == reqwest::StatusCode::PARTIAL_CONTENT {
-        let total = resp
-            .headers()
-            .get(header::CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(total_from_content_range)
-            .ok_or(StatusCode::BAD_GATEWAY)?;
+        let range = resp.headers().get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()).ok_or(StatusCode::BAD_GATEWAY)?;
+        if reg.lan.is_some() && !range.starts_with("bytes 0-0/") {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        let total = total_from_content_range(range).ok_or(StatusCode::BAD_GATEWAY)?;
         Ok(Meta { total, content_type: content_type(&resp) })
     } else {
         // Anything but a 206 is a dead end here, including a 200 from a server that ignored the
         // range: every byte this proxy serves comes from a bounded range (`pump_chunks` accepts
         // only 206), so taking the whole-file answer would just move the failure from this handled
-        // spot to an I/O error mid-body. Only googlevideo URLs are ever registered and those
-        // honour ranges, so in practice this is an expired URL (they last ~6h) or a refusal. mpv
-        // errors and the app re-resolves.
+        // spot to an I/O error mid-body. Googlevideo honors ranges; LAN resources must also
+        // pass this probe before registration. Otherwise mpv would fail mid-track.
         tracing::debug!(status = %status, "audio proxy: upstream refused");
         Err(StatusCode::BAD_GATEWAY)
     }
@@ -650,6 +656,16 @@ mod tests {
         }
         assert_eq!(pos, end + 1);
         assert_eq!(seen, end + 1);
+    }
+
+    #[test]
+    fn lan_audio_mime_rejects_playlists_and_documents() {
+        assert!(lan_audio_type("audio/mpeg"));
+        assert!(lan_audio_type("Audio/FLAC; charset=utf-8"));
+        assert!(lan_audio_type("application/octet-stream"));
+        for mime in ["audio/x-mpegurl", "application/vnd.apple.mpegurl", "audio/x-scpls", "text/html", "application/xml", ""] {
+            assert!(!lan_audio_type(mime));
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub struct MediaServer {
     pub name: String,
     pub address: Ipv4Addr,
     description: Url,
+    base: Url,
     content: Service,
 }
 
@@ -59,7 +60,7 @@ fn parse_server(xml: &str, location: &Url, source: Ipv4Addr) -> Result<MediaServ
             continue;
         }
         if let Some(content) = service(device, &base, source, "ContentDirectory") {
-            return Ok(MediaServer { udn, name, address: source, description: location.clone(), content });
+            return Ok(MediaServer { udn, name, address: source, description: location.clone(), base: base.clone(), content });
         }
     }
     bail!("no usable MediaServer ContentDirectory in description")
@@ -179,7 +180,7 @@ fn parse_entries(xml: &str, server: &MediaServer) -> Result<(Vec<Container>, Vec
         for res in node.children().filter(|n| n.is_element() && n.tag_name().name() == "res") {
             if !audio_protocol(res.attribute("protocolInfo").unwrap_or("")) { continue; }
             let Some(text) = res.text().map(str::trim).filter(|s| !s.is_empty()) else { continue };
-            let Ok(url) = server.description.join(text) else { continue };
+            let Ok(url) = server.base.join(text) else { continue };
             if validate_url(&url, server.address).is_err() { continue; }
             let duration = res.attribute("duration").and_then(duration_string);
             let artist = value(node, "artist");
@@ -221,6 +222,7 @@ impl MediaServer {
         ensure!(returned <= PAGE_SIZE, "MediaServer exceeded requested page size");
         let next = start.checked_add(returned).filter(|next| returned > 0 && *next < total);
         let (folders, audio) = parse_entries(&response_field(&xml, "Result")?, self)?;
+        ensure!(folders.len() + audio.len() <= returned as usize, "MediaServer returned inconsistent page");
         Ok(Page { folders, audio, next })
     }
 
@@ -252,6 +254,19 @@ mod tests {
         assert_eq!(audio[0].duration.as_deref(), Some("3:21"));
         assert_eq!(audio[0].url().as_str(), "http://192.168.178.1:49200/song.mp3?a=1&b=2");
     }
+    #[test]
+    fn relative_urls_use_the_same_address_url_base_and_soap_result_is_decoded() {
+        let xml = r#"<root xmlns="urn:schemas-upnp-org:device-1-0"><URLBase>http://192.168.178.1:49200/base/</URLBase><device><deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType><friendlyName>FRITZ!Box</friendlyName><UDN>uuid:example</UDN><serviceList><service><serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType><controlURL>control</controlURL></service></serviceList></device></root>"#;
+        let s = parse_server(xml, &Url::parse("http://192.168.178.1:49000/MediaServerDevDesc.xml").unwrap(), Ipv4Addr::new(192,168,178,1)).unwrap();
+        assert_eq!(s.content.control.as_str(), "http://192.168.178.1:49200/base/control");
+        let didl = r#"<DIDL-Lite><item id="a:b"><title>One &amp; Two</title><class>object.item.audioItem.musicTrack</class><res protocolInfo="http-get:*:audio/flac:*">file.flac</res></item></DIDL-Lite>"#;
+        let soap = format!("<Envelope><Body><BrowseResponse><Result>{}</Result><NumberReturned>1</NumberReturned><TotalMatches>1</TotalMatches></BrowseResponse></Body></Envelope>", escape(didl));
+        let (_, tracks) = parse_entries(&response_field(&soap, "Result").unwrap(), &s).unwrap();
+        assert_eq!(tracks[0].title, "One & Two");
+        assert_eq!(tracks[0].url().as_str(), "http://192.168.178.1:49200/base/file.flac");
+        assert_eq!(response_field(&soap, "NumberReturned").unwrap(), "1");
+    }
+
     #[test]
     fn rejects_foreign_services_and_renderers() {
         let s = server();

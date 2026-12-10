@@ -9,8 +9,10 @@ use std::net::Ipv4Addr;
 const PREFIX: &str = "LOCAL:DLNA:";
 const SERVERS: &str = "dlna_media_servers";
 const MAX_SERVERS: usize = 32;
+static SERVER_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static DISCOVER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Server {
     pub key: String,
     pub name: String,
@@ -43,11 +45,15 @@ fn remember(db: &Db, server: &MediaServer) -> Server {
         key: server_key(&server.udn), name: server.name.clone(), udn: server.udn.clone(),
         location: server.description_url().to_owned(), address: server.address,
     };
-    let mut list = stored(db);
+    let _write = SERVER_WRITE.lock().unwrap();
+    let before = stored(db);
+    let mut list = before.clone();
     list.retain(|old| old.key != s.key);
     list.insert(0, s.clone());
     list.truncate(MAX_SERVERS);
-    if let Ok(json) = serde_json::to_string(&list) { db.set_setting(SERVERS, &json); }
+    if list != before {
+        if let Ok(json) = serde_json::to_string(&list) { db.set_setting(SERVERS, &json); }
+    }
     s
 }
 
@@ -66,6 +72,7 @@ async fn lookup(db: &Db, key: &str) -> Result<MediaServer, String> {
 }
 
 pub(crate) async fn discover(db: &Db) -> Result<Vec<Server>, String> {
+    let _scan = DISCOVER.lock().await;
     let interface = match std::env::var("LIMUSIC_DLNA_INTERFACE") {
         Ok(ip) => Some(ip.parse::<Ipv4Addr>().map_err(|_| "Invalid LIMUSIC_DLNA_INTERFACE")?),
         Err(std::env::VarError::NotPresent) => None,
@@ -147,7 +154,7 @@ pub(crate) async fn resolve(db: &Db, id: &str, dlna_output: bool) -> Result<Play
     Ok(PlaybackData {
         video_id: id.into(), stream_url: url, itag: 0, headers: Default::default(),
         expires_in_seconds: 3600, loudness_db: None, playback_ping: None,
-        title: Some(audio.title), artists: Some(audio.artist), duration: audio.duration,
+        title: Some(audio.title), artists: (!audio.artist.is_empty()).then_some(audio.artist), duration: audio.duration,
         thumbnail: None, is_video: Some(false), is_episode: None, live: false,
         stream_client: "dlna-source".into(),
     })
