@@ -1910,7 +1910,20 @@ export interface DlnaRenderer {
 	model: string;
 	address: string;
 }
-export const dlnaDiscover = () => invoke<DlnaRenderer[]>('dlna_discover');
+export interface DlnaMediaServer {
+	udn: string;
+	name: string;
+	address: string;
+}
+export const dlnaDiscover = () => invoke<{ renderers: DlnaRenderer[]; servers: DlnaMediaServer[] }>('dlna_discover');
+export interface DlnaMediaPage {
+	entries: { id: string; title: string; folder: boolean }[];
+	next_offset: number | null;
+}
+export const dlnaBrowseServer = (serverId: string, folder: string, offset: number) =>
+	invoke<DlnaMediaPage>('dlna_browse_server', { serverId, folder, offset });
+export const dlnaPlayServerTrack = (serverId: string, folder: string, offset: number, trackId: string, speakerId: string) =>
+	invoke<boolean | null>('dlna_play_server_track', { serverId, folder, offset, trackId, speakerId });
 export const dlnaAddRenderer = (location: string) => invoke<DlnaRenderer>('dlna_add_renderer', { location });
 export const dlnaSelect = (udn: string) => invoke<void>('dlna_select', { udn });
 export interface DlnaAutonomousStatus {

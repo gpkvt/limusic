@@ -3004,8 +3004,30 @@ pub async fn link_play_on(state: St<'_>, device_id: String) -> Result<(), String
 }
 
 #[tauri::command]
-pub async fn dlna_discover(state: St<'_>) -> Result<Vec<limusic_dlna::Renderer>, String> {
+pub async fn dlna_discover(state: St<'_>) -> Result<limusic_dlna::Discovery, String> {
     state.dlna_discover().await
+}
+
+#[tauri::command]
+pub async fn dlna_browse_server(
+    state: St<'_>,
+    server_id: String,
+    folder: String,
+    offset: u32,
+) -> Result<limusic_dlna::MediaPage, String> {
+    state.dlna_browse_server(&server_id, &folder, offset).await
+}
+
+#[tauri::command]
+pub async fn dlna_play_server_track(
+    state: St<'_>,
+    server_id: String,
+    folder: String,
+    offset: u32,
+    track_id: String,
+    speaker_id: String,
+) -> Result<Option<bool>, String> {
+    state.dlna_play_server_track(&server_id, &folder, offset, &track_id, &speaker_id).await
 }
 
 #[tauri::command]

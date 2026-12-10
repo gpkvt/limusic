@@ -22,6 +22,7 @@ pub use relay::Mp3Relay;
 
 const SSDP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
 const TARGET: &str = "urn:schemas-upnp-org:device:MediaRenderer:1";
+const MEDIA_SERVER: &str = "urn:schemas-upnp-org:device:MediaServer:1";
 const MAX_XML: usize = 256 * 1024;
 const MAX_LOCATIONS: usize = 64;
 
@@ -38,6 +39,42 @@ pub struct Renderer {
     transport: Service,
     #[serde(skip)]
     rendering: Option<Service>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MediaServer {
+    pub udn: String,
+    pub name: String,
+    pub address: Ipv4Addr,
+    #[serde(skip)]
+    directory: Service,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MediaPage {
+    pub entries: Vec<MediaEntry>,
+    pub next_offset: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MediaEntry {
+    pub id: String,
+    pub title: String,
+    pub folder: bool,
+    #[serde(skip)]
+    audio: Option<DirectAudio>,
+}
+
+#[derive(Debug)]
+struct DirectAudio {
+    uri: Url,
+    protocol: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Discovery {
+    pub renderers: Vec<Renderer>,
+    pub servers: Vec<MediaServer>,
 }
 
 #[derive(Clone, Debug)]
@@ -119,35 +156,48 @@ fn service(device: Node<'_, '_>, base: &Url, source: Ipv4Addr, kind: &str) -> Op
 }
 
 fn parse_description(xml: &str, url: &Url, source: Ipv4Addr) -> Result<Renderer> {
+    parse_devices(xml, url, source)?
+        .renderers
+        .into_iter()
+        .next()
+        .context("no usable MediaRenderer in description")
+}
+
+fn parse_devices(xml: &str, url: &Url, source: Ipv4Addr) -> Result<Discovery> {
     validate_url(url, source)?;
     let doc = Document::parse(xml).context("invalid UPnP description")?;
     let base_text = value(doc.root_element(), "URLBase");
     let base = if base_text.is_empty() { url.clone() } else { url.join(&base_text)? };
     validate_url(&base, source)?;
+    let mut found = Discovery::default();
     for device in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "device") {
-        if !versioned_type(&value(device, "deviceType"), "device", "MediaRenderer") {
-            continue;
-        }
+        let kind = value(device, "deviceType");
         let name = value(device, "friendlyName");
         let udn = value(device, "UDN");
         if name.is_empty() || udn.is_empty() {
             continue;
         }
-        let Some(transport) = service(device, &base, source, "AVTransport") else {
-            continue;
-        };
-        return Ok(Renderer {
-            name,
-            udn,
-            address: source,
-            manufacturer: value(device, "manufacturer"),
-            model: value(device, "modelDescription"),
-            description: url.clone(),
-            transport,
-            rendering: service(device, &base, source, "RenderingControl"),
-        });
+        if versioned_type(&kind, "device", "MediaServer") {
+            if let Some(directory) = service(device, &base, source, "ContentDirectory") {
+                found.servers.push(MediaServer { udn, name, address: source, directory });
+            }
+        } else if versioned_type(&kind, "device", "MediaRenderer") {
+            let Some(transport) = service(device, &base, source, "AVTransport") else {
+                continue;
+            };
+            found.renderers.push(Renderer {
+                name,
+                udn,
+                address: source,
+                manufacturer: value(device, "manufacturer"),
+                model: value(device, "modelDescription"),
+                description: url.clone(),
+                transport,
+                rendering: service(device, &base, source, "RenderingControl"),
+            });
+        }
     }
-    bail!("no usable MediaRenderer in description")
+    Ok(found)
 }
 
 async fn limited_text(mut response: reqwest::Response) -> Result<String> {
@@ -168,7 +218,11 @@ pub async fn renderer_at(url: &str) -> Result<Renderer> {
 }
 
 async fn fetch_renderer(client: &Client, url: Url, ip: Ipv4Addr) -> Result<Renderer> {
-    validate_url(&url, ip)?;
+    parse_description(&fetch_description(client, &url, ip).await?, &url, ip)
+}
+
+async fn fetch_description(client: &Client, url: &Url, ip: Ipv4Addr) -> Result<String> {
+    validate_url(url, ip)?;
     let response = client
         .get(url.clone())
         .send()
@@ -176,7 +230,7 @@ async fn fetch_renderer(client: &Client, url: Url, ip: Ipv4Addr) -> Result<Rende
         .map_err(|error| anyhow!("description request to {ip} failed: {}", error.without_url()))?
         .error_for_status()
         .map_err(|error| anyhow!("description request to {ip} failed: {}", error.without_url()))?;
-    parse_description(&limited_text(response).await?, &url, ip)
+    limited_text(response).await
 }
 
 /// Fresh SSDP scan, replacing the previous snapshot. IPv4 LAN only.
@@ -250,6 +304,14 @@ pub async fn discover_with_options(
     reply_port: u16,
     verbose: bool,
 ) -> Result<Vec<Renderer>> {
+    Ok(discover_devices(interface, reply_port, verbose).await?.renderers)
+}
+
+pub async fn discover_devices(
+    interface: Option<Ipv4Addr>,
+    reply_port: u16,
+    verbose: bool,
+) -> Result<Discovery> {
     if let Some(ip) = interface {
         return discover_on(Some(ip), reply_port, verbose).await;
     }
@@ -268,14 +330,18 @@ pub async fn discover_with_options(
         scans.spawn(async move { (ip, discover_on(Some(ip), reply_port, verbose).await) });
     }
     let mut devices = BTreeMap::new();
+    let mut servers = BTreeMap::new();
     let mut successful = false;
     let mut errors = Vec::new();
     while let Some(scan) = scans.join_next().await {
         match scan {
             Ok((_, Ok(found))) => {
                 successful = true;
-                for device in found {
+                for device in found.renderers {
                     devices.insert(device.udn.clone(), device);
+                }
+                for server in found.servers {
+                    servers.insert(server.udn.clone(), server);
                 }
             }
             Ok((ip, Err(error))) => errors.push(format!("{ip}: {error:#}")),
@@ -286,7 +352,10 @@ pub async fn discover_with_options(
         eprintln!("DLNA discovery: {error}");
     }
     ensure!(successful, "all LAN discovery scans failed: {}", errors.join("; "));
-    Ok(devices.into_values().collect())
+    Ok(Discovery {
+        renderers: devices.into_values().collect(),
+        servers: servers.into_values().collect(),
+    })
 }
 
 // Linux's existing ARP table provides a small list of already-contacted LAN peers.
@@ -367,7 +436,7 @@ async fn discover_on(
     interface: Option<Ipv4Addr>,
     reply_port: u16,
     verbose: bool,
-) -> Result<Vec<Renderer>> {
+) -> Result<Discovery> {
     if let Some(ip) = interface {
         ensure!(lan_address(ip), "expected LAN IPv4 address");
     }
@@ -383,9 +452,14 @@ async fn discover_on(
     let local = socket.local_addr()?;
     eprintln!("DLNA SSDP socket: {local}");
     for _ in 0..2 {
-        for target in
-            [TARGET, "urn:schemas-upnp-org:service:AVTransport:1", "upnp:rootdevice", "ssdp:all"]
-        {
+        for target in [
+            TARGET,
+            MEDIA_SERVER,
+            "urn:schemas-upnp-org:service:AVTransport:1",
+            "urn:schemas-upnp-org:service:ContentDirectory:1",
+            "upnp:rootdevice",
+            "ssdp:all",
+        ] {
             let message = format!("M-SEARCH * HTTP/1.1\r\nHOST: {SSDP}\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: {target}\r\n\r\n");
             socket.send_to(message.as_bytes(), SSDP).await?;
             if verbose {
@@ -428,15 +502,23 @@ async fn discover_on(
         }
         let client = client.clone();
         tasks.spawn(async move {
-            let result = fetch_renderer(&client, url, ip).await;
+            let result = fetch_description(&client, &url, ip)
+                .await
+                .and_then(|xml| parse_devices(&xml, &url, ip));
             (ip, result)
         });
     }
     let mut devices = BTreeMap::new();
+    let mut servers = BTreeMap::new();
     while let Some(result) = tasks.join_next().await {
         match result {
-            Ok((_, Ok(device))) => {
-                devices.insert(device.udn.clone(), device);
+            Ok((_, Ok(found))) => {
+                for device in found.renderers {
+                    devices.insert(device.udn.clone(), device);
+                }
+                for server in found.servers {
+                    servers.insert(server.udn.clone(), server);
+                }
             }
             Ok((ip, Err(error))) => {
                 if verbose {
@@ -451,9 +533,10 @@ async fn discover_on(
         }
     }
     eprintln!(
-        "DLNA SSDP {local}: {packets} packets, {} unique descriptions, {} renderers",
+        "DLNA SSDP {local}: {packets} packets, {} unique descriptions, {} renderers, {} media servers",
         seen.len(),
-        devices.len()
+        devices.len(),
+        servers.len()
     );
     #[cfg(target_os = "linux")]
     if let Some(neighbors) = neighbors {
@@ -463,7 +546,10 @@ async fn discover_on(
             }
         }
     }
-    Ok(devices.into_values().collect())
+    Ok(Discovery {
+        renderers: devices.into_values().collect(),
+        servers: servers.into_values().collect(),
+    })
 }
 
 fn escape(text: &str) -> String {
@@ -529,13 +615,113 @@ async fn soap(service: &Service, action: &str, arguments: &[(&str, &str)]) -> Re
 
 fn response_field(xml: &str, field: &str) -> Result<String> {
     let doc = Document::parse(xml)?;
-    Ok(doc
-        .descendants()
-        .find(|n| n.is_element() && n.tag_name().name() == field)
-        .ok_or_else(|| anyhow!("missing {field}"))?
-        .text()
-        .unwrap_or_default()
-        .to_owned())
+    document_field(&doc, field).ok_or_else(|| anyhow!("missing {field}"))
+}
+
+fn document_field(doc: &Document<'_>, field: &str) -> Option<String> {
+    Some(
+        doc.descendants()
+            .find(|n| n.is_element() && n.tag_name().name() == field)?
+            .text()
+            .unwrap_or_default()
+            .to_owned(),
+    )
+}
+
+impl MediaServer {
+    pub async fn browse(&self, folder: &str, offset: u32) -> Result<MediaPage> {
+        ensure!(!folder.is_empty() && folder.len() <= 4096, "invalid folder ID");
+        let xml = soap(
+            &self.directory,
+            "Browse",
+            &[
+                ("ObjectID", folder),
+                ("BrowseFlag", "BrowseDirectChildren"),
+                ("Filter", "*"),
+                ("StartingIndex", &offset.to_string()),
+                ("RequestedCount", "32"),
+                ("SortCriteria", ""),
+            ],
+        )
+        .await?;
+        parse_media_page(&xml, self.address, offset)
+    }
+}
+
+fn parse_media_page(xml: &str, source: Ipv4Addr, offset: u32) -> Result<MediaPage> {
+    let response = Document::parse(xml)?;
+    let returned: u32 = document_field(&response, "NumberReturned")
+        .context("missing Browse result count")?
+        .parse()?;
+    let total: u32 =
+        document_field(&response, "TotalMatches").context("missing Browse total")?.parse()?;
+    let next = offset.checked_add(returned).context("invalid Browse result count")?;
+    let result = document_field(&response, "Result").context("missing Browse result")?;
+    let mut entries = Vec::new();
+    if !result.is_empty() {
+        let didl = Document::parse(&result)?;
+        for node in didl.root_element().children().filter(|node| node.is_element()) {
+            let Some(id) = node.attribute("id").filter(|id| !id.is_empty() && id.len() <= 4096)
+            else {
+                continue;
+            };
+            let title = value(node, "title");
+            if title.is_empty() {
+                continue;
+            }
+            let folder = node.tag_name().name() == "container";
+            let audio = if node.tag_name().name() == "item"
+                && value(node, "class").starts_with("object.item.audioItem")
+            {
+                node.children()
+                    .filter(|child| child.is_element() && child.tag_name().name() == "res")
+                    .filter_map(|resource| {
+                        let protocol = resource.attribute("protocolInfo")?;
+                        let mut parts = protocol.splitn(4, ':');
+                        if parts.next()? != "http-get" {
+                            return None;
+                        }
+                        parts.next()?;
+                        let mime = parts.next()?.to_ascii_lowercase();
+                        if !mime.starts_with("audio/")
+                            || mime.contains("mpegurl")
+                            || mime.contains("scpls")
+                        {
+                            return None;
+                        }
+                        let uri = Url::parse(resource.text()?.trim()).ok()?;
+                        validate_url(&uri, source).ok()?;
+                        Some((
+                            mime != "audio/mpeg",
+                            DirectAudio { uri, protocol: protocol.to_owned() },
+                        ))
+                    })
+                    .min_by_key(|(other_format, _)| *other_format)
+                    .map(|(_, audio)| audio)
+            } else {
+                None
+            };
+            if folder || audio.is_some() {
+                entries.push(MediaEntry { id: id.to_owned(), title, folder, audio });
+            }
+        }
+    }
+    Ok(MediaPage { entries, next_offset: (returned > 0 && next < total).then_some(next) })
+}
+
+impl MediaEntry {
+    fn transport_resource(&self) -> Result<(&str, String)> {
+        let audio = self.audio.as_ref().context("item has no direct audio resource")?;
+        let uri = audio.uri.as_str();
+        let metadata = format!(
+            r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="{}" parentID="0" restricted="1"><dc:title>{}</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class><res protocolInfo="{}">{}</res></item></DIDL-Lite>"#,
+            escape(&self.id),
+            escape(&self.title),
+            escape(&audio.protocol),
+            escape(uri),
+        );
+        Ok((uri, metadata))
+    }
 }
 
 impl Renderer {
@@ -555,6 +741,31 @@ impl Renderer {
         self.transport("SetAVTransportURI", &[("CurrentURI", uri), ("CurrentURIMetaData", "")])
             .await?;
         Ok(())
+    }
+
+    pub async fn load_server_track(&self, entry: &MediaEntry) -> Result<()> {
+        let (uri, metadata) = entry.transport_resource()?;
+        self.transport(
+            "SetAVTransportURI",
+            &[("CurrentURI", uri), ("CurrentURIMetaData", &metadata)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn queue_server_track(&self, entry: &MediaEntry) -> Result<()> {
+        let (uri, metadata) = entry.transport_resource()?;
+        self.transport(
+            "SetNextAVTransportURI",
+            &[("NextURI", uri), ("NextURIMetaData", &metadata)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn owns_server_track(&self, entry: &MediaEntry) -> Result<bool> {
+        let audio = entry.audio.as_ref().context("item has no direct audio resource")?;
+        Ok(self.current_uri().await? == audio.uri.as_str())
     }
     /// Standard DIDL-Lite metadata for a finite MP3, for renderers requiring a resource descriptor.
     pub async fn load_mp3(&self, uri: &str) -> Result<()> {
@@ -586,6 +797,13 @@ impl Renderer {
     }
     pub async fn position(&self) -> Result<String> {
         response_field(&self.transport("GetPositionInfo", &[]).await?, "RelTime")
+    }
+
+    /// Relative position and track duration from the same renderer response.
+    pub async fn position_and_duration(&self) -> Result<(Option<String>, Option<String>)> {
+        let xml = self.transport("GetPositionInfo", &[]).await?;
+        let doc = Document::parse(&xml)?;
+        Ok((document_field(&doc, "RelTime"), document_field(&doc, "TrackDuration")))
     }
     /// Standard UPnP commands below are implemented, but not yet tested on the user's hardware.
     pub async fn seek(&self, seconds: u64) -> Result<()> {
@@ -632,6 +850,53 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browse_keeps_folders_and_same_host_audio_and_pages_by_returned_count() {
+        let didl = r#"<DIDL-Lite>
+            <container id="music"><title>Music</title></container>
+            <item id="track"><title>Rock &amp; Roll</title><class>object.item.audioItem.musicTrack</class>
+                <res protocolInfo="http-get:*:audio/mpeg:*">http://192.168.42.2/foreign.mp3</res>
+                <res protocolInfo="http-get:*:audio/mpeg:*">http://192.168.42.1:49200/track.mp3?a=1&amp;b=2</res>
+            </item>
+            <item id="video"><title>Video</title><class>object.item.videoItem</class>
+                <res protocolInfo="http-get:*:video/mp4:*">http://192.168.42.1/video.mp4</res>
+            </item>
+        </DIDL-Lite>"#;
+        let soap = format!(
+            "<BrowseResponse><Result>{}</Result><NumberReturned>3</NumberReturned><TotalMatches>10</TotalMatches></BrowseResponse>",
+            escape(didl)
+        );
+        let page = parse_media_page(&soap, Ipv4Addr::new(192, 168, 42, 1), 4).unwrap();
+        assert_eq!(page.next_offset, Some(7));
+        assert_eq!(page.entries.len(), 2);
+        assert!(page.entries[0].folder);
+        let (uri, metadata) = page.entries[1].transport_resource().unwrap();
+        assert_eq!(uri, "http://192.168.42.1:49200/track.mp3?a=1&b=2");
+        let metadata = Document::parse(&metadata).unwrap();
+        assert_eq!(document_field(&metadata, "res").as_deref(), Some(uri));
+        assert_eq!(document_field(&metadata, "title").as_deref(), Some("Rock & Roll"));
+    }
+
+    #[test]
+    fn media_server_is_discovered_without_becoming_a_renderer() {
+        let url = Url::parse("http://192.168.42.1:49000/MediaServerDevDesc.xml").unwrap();
+        let ip = url.host_str().unwrap().parse().unwrap();
+        let xml = r#"<root><device>
+            <deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>
+            <friendlyName>AVM FRITZ!Mediaserver</friendlyName><UDN>uuid:server</UDN>
+            <serviceList><service>
+                <serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType>
+                <controlURL>/upnp/control/content_directory</controlURL>
+            </service></serviceList>
+        </device></root>"#;
+        let found = parse_devices(xml, &url, ip).unwrap();
+        assert!(found.renderers.is_empty());
+        assert_eq!(found.servers.len(), 1);
+        assert_eq!(found.servers[0].name, "AVM FRITZ!Mediaserver");
+        let foreign = xml.replace("/upnp/control/content_directory", "http://192.168.42.2/control");
+        assert!(parse_devices(&foreign, &url, ip).unwrap().servers.is_empty());
+    }
+
     use super::*;
     const XML: &str = r#"<root xmlns="urn:schemas-upnp-org:device-1-0"><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType><friendlyName>LINK Bad &amp; Links</friendlyName><UDN>uuid:leader</UDN><manufacturer>Libratone</manufacturer><modelDescription>Libratone Zipp</modelDescription><serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/upnp/control/rendertransport1</controlURL></service></serviceList></device></root>"#;
     fn addr() -> Ipv4Addr {

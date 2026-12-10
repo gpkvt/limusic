@@ -21,6 +21,7 @@
 
 	let open = $state(false);
 	let renderers = $state<api.DlnaRenderer[]>([]);
+	let servers = $state<api.DlnaMediaServer[]>([]);
 	let scanning = $state(false);
 	let scanError = $state('');
 	let manualLocation = $state('');
@@ -68,6 +69,13 @@
 		catch (e) { toast.error(String(e)); }
 		finally { switching = false; await refreshAutonomous(); }
 	}
+	let mediaServer = $state<api.DlnaMediaServer | null>(null);
+	let mediaPath = $state([{ id: '0', title: '' }]);
+	let mediaOffsets = $state([0]);
+	let mediaPage = $state<api.DlnaMediaPage | null>(null);
+	let mediaBusy = $state(false);
+	let mediaError = $state('');
+	const mediaFolder = $derived(mediaPath[mediaPath.length - 1]);
 	const selected = $derived(playback.dlna);
 
 	const here = $derived(!link.remote && !selected);
@@ -84,13 +92,20 @@
 		if (scanning) return;
 		scanning = true;
 		scanError = '';
-		try { renderers = await api.dlnaDiscover(); }
-		catch (e) { scanError = String(e); }
+		try {
+			const discovered = await api.dlnaDiscover();
+			renderers = discovered.renderers;
+			servers = discovered.servers;
+		} catch (e) {
+			renderers = [];
+			servers = [];
+			scanError = String(e);
+		}
 		finally { scanning = false; }
 	}
 
 	$effect(() => {
-		if (!open) return;
+		if (!open || mediaServer) return;
 		untrack(() => { void refreshRenderers(); void refreshAutonomous(); });
 		// Speakers can wake or rejoin a native group while the picker is open.
 		const timer = setInterval(() => {
@@ -99,6 +114,43 @@
 		}, 15000);
 		return () => clearInterval(timer);
 	});
+
+	async function browseMedia(server: api.DlnaMediaServer, path: typeof mediaPath, offsets: number[]) {
+		if (mediaBusy) return;
+		if (!mediaServer) {
+			mediaPath = path;
+			mediaOffsets = offsets;
+		}
+		mediaServer = server;
+		mediaBusy = true;
+		mediaError = '';
+		try {
+			mediaPage = await api.dlnaBrowseServer(server.udn, path[path.length - 1].id, offsets[offsets.length - 1]);
+			mediaPath = path;
+			mediaOffsets = offsets;
+		} catch (e) {
+			mediaError = String(e);
+		} finally {
+			mediaBusy = false;
+		}
+	}
+
+	async function playMedia(trackId: string) {
+		if (mediaBusy || !mediaServer || !selected || remotePlayer) return;
+		mediaBusy = true;
+		mediaError = '';
+		try {
+			const queued = await api.dlnaPlayServerTrack(
+				mediaServer.udn, mediaFolder.id, mediaOffsets[mediaOffsets.length - 1], trackId, selected.udn
+			);
+			toast.success(queued ? 'Track sent to the speaker and the next track queued' : 'Track sent to the speaker');
+			if (queued === false) mediaError = 'The speaker did not accept the next track.';
+		} catch (e) {
+			mediaError = String(e);
+		} finally {
+			mediaBusy = false;
+		}
+	}
 
 	async function selectRenderer(udn: string) {
 		if (switching) return;
@@ -202,6 +254,42 @@
 		sideOffset={10}
 		class="w-80 max-w-[calc(100vw-2rem)] max-h-[70vh] gap-0 overflow-y-auto p-0"
 	>
+		{#if mediaServer}
+			<div class="border-b px-4 py-3">
+				<Button size="sm" variant="ghost" disabled={mediaBusy} onclick={() => { mediaServer = null; mediaPage = null; }}>
+					Back to devices
+				</Button>
+				<p class="break-words text-sm font-semibold">{mediaFolder.title || mediaServer.name}</p>
+				<p class="mt-1 text-xs text-muted-foreground">
+					{selected ? `Play directly on ${selected.name}` : 'Select a DLNA speaker to play tracks.'}
+				</p>
+			</div>
+			<div class="max-h-[45vh] overflow-y-auto p-2">
+				{#if mediaPath.length > 1}
+					<Button size="sm" variant="ghost" disabled={mediaBusy} onclick={() => mediaServer && browseMedia(mediaServer, mediaPath.slice(0, -1), [0])}>Parent folder</Button>
+				{/if}
+				{#each mediaPage?.entries ?? [] as entry}
+					<button class="block w-full truncate rounded-md px-2 py-2 text-left text-sm enabled:hover:bg-muted disabled:opacity-50"
+						disabled={mediaBusy || (!entry.folder && (!selected || !!remotePlayer))}
+						onclick={() => entry.folder && mediaServer ? browseMedia(mediaServer, [...mediaPath, entry], [0]) : playMedia(entry.id)}>
+						{entry.title}{entry.folder ? ' ›' : ''}
+					</button>
+				{/each}
+				{#if mediaBusy}<p class="px-2 text-xs text-muted-foreground">Contacting DLNA device…</p>{/if}
+				{#if !mediaBusy && mediaPage && !mediaPage.entries.length}<p class="px-2 text-xs text-muted-foreground">No playable tracks or folders on this page.</p>{/if}
+				{#if mediaError}<p class="break-words px-2 text-xs text-destructive">{mediaError}</p>{/if}
+				<div class="flex justify-between">
+					{#if mediaOffsets.length > 1}
+						<Button size="sm" variant="ghost" disabled={mediaBusy} onclick={() => mediaServer && browseMedia(mediaServer, mediaPath, mediaOffsets.slice(0, -1))}>Previous page</Button>
+					{/if}
+					{#if mediaPage?.next_offset != null}
+						<Button size="sm" variant="ghost" disabled={mediaBusy} onclick={() => {
+							if (mediaServer && mediaPage?.next_offset != null) void browseMedia(mediaServer, mediaPath, [...mediaOffsets, mediaPage.next_offset]);
+						}}>Next page</Button>
+					{/if}
+				</div>
+			</div>
+		{:else}
 		<div class="flex items-start gap-3 border-b px-4 pb-3 pt-3.5">
 			<div class="min-w-0 flex-1">
 				<p class="font-heading text-sm font-semibold">{t('player.devices_title')}</p>
@@ -279,6 +367,16 @@
 				<input class="min-w-0 flex-1 rounded border bg-background px-2 text-xs" aria-label="DLNA device description URL" placeholder="http://speaker/description.xml" bind:value={manualLocation} />
 				<Button size="sm" variant="outline" type="submit" disabled={scanning || !manualLocation.trim()}>Add</Button>
 			</form>
+			{#if servers.length}
+				<div class="px-2.5 pt-2 text-xs text-muted-foreground">DLNA media servers</div>
+				{#each servers as server (server.udn)}
+					<button class="rounded-md px-2.5 py-1.5 text-left hover:bg-muted"
+						onclick={() => browseMedia(server, [{ id: '0', title: '' }], [0])}>
+						<span class="block truncate text-sm font-medium">{server.name}</span>
+						<span class="block text-xs text-muted-foreground">{server.address}</span>
+					</button>
+				{/each}
+			{/if}
 		</div>
 		<div class="border-t p-1.5">
 			<button
@@ -291,5 +389,6 @@
 				{link.devices.length ? t('settings.devices.link_another') : t('settings.devices.link_phone')}
 			</button>
 		</div>
+		{/if}
 	</Popover.Content>
 </Popover.Root>

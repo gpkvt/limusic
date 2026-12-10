@@ -2582,6 +2582,20 @@ impl AppState {
         if self.generation.load(Ordering::SeqCst) != gen {
             return false; // user moved on
         }
+        if self.start_current_once(gen).await {
+            return true;
+        }
+        if !self.dlna_claim_retry(gen) {
+            return false;
+        }
+        let pending = LoadInFlight::new(&self.loading, gen);
+        tracing::info!("DLNA: retrying the current queue item after a load failure");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(pending);
+        self.dlna_wants_playback(gen) && self.start_current_once(gen).await
+    }
+
+    async fn start_current_once(self: &std::sync::Arc<Self>, gen: u64) -> bool {
         let pending = LoadInFlight::new(&self.loading, gen);
         if self.dlna_active() && !self.dlna_before_load(gen).await {
             return false;

@@ -1,6 +1,6 @@
 //! Hardware smoke test; the app's normal player and linked-device behavior are untouched.
 use anyhow::{bail, Context, Result};
-use limusic_dlna::{discover_with_options, renderer_at, Mp3Relay};
+use limusic_dlna::{discover_devices, renderer_at, Discovery, Mp3Relay};
 use std::{net::Ipv4Addr, path::PathBuf, time::Duration};
 
 #[tokio::main]
@@ -33,17 +33,21 @@ async fn main() -> Result<()> {
     if command != "discover" && command != "play" {
         bail!("usage: dlna discover [--interface IP] [--ssdp-port PORT] [--verbose] [--location URL] | dlna play FILE [--interface IP] [--device UDN] [--port PORT] [--location URL]");
     }
-    let devices = if let Some(url) = location {
-        vec![renderer_at(&url).await?]
+    let found = if let Some(url) = location {
+        Discovery { renderers: vec![renderer_at(&url).await?], servers: Vec::new() }
     } else {
-        discover_with_options(interface, reply_port, verbose).await?
+        discover_devices(interface, reply_port, verbose).await?
     };
+    let devices = found.renderers;
     if command == "discover" {
-        if devices.is_empty() {
-            eprintln!("No renderers found; retry with --verbose or use --location URL");
+        if devices.is_empty() && found.servers.is_empty() {
+            eprintln!("No DLNA devices found; retry with --verbose or use --location URL");
         }
         for d in devices {
             println!("{}\t{}\t{}\t{}", d.udn, d.name, d.address, d.manufacturer);
+        }
+        for server in found.servers {
+            println!("Media server\t{}\t{}\t{}", server.udn, server.name, server.address);
         }
         return Ok(());
     }
