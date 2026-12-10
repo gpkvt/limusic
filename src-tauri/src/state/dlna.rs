@@ -100,6 +100,142 @@ fn ended(playing_seen: bool, previous: f64, duration: f64) -> bool {
 }
 
 impl AppState {
+    pub(crate) async fn dlna_autonomous_status(&self) -> Result<serde_json::Value, String> {
+        #[cfg(target_os = "linux")]
+        {
+            let root = self.autonomous_root().map_err(|e| e.to_string())?;
+            let session = crate::dlna_autonomous::status(&root).map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({
+                "supported": true,
+                "name": session.as_ref().map(|s| &s.name),
+                "tracks": session.as_ref().map_or(0, |s| s.tracks),
+            }))
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(serde_json::json!({"supported": false, "name": null, "tracks": 0}))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn autonomous_root(&self) -> anyhow::Result<std::path::PathBuf> {
+        crate::dlna_autonomous::root(&self.app.path().app_data_dir()?)
+    }
+
+    pub(crate) async fn dlna_autonomous_stop(&self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            let root = self.autonomous_root().map_err(|e| e.to_string())?;
+            crate::dlna_autonomous::stop(&root).await.map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err("Autonomous playback is currently Linux-only".into())
+    }
+
+    pub(crate) async fn dlna_autonomous_start(
+        self: &Arc<Self>,
+        udn: &str,
+        count: usize,
+    ) -> Result<usize, String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.autonomous_handoff(udn, count).await.map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (udn, count);
+            Err("Autonomous playback is currently Linux-only".into())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn autonomous_handoff(self: &Arc<Self>, udn: &str, count: usize) -> anyhow::Result<usize> {
+        use crate::dlna_autonomous as autonomous;
+        anyhow::ensure!((1..=64).contains(&count), "Choose between 1 and 64 tracks");
+        let _switch = self.dlna.switch.lock().await;
+        anyhow::ensure!(!self.showing_remote() && !self.lt.in_room().await, "Leave shared listening first");
+        let (speed, semitones, reverb) = self.player.playback_params();
+        anyhow::ensure!(
+            speed == 1.0 && semitones == 0 && !reverb.enabled && !self.karaoke_active(),
+            "Turn off tempo, pitch, reverb and karaoke effects first"
+        );
+        let root = self.autonomous_root()?;
+        let _lease = autonomous::prepare_lease(&root)?;
+        autonomous::reset(&root)?;
+        let candidate = self.dlna.devices.lock().await.iter().find(|r| r.udn == udn)
+            .cloned().ok_or_else(|| anyhow::anyhow!("Speaker not found; refresh devices"))?;
+        let renderer = limusic_dlna::renderer_at(candidate.description_url()).await?;
+        anyhow::ensure!(renderer.udn == candidate.udn, "Speaker identity changed; refresh devices");
+        let relay_port = port("LIMUSIC_DLNA_RELAY_PORT", 8765).map_err(|e| anyhow::anyhow!(e))?;
+        let (gen, items) = {
+            let q = self.queue.lock().await;
+            let items: Vec<_> = q.items.iter().skip(q.current).take(count).cloned().collect();
+            anyhow::ensure!(!items.is_empty(), "Queue is empty");
+            (self.generation.fetch_add(1, Ordering::SeqCst) + 1, items)
+        };
+        let _loading = LoadInFlight::new(&self.loading, gen);
+        let _reload = self.reload_mutex.lock().await;
+        anyhow::ensure!(self.generation.load(Ordering::SeqCst) == gen, "Playback superseded");
+        {
+            let mut session = self.dlna.session.lock().await;
+            session.stop_owned().await?;
+            // Block mpv playback events before stopping the local output.
+            self.dlna.active.store(true, Ordering::SeqCst);
+            if let Err(error) = self.player.stop() {
+                self.dlna.active.store(session.renderer.is_some(), Ordering::SeqCst);
+                return Err(anyhow::anyhow!(error.to_string()));
+            }
+            session.renderer = Some(renderer.clone());
+            let _ = self.app.emit("dlna-output", session.renderer.clone());
+        }
+        self.dlna_play_state(false);
+        self.queue.lock().await.forget_lookahead();
+        self.persist_queue().await;
+
+        // Each existing conversion produces CBR 44.1 kHz stereo MP3 frames without tags or
+        // Xing headers. Append the complete frame streams in queue order, with a shared cap.
+        // No account headers, source URLs or file paths are passed to the detached worker.
+        let mut prepared = tempfile::NamedTempFile::new_in(&root)?;
+        let mut bytes = 0u64;
+        for (index, item) in items.iter().enumerate() {
+            anyhow::ensure!(self.generation.load(Ordering::SeqCst) == gen, "Playback superseded");
+            let _ = self.app.emit("dlna-autonomous-progress", serde_json::json!({
+                "current": index + 1, "total": items.len(),
+            }));
+            let data = self.resolve(&item.video_id, item.is_upload,
+                parse_duration_ms(item.duration.as_deref()) / 1000).await?;
+            let (dir, _) = self.prepare_mp3(&data, gen).await?;
+            let mut file = std::fs::File::open(dir.path().join("track.mp3"))?;
+            let size = file.metadata()?.len();
+            anyhow::ensure!(size > 0 && size <= MAX_MP3 - bytes,
+                "Autonomous playlist exceeds 128 MiB; choose fewer tracks");
+            bytes += std::io::copy(&mut file, prepared.as_file_mut())?;
+            anyhow::ensure!(bytes <= MAX_MP3, "Autonomous playlist exceeds 128 MiB");
+        }
+        anyhow::ensure!(self.generation.load(Ordering::SeqCst) == gen, "Playback superseded");
+        prepared.as_file().sync_all()?;
+        prepared.persist(root.join("audio.mp3"))?;
+        let request = autonomous::Request {
+            description: renderer.description_url().to_owned(),
+            udn: renderer.udn.clone(),
+            name: renderer.name.clone(),
+            port: relay_port,
+            tracks: items.len(),
+        };
+        let result = autonomous::launch(&root, &request, || self.generation.load(Ordering::SeqCst) == gen).await;
+        if let Err(error) = result {
+            // The worker is responsible for closing its own relay on cancellation.
+            return Err(error);
+        }
+        // The helper now owns its URI and relay. Normal desktop quit must not stop it.
+        let mut session = self.dlna.session.lock().await;
+        session.renderer = None;
+        self.dlna.active.store(false, Ordering::SeqCst);
+        let _ = self.app.emit("dlna-output", Option::<Renderer>::None);
+        drop(session);
+        self.dlna_play_state(false);
+        let _ = self.app.emit("volume", self.output_volume());
+        Ok(items.len())
+    }
+
     pub(crate) fn dlna_active(&self) -> bool {
         self.dlna.active.load(Ordering::SeqCst)
     }
@@ -267,6 +403,12 @@ impl AppState {
         };
         if self.dlna_selected().await.as_ref().map(|r| r.udn.as_str()) == udn {
             return Ok(());
+        }
+        // The independent relay may hold the fixed LAN port. Stop it explicitly before
+        // selecting a regular speaker; selecting This computer does not stop the handoff.
+        #[cfg(target_os = "linux")]
+        if udn.is_some() {
+            self.dlna_autonomous_stop().await?;
         }
         let loading = self.current_loading();
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;

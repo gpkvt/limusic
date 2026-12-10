@@ -10,6 +10,13 @@ mod commands;
 mod db;
 mod devicelink;
 mod diagnostics;
+#[cfg(target_os = "linux")]
+mod dlna_autonomous;
+
+#[cfg(target_os = "linux")]
+pub fn run_autonomous_worker(root: std::path::PathBuf) -> anyhow::Result<()> {
+    dlna_autonomous::worker(root)
+}
 mod discord;
 mod hotkeys;
 mod http;
@@ -1755,6 +1762,9 @@ pub fn run() {
             commands::dlna_discover,
             commands::dlna_add_renderer,
             commands::dlna_select,
+            commands::dlna_autonomous_status,
+            commands::dlna_autonomous_start,
+            commands::dlna_autonomous_stop,
             commands::get_lyrics,
             commands::choose_lyrics_source,
             commands::set_lyrics_offset,

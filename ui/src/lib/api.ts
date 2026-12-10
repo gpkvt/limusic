@@ -1913,6 +1913,15 @@ export interface DlnaRenderer {
 export const dlnaDiscover = () => invoke<DlnaRenderer[]>('dlna_discover');
 export const dlnaAddRenderer = (location: string) => invoke<DlnaRenderer>('dlna_add_renderer', { location });
 export const dlnaSelect = (udn: string) => invoke<void>('dlna_select', { udn });
+export interface DlnaAutonomousStatus {
+	supported: boolean;
+	name: string | null;
+	tracks: number;
+}
+export const dlnaAutonomousStatus = () => invoke<DlnaAutonomousStatus>('dlna_autonomous_status');
+export const dlnaAutonomousStart = (udn: string, count: number) =>
+	invoke<number>('dlna_autonomous_start', { udn, count });
+export const dlnaAutonomousStop = () => invoke<void>('dlna_autonomous_stop');
 export const onDlnaOutput = (cb: (renderer: DlnaRenderer | null) => void) =>
 	listen<DlnaRenderer | null>('dlna-output', (e) => cb(e.payload));
 export const onLinkState = (cb: (s: LinkState) => void): Promise<UnlistenFn> =>
