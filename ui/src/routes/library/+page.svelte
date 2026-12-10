@@ -64,11 +64,15 @@
 	// Everything here lives in the shared `library` store, so a revisit renders the cached grid
 	// immediately and the forced refresh below swaps in fresh data behind it. What was saved on this
 	// machine merges in per tab (`mergeSaved`), which is the whole library when signed out.
-	const playlists = $derived(mergeSaved(personal, library.items, 'playlist'));
-	const albums = $derived(mergeSaved(personal, library.albums, 'album'));
+	const savedPlaylists = $derived(mergeSaved(personal, library.items, 'playlist'));
+	const savedAlbums = $derived(mergeSaved(personal, library.albums, 'album'));
+	// Imported M3U entries still open their playlist page and retain its actions.
+	const isLocalAlbum = (item: BrowseItem) => item.title.startsWith('local:');
+	const playlists = $derived(savedPlaylists.filter((item) => !isLocalAlbum(item)));
+	const albums = $derived([...savedPlaylists.filter(isLocalAlbum), ...savedAlbums]);
 	const artists = $derived(mergeSaved(personal, library.artists, 'artist'));
 	const subscriptions = $derived(mergeSaved(personal, library.subscriptions, 'artist'));
-	const all = $derived([...playlists, ...albums, ...artists]);
+	const all = $derived([...savedPlaylists, ...savedAlbums, ...artists]);
 	// One per tab rather than one shared instance reset on switch: an `$effect` reset lands
 	// after the render it is meant to govern, so switching tabs would build the new tab's grid
 	// against the old tab's count and immediately tear the excess back down. A tab keeping its
