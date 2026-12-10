@@ -198,8 +198,7 @@ pair in three places and takes the first that has both:
 
 Building from source? Either write the file in `src-tauri/` before building, and the values
 are compiled in, or skip the rebuild by putting the same file in the config directory
-afterwards. Without any of them everything else still builds and runs, and the Last.fm
-button says where it looked for the file. The values are read at startup, so a file added while
+afterwards. Without any of them everything else still builds and runs, and Connect opens the browser-assisted API account setup. The values are read at startup, so a file added while
 the app is open is picked up on the next launch. Distribution packages should ship the
 generic binary and let each user supply the file or the variables.
 

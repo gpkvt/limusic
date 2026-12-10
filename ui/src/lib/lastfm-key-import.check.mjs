@@ -13,23 +13,26 @@ const location = {
 const sample = `Application name\tLimusic\nAPI key\t${key}\nShared secret\t${secret}\nRegistered to\tExample`;
 
 function fixture(text, url = location) {
-    let button = null;
-    let click = null;
+    const elements = new Map();
+    const buttonId = 'limusic-confirm-api-import';
+    const hintId = 'limusic-api-setup-hint';
     const document = {
-        body: { innerText: text, appendChild(element) { button = element; } },
-        getElementById() { return button; },
+        body: { innerText: text, appendChild(element) { elements.set(element.id, element); } },
+        getElementById(id) { return elements.get(id) ?? null; },
         createElement() {
             return {
                 style: {},
-                remove() { button = null; click = null; },
-                addEventListener(_type, callback) { click = callback; }
+                appendChild() {},
+                remove() { elements.delete(this.id); },
+                addEventListener(_type, callback) { this.click = callback; }
             };
         }
     };
     return {
         run() { return runInNewContext(script, { window: { location: url }, document }); },
-        click(trusted) { click?.({ isTrusted: trusted }); },
-        hasButton() { return !!button; },
+        click(trusted) { elements.get(buttonId)?.click?.({ isTrusted: trusted }); },
+        hasButton() { return elements.has(buttonId); },
+        hasHint() { return elements.has(hintId); },
         replaceText(next) { document.body.innerText = next; }
     };
 }
@@ -65,6 +68,7 @@ for (const url of [
     f = fixture(sample, url);
     assert.equal(f.run(), null);
     assert.equal(f.hasButton(), false);
+    assert.equal(f.hasHint(), false);
 }
 for (const text of [
     `API key: ${key}`,
@@ -76,5 +80,6 @@ for (const text of [
     f = fixture(text);
     assert.equal(f.run(), null);
     assert.equal(f.hasButton(), false);
+    assert.equal(f.hasHint(), true);
 }
 console.log('Last.fm browser credential import: fixture checks passed');

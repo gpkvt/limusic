@@ -13,11 +13,25 @@
     const keys = [...text.matchAll(/(?:^|\n)[ \t]*API key[ \t]*:?[ \t]*(?:\r?\n[ \t]*)?([a-f0-9]{32})[ \t]*(?=\r?\n|$)/gi)];
     const secrets = [...text.matchAll(/(?:^|\n)[ \t]*(?:Shared secret|API secret)[ \t]*:?[ \t]*(?:\r?\n[ \t]*)?([a-f0-9]{32})[ \t]*(?=\r?\n|$)/gi)];
     const id = "limusic-confirm-api-import";
+    const hintId = "limusic-api-setup-hint";
     let button = document.getElementById(id);
+    const hint = document.getElementById(hintId);
     if (keys.length !== 1 || secrets.length !== 1) {
         if (button) button.remove();
+        if (!hint) {
+            const note = document.createElement("aside");
+            note.id = hintId;
+            note.style.cssText = "position:fixed;bottom:12px;right:12px;max-width:320px;z-index:2147483647;padding:12px;background:#fff;color:#222;border:2px solid #b90000;border-radius:6px;font:14px sans-serif";
+            note.textContent = "Limusic: open a single API account that displays both its API key and shared secret. If necessary, create an API account using Last.fm’s own form. No credentials have been imported.";
+            const link = document.createElement("a");
+            link.href = "https://www.last.fm/api/account/create";
+            link.textContent = " Open API account creation form";
+            note.appendChild(link);
+            body.appendChild(note);
+        }
         return null;
     }
+    if (hint) hint.remove();
     const key = keys[0][1], secret = secrets[0][1];
     // The confirmation belongs to the exact pair the user saw, even on a SPA update.
     if (button && (!button.limusicMatches || !button.limusicMatches(key, secret))) {

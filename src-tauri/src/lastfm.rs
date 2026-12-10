@@ -357,7 +357,7 @@ impl From<&SongItem> for Track {
 pub struct LastfmHandle {
     tx: UnboundedSender<Msg>,
     /// Bumped by every connect/disconnect; in-flight auth polls compare against it and bail when
-    /// superseded, so a stale poll can never overwrite a newer session (or a disconnect).
+    /// superseded, so a stale poll cannot commit a newer session or override a disconnect.
     auth_gen: AtomicU64,
     // Serialize a generation change with the final synchronous credential/session commit.
     auth_commit: std::sync::Mutex<()>,
