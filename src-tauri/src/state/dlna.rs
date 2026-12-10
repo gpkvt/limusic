@@ -214,6 +214,7 @@ impl AppState {
         prepared.as_file().sync_all()?;
         prepared.persist(root.join("audio.mp3"))?;
         let request = autonomous::Request {
+            id: format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>()),
             description: renderer.description_url().to_owned(),
             udn: renderer.udn.clone(),
             name: renderer.name.clone(),
@@ -222,11 +223,19 @@ impl AppState {
         };
         let result = autonomous::launch(&root, &request, || self.generation.load(Ordering::SeqCst) == gen).await;
         if let Err(error) = result {
-            // The worker is responsible for closing its own relay on cancellation.
+            // The worker closes its own relay on cancellation. If it never started,
+            // do not leave prepared audio behind. A late worker is cancelled by the marker.
+            let _ = std::fs::remove_file(root.join("audio.mp3"));
             return Err(error);
         }
         // The helper now owns its URI and relay. Normal desktop quit must not stop it.
         let mut session = self.dlna.session.lock().await;
+        if self.generation.load(Ordering::SeqCst) != gen {
+            // A newer desktop play request won the race after the worker became ready.
+            drop(session);
+            let _ = std::fs::OpenOptions::new().write(true).create_new(true).open(root.join("stop"));
+            anyhow::bail!("Playback superseded");
+        }
         session.renderer = None;
         self.dlna.active.store(false, Ordering::SeqCst);
         let _ = self.app.emit("dlna-output", Option::<Renderer>::None);

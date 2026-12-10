@@ -17,6 +17,7 @@ const MAX_SESSION: Duration = Duration::from_secs(12 * 60 * 60);
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Request {
+    pub id: String,
     pub description: String,
     pub udn: String,
     pub name: String,
@@ -120,10 +121,11 @@ fn request_stop(root: &Path) -> Result<()> {
 
 pub(crate) async fn stop(root: &Path) -> Result<()> {
     let _lease = prepare_lease(root)?;
-    if !running(root)? {
-        return Ok(());
+    // A previous desktop could have exited before the worker acquired its lease.
+    // Cancel a pending request too; a late worker will see the marker or a different id.
+    if root.join("request.json").exists() {
+        request_stop(root)?;
     }
-    request_stop(root)?;
     let deadline = Instant::now() + STOP_TIMEOUT;
     while running(root)? {
         ensure!(Instant::now() < deadline, "Relay is still stopping; try again shortly");
@@ -161,6 +163,7 @@ pub(crate) async fn launch(
     command
         .arg("--dlna-autonomous-worker")
         .arg(root)
+        .arg(&request.id)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -178,7 +181,9 @@ pub(crate) async fn launch(
         if !still_current() {
             break Err(anyhow::anyhow!("Playback superseded"));
         }
-        if root.join("ready").exists() && running(root)? {
+        if fs::read_to_string(root.join("ready")).ok().as_deref() == Some(request.id.as_str())
+            && running(root)?
+        {
             pending.committed = true;
             break Ok(());
         }
@@ -243,7 +248,7 @@ async fn play(root: &Path, request: &Request) -> Result<()> {
             ensure!(Instant::now() < deadline, "Speaker did not enter PLAYING");
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
-        marker(root, "ready", b"playing")?;
+        marker(root, "ready", request.id.as_bytes())?;
         let deadline = Instant::now() + MAX_SESSION;
         let mut failures = 0;
         loop {
@@ -275,11 +280,14 @@ async fn play(root: &Path, request: &Request) -> Result<()> {
 }
 
 #[tokio::main]
-pub(crate) async fn worker(root: PathBuf) -> Result<()> {
+pub(crate) async fn worker(root: PathBuf, id: String) -> Result<()> {
     private_dir(&root)?;
     let _lease = try_lock(&root, "worker.lock")?.context("Autonomous worker is already running")?;
+    // A cancelled or timed-out process may launch late. Never operate on a newer request
+    // or remove its files, even if the previous desktop has already exited.
+    let request: Request = serde_json::from_slice(&fs::read(root.join("request.json"))?)?;
+    ensure!(request.id == id, "Autonomous request superseded");
     let result = async {
-        let request: Request = serde_json::from_slice(&fs::read(root.join("request.json"))?)?;
         ensure!((1..=64).contains(&request.tracks), "Invalid track count");
         play(&root, &request).await
     }.await;
@@ -294,6 +302,18 @@ pub(crate) async fn worker(root: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_root_rejects_shared_or_symlinked_directory() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let path = root(temp.path()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(root(temp.path()).is_err());
+        fs::remove_dir(&path).unwrap();
+        symlink(temp.path(), &path).unwrap();
+        assert!(root(temp.path()).is_err());
+    }
+
     #[test]
     fn private_root_and_worker_lease() {
         let temp = tempfile::tempdir().unwrap();

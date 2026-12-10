@@ -39,12 +39,10 @@
 	}
 
 	$effect(() => {
-		let disposed = false;
 		const subscription = listen<{ current: number; total: number }>('dlna-autonomous-progress', (e) => {
 			progress = `Preparing ${e.payload.current}/${e.payload.total}…`;
 		});
-		void subscription.then((unlisten) => { if (disposed) unlisten(); }).catch(() => {});
-		return () => { disposed = true; void subscription.then((unlisten) => unlisten()).catch(() => {}); };
+		return () => { void subscription.then((unlisten) => unlisten()).catch(() => {}); };
 	});
 
 	async function startAutonomous(udn: string) {

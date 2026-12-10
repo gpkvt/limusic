@@ -14,8 +14,8 @@ mod diagnostics;
 mod dlna_autonomous;
 
 #[cfg(target_os = "linux")]
-pub fn run_autonomous_worker(root: std::path::PathBuf) -> anyhow::Result<()> {
-    dlna_autonomous::worker(root)
+pub fn run_autonomous_worker(root: std::path::PathBuf, id: String) -> anyhow::Result<()> {
+    dlna_autonomous::worker(root, id)
 }
 mod discord;
 mod hotkeys;
