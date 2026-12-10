@@ -2872,6 +2872,19 @@ pub async fn import_resolve(
 /// `removed` list is every id that was on screen but is gone from disk, so the UI can drop those
 /// tiles without waiting for anyone to click a dead one.
 #[tauri::command]
+pub async fn network_music_discover(state: St<'_>) -> Result<Vec<crate::network_music::Server>, String> {
+    crate::network_music::discover(&state.db).await
+}
+#[tauri::command]
+pub async fn network_music_add(state: St<'_>, location: String) -> Result<crate::network_music::Server, String> {
+    crate::network_music::add(&state.db, &location).await
+}
+#[tauri::command]
+pub async fn network_music_browse(state: St<'_>, key: String, id: String, start: u32) -> Result<crate::network_music::Page, String> {
+    crate::network_music::browse(&state.db, &key, &id, start).await
+}
+
+#[tauri::command]
 pub async fn get_local_library(state: St<'_>) -> Result<crate::local::LocalLibrary, String> {
     scan_local(&state).await
 }

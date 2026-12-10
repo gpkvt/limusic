@@ -55,7 +55,7 @@ pub fn is_local_song(video_id: &str) -> bool {
 
 /// The file behind a local videoId, or `None` when this isn't one.
 pub fn song_path(video_id: &str) -> Option<&str> {
-    video_id.strip_prefix(SONG_PREFIX)
+    video_id.strip_prefix(SONG_PREFIX).filter(|_| !crate::network_music::is_network_song(video_id))
 }
 
 /// What the Local tab renders. `removed` is what vanished from disk since the last scan — the UI

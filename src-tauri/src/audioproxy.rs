@@ -89,6 +89,7 @@ struct Registration {
     url: String,
     headers: HashMap<String, String>,
     meta: Mutex<Option<Meta>>,
+    lan: Option<reqwest::Client>,
 }
 
 struct Registry {
@@ -159,13 +160,43 @@ pub fn register(url: &str, headers: &HashMap<String, String>) -> Option<String> 
     {
         return None;
     }
-    let (port, token) = ENDPOINT.get()?;
-    let id = format!("{:016x}", rand::random::<u64>());
-    let reg = Arc::new(Registration {
+    store_registration(Arc::new(Registration {
         url: url.to_owned(),
         headers: headers.clone(),
         meta: Mutex::new(None),
+        lan: None,
+    }))
+}
+
+/// Finite LAN audio only, registered after a successful ContentDirectory metadata lookup.
+/// This client has no account headers, no Internet proxy, and no redirect following.
+pub(crate) async fn register_lan(audio: &limusic_dlna::media_server::Audio) -> Result<String, String> {
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3))
+        .build().map_err(|_| "Could not initialize LAN audio client".to_owned())?;
+    let reg = Arc::new(Registration {
+        url: audio.url().as_str().to_owned(),
+        headers: HashMap::new(),
+        meta: Mutex::new(None),
+        lan: Some(http),
     });
+    let meta = meta_for(&reg).await.map_err(|_| "Media server did not provide seekable HTTP audio".to_owned())?;
+    if meta.total == 0 || meta.total > 2 * 1024 * 1024 * 1024 {
+        return Err("Invalid or oversized network audio resource".to_owned());
+    }
+    let ct = meta.content_type.as_deref().unwrap_or("").split(';').next().unwrap_or("").to_ascii_lowercase();
+    if !(ct.starts_with("audio/") && !ct.contains("mpegurl") && !ct.contains("playlist"))
+        && ct != "application/octet-stream" {
+        return Err("Media server returned a non-audio response".to_owned());
+    }
+    store_registration(reg).ok_or_else(|| "Local audio proxy is unavailable".to_owned())
+}
+
+fn store_registration(reg: Arc<Registration>) -> Option<String> {
+    let (port, token) = ENDPOINT.get()?;
+    let id = format!("{:016x}", rand::random::<u64>());
     {
         let mut r = REGISTRY.get()?.lock().ok()?;
         while r.order.len() >= MAX_REGISTRATIONS {
@@ -417,7 +448,8 @@ async fn probe(reg: &Registration) -> Result<Meta, StatusCode> {
 /// not mix: without the explicit `identity` reqwest offers gzip/br and the server could answer 200
 /// with an encoded whole file, which is exactly the throttled shape this proxy exists to avoid.
 fn upstream_request(reg: &Registration, start: u64, end: u64) -> reqwest::RequestBuilder {
-    let mut req = crate::http::client()
+    let http = reg.lan.as_ref().unwrap_or_else(|| crate::http::client());
+    let mut req = http
         .get(&reg.url)
         .header(header::RANGE.as_str(), format!("bytes={start}-{end}"))
         .header(header::ACCEPT_ENCODING.as_str(), "identity");
@@ -437,7 +469,7 @@ async fn upstream_get(
         StatusCode::GATEWAY_TIMEOUT
     })?;
     sent.map_err(|e| {
-        tracing::debug!(error = %e, "audio proxy: upstream failed");
+        tracing::debug!(error = %e.without_url(), "audio proxy: upstream failed");
         StatusCode::BAD_GATEWAY
     })
 }
@@ -480,7 +512,7 @@ async fn pump_chunks(
                 return;
             }
             Ok(Err(e)) => {
-                let _ = tx.send(Err(io::Error::other(e))).await;
+                let _ = tx.send(Err(io::Error::other(e.without_url()))).await;
                 return;
             }
             Err(e) => {

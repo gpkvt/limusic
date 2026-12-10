@@ -19,6 +19,7 @@ use tokio::{
 
 mod relay;
 pub use relay::Mp3Relay;
+pub mod media_server;
 
 const SSDP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
 const TARGET: &str = "urn:schemas-upnp-org:device:MediaRenderer:1";

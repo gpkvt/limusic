@@ -1034,6 +1034,14 @@ export const getMoodArt = (params: string[]) =>
 export const getBrowseGrid = (id: string, params?: string) =>
 	invoke<BrowseItem[]>('get_browse_grid', { id, params });
 
+// --- network music (UPnP ContentDirectory) ---------------------------------------------------
+export interface NetworkMusicServer { key: string; name: string; address: string; location: string }
+export interface NetworkMusicFolder { id: string; title: string }
+export interface NetworkMusicPage { folders: NetworkMusicFolder[]; songs: SongItem[]; next: number | null }
+export const discoverNetworkMusic = () => invoke<NetworkMusicServer[]>('network_music_discover');
+export const addNetworkMusic = (location: string) => invoke<NetworkMusicServer>('network_music_add', { location });
+export const browseNetworkMusic = (key: string, id: string, start = 0) => invoke<NetworkMusicPage>('network_music_browse', { key, id, start });
+
 // --- local music (local.rs) ------------------------------------------------------------------
 /** Rescan the watched folders. Cheap when nothing changed (one stat per file). */
 export const getLocalLibrary = () => invoke<LocalLibrary>('get_local_library');

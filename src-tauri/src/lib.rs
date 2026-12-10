@@ -34,6 +34,7 @@ mod limusic;
 mod listenbrainz;
 mod listentogether;
 mod local;
+mod network_music;
 mod lyrics;
 mod matugen;
 mod media;
@@ -1691,6 +1692,9 @@ pub fn run() {
             commands::get_blocked_artists,
             commands::block_artist,
             commands::unblock_artist,
+            commands::network_music_discover,
+            commands::network_music_add,
+            commands::network_music_browse,
             commands::get_local_library,
             commands::add_local_folder,
             commands::remove_local_folder,

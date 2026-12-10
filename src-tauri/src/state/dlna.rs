@@ -528,7 +528,7 @@ impl AppState {
         };
         let Some(item) = next else { return };
         // Do not cache local files: a user may replace or edit one before the next play.
-        if crate::local::song_path(&item.video_id).is_some() {
+        if crate::local::is_local_song(&item.video_id) {
             return;
         }
         {
@@ -574,6 +574,9 @@ impl AppState {
         let path = dir.path().join("track.mp3");
         let (input, protocols) = if let Some(path) = crate::local::song_path(&data.video_id) {
             (std::path::Path::new(path).canonicalize()?.to_string_lossy().into_owned(), "file")
+        } else if crate::network_music::is_network_song(&data.video_id) {
+            // The resolver already registered the validated same-address LAN resource.
+            (data.stream_url.clone(), "http,tcp")
         } else {
             // The existing proxy keeps cookies/headers and signed YouTube URLs inside Limusic.
             // Never hand them to a renderer, external executable or log.

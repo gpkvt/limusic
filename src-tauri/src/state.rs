@@ -1489,6 +1489,11 @@ impl AppState {
         is_upload: bool,
         duration_secs: i64,
     ) -> Result<PlaybackData, ResolveError> {
+        // Network music shares LOCAL's queue semantics, but never touches the filesystem or YouTube.
+        if crate::network_music::is_network_song(video_id) {
+            return crate::network_music::resolve(&self.db, video_id, self.dlna_active()).await
+                .map_err(ResolveError::NetworkMedia);
+        }
         // A local file is its own "stream": no network, no cache, no extraction (local.rs).
         if let Some(path) = crate::local::song_path(video_id) {
             return crate::local::playback_data(video_id, path).map_err(|_| {

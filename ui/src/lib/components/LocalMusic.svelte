@@ -16,6 +16,7 @@
 	import { Button } from '$lib/components/ui/button';
 	import * as Tabs from '$lib/components/ui/tabs';
 	import MediaCard from './MediaCard.svelte';
+	import NetworkMusic from './NetworkMusic.svelte';
 	import MediaCardSkeleton from './MediaCardSkeleton.svelte';
 	import ErrorState from './ErrorState.svelte';
 	import TrackFilter from './TrackFilter.svelte';
@@ -103,6 +104,7 @@
 </script>
 
 <div class="flex flex-col gap-5">
+	<NetworkMusic />
 	<!-- Folders -->
 	<div class="rounded-xl border bg-card/40 p-4">
 		<div class="mb-3 flex items-center justify-between gap-3">

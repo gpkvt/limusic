@@ -87,6 +87,8 @@ pub enum ResolveError {
     /// A local file that was in the library but is no longer on disk (context: local.rs).
     #[error("this file is no longer on your disk: {0}")]
     LocalMissing(String),
+    #[error("Network music: {0}")]
+    NetworkMedia(String),
     /// Nothing answered at all: no client's `/player` call came back, and neither did the
     /// rustypipe net. That is the network, a dead proxy or a captive portal, and it says nothing
     /// about this particular track, so the queue must not skip past it or drop it.
@@ -99,7 +101,7 @@ impl ResolveError {
     /// forward, or to delete a row, has to know: skipping is right for a track YouTube refused and
     /// wrong for an outage, where it walks the whole queue and deletes what it passes.
     pub fn affects_every_track(&self) -> bool {
-        matches!(self, ResolveError::Unreachable(_) | ResolveError::SignInRequired(_))
+        matches!(self, ResolveError::Unreachable(_) | ResolveError::SignInRequired(_) | ResolveError::NetworkMedia(_))
     }
 }
 
