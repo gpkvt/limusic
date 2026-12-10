@@ -36,6 +36,9 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
 use crate::state::AppState;
 
+#[path = "lastfm_key_import.rs"]
+mod key_import;
+
 /// The API key and secret a release build baked in: `build.rs` turns the gitignored
 /// `src-tauri/lastfm.keys` into compile-time env, so they are never in source (the repo is
 /// public). Registered at <https://www.last.fm/api/account/create>. A build without them is what
@@ -64,6 +67,7 @@ enum KeysSource {
     None,
 }
 
+#[derive(Clone)]
 struct Keys {
     key: String,
     secret: String,
@@ -75,6 +79,8 @@ struct Keys {
 /// Read once, at startup, by [`init_keys`]: a distro package cannot ship a secret, so the same
 /// generic binary has to find one on the machine it runs on.
 static KEYS: std::sync::OnceLock<Keys> = std::sync::OnceLock::new();
+// A successful first-time browser import can activate the keys without restarting.
+static IMPORTED_KEYS: std::sync::OnceLock<Keys> = std::sync::OnceLock::new();
 
 /// Resolve the credentials and keep them for the rest of the process, in this order: the
 /// environment (a wrapper script, `nixpkgs`' `extraEnv`), then `<config dir>/lastfm.keys`, then
@@ -147,7 +153,11 @@ fn parse_keys(text: &str) -> (Option<String>, Option<String>) {
 }
 
 fn keys() -> Option<&'static Keys> {
-    KEYS.get().filter(|k| k.source != KeysSource::None)
+    KEYS.get().filter(|k| k.source != KeysSource::None).or_else(|| IMPORTED_KEYS.get())
+}
+
+pub(crate) fn configured() -> bool {
+    keys().is_some()
 }
 
 /// What to tell someone whose build has no credentials: both ways to give it one, and where the
@@ -861,10 +871,20 @@ impl ApiError {
 /// methods POST; auth reads GET.
 async fn call(
     method: &str,
-    mut params: Vec<(String, String)>,
+    params: Vec<(String, String)>,
     post: bool,
 ) -> Result<serde_json::Value, ApiError> {
     let Some(keys) = keys() else { return Err(ApiError { code: None, message: not_configured() }) };
+    call_with_keys(keys, method, params, post).await
+}
+
+// The browser import must validate a candidate pair before replacing any local credentials.
+async fn call_with_keys(
+    keys: &Keys,
+    method: &str,
+    mut params: Vec<(String, String)>,
+    post: bool,
+) -> Result<serde_json::Value, ApiError> {
     params.push(("api_key".to_string(), keys.key.clone()));
     params.push(("method".to_string(), method.to_string()));
     params.push(("api_sig".to_string(), sign(&params, &keys.secret)));
@@ -909,17 +929,46 @@ fn emit_state(
 ) {
     let _ = app.emit(
         "lastfm-state",
-        serde_json::json!({ "connected": connected, "username": username, "error": error }),
+        serde_json::json!({ "configured": configured(), "connected": connected, "username": username, "error": error }),
     );
 }
 
 /// Start the connect flow: fetch a request token, open the authorize page in the user's browser,
 /// and poll `auth.getSession` in the background until they approve (or the poll times out /
 /// is superseded). Resolution arrives via the `lastfm-state` event, not this command.
-pub async fn connect(state: Arc<AppState>) -> Result<(), String> {
-    let Some(keys) = keys() else { return Err(not_configured()) };
+pub async fn connect(state: Arc<AppState>) -> Result<bool, String> {
     let gen = state.lastfm.bump_gen();
-    let token = call("auth.getToken", vec![], false)
+    if let Some(keys) = keys().cloned() {
+        begin_authorization(state, gen, keys, false).await?;
+        return Ok(false);
+    }
+    let window = key_import::open(&state.app, gen).await?;
+    tauri::async_runtime::spawn(async move {
+        let result = window.read(&state, gen).await;
+        drop(window);
+        let result = match result {
+            Ok(candidate) => begin_authorization(state.clone(), gen, candidate, true).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            if state.lastfm.gen() == gen {
+                emit_state(&state.app, false, None, Some(&error));
+            }
+        }
+    });
+    Ok(true) // The browser is collecting API credentials, not yet authorizing a session.
+}
+
+async fn begin_authorization(
+    state: Arc<AppState>,
+    gen: u64,
+    keys: Keys,
+    imported: bool,
+) -> Result<(), String> {
+    if state.lastfm.gen() != gen {
+        return Err("Last.fm setup cancelled".into());
+    }
+    let token = call_with_keys(&keys, "auth.getToken", vec![], false)
         .await
         .map_err(|e| format!("Last.fm: {}", e.message))?
         .get("token")
@@ -927,6 +976,9 @@ pub async fn connect(state: Arc<AppState>) -> Result<(), String> {
         .ok_or("Last.fm returned no token")?
         .to_string();
 
+    if state.lastfm.gen() != gen {
+        return Err("Last.fm setup cancelled".into());
+    }
     open_browser(&format!("{AUTH_URL}?api_key={}&token={token}", keys.key))?;
 
     tauri::async_runtime::spawn(async move {
@@ -936,7 +988,11 @@ pub async fn connect(state: Arc<AppState>) -> Result<(), String> {
                 return; // superseded by a newer connect, or a disconnect
             }
             let params = vec![("token".to_string(), token.clone())];
-            match call("auth.getSession", params, false).await {
+            let result = call_with_keys(&keys, "auth.getSession", params, false).await;
+            if state.lastfm.gen() != gen {
+                return;
+            }
+            match result {
                 Ok(body) => {
                     let name = body.pointer("/session/name").and_then(|v| v.as_str());
                     let key = body.pointer("/session/key").and_then(|v| v.as_str());
@@ -949,6 +1005,16 @@ pub async fn connect(state: Arc<AppState>) -> Result<(), String> {
                         );
                         return;
                     };
+                    if imported {
+                        if let Err(error) = key_import::save(&keys) {
+                            emit_state(&state.app, false, None, Some(&error));
+                            return;
+                        }
+                        if IMPORTED_KEYS.set(keys.clone()).is_err() {
+                            emit_state(&state.app, false, None, Some("Last.fm API credentials already configured; reconnect"));
+                            return;
+                        }
+                    }
                     state.db.set_setting("lastfm_session_key", key);
                     state.db.set_setting("lastfm_username", name);
                     state.lastfm.set_session(Some(key.to_string()));
@@ -963,7 +1029,9 @@ pub async fn connect(state: Arc<AppState>) -> Result<(), String> {
                 }
             }
         }
-        emit_state(&state.app, false, None, Some("Last.fm authorization timed out — try again"));
+        if state.lastfm.gen() == gen {
+            emit_state(&state.app, false, None, Some("Last.fm authorization timed out — try again"));
+        }
     });
     Ok(())
 }
@@ -979,7 +1047,8 @@ pub fn disconnect(state: &AppState) {
 pub fn status(state: &AppState) -> serde_json::Value {
     let key = state.db.get_setting("lastfm_session_key").filter(|s| !s.is_empty());
     let username = state.db.get_setting("lastfm_username").filter(|s| !s.is_empty());
-    serde_json::json!({ "connected": key.is_some(), "username": username })
+    let connected = configured() && key.is_some();
+    serde_json::json!({ "configured": configured(), "connected": connected, "username": if connected { username } else { None } })
 }
 
 /// The connected user's public profile, for the Scrobbling tab's account card. `None` when nobody

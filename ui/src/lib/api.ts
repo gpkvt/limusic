@@ -1712,7 +1712,7 @@ export interface LastfmState {
 }
 export const lastfmStatus = () => invoke<LastfmState>('lastfm_status');
 /** Opens the browser auth flow; the outcome arrives via onLastfmState, not this promise. */
-export const lastfmConnect = () => invoke<void>('lastfm_connect');
+export const lastfmConnect = () => invoke<boolean>('lastfm_connect');
 /** Also cancels an in-flight connect (the auth poll checks and bails). */
 export const lastfmDisconnect = () => invoke<void>('lastfm_disconnect');
 export const onLastfmState = (cb: (s: LastfmState) => void): Promise<UnlistenFn> =>

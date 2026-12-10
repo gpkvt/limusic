@@ -183,7 +183,9 @@ play counts as).
   it's live. The card shows the track, artist, album art, and a progress bar, and
   it disappears when you pause.
 
-Last.fm needs your own API credentials, and they are not in the repo. Get a key at
+Last.fm needs your own API credentials, and they are not in the repo. On a self-built installation without credentials, **Connect** opens a private Last.fm account-setup window. Sign in, open the desired API account's details (or create an API account yourself if eligible), and click **Use this API account for Limusic** when Last.fm displays exactly one API key and shared secret. Limusic imports the displayed pair, opens the normal authorization page, and saves the credentials privately in the existing runtime config file only after Last.fm returns an authorized session. The account window is limited to HTTPS Last.fm, has no app IPC permissions, and does not read your ordinary browser's cookies, passwords or storage. The setup currently recognizes English API key/shared secret labels; if Last.fm changes the page or does not show both values, it will not import. You can still use the manual configuration options below. No new API account or subscription is created automatically.
+
+ Get a key at
 [last.fm/api/account/create](https://www.last.fm/api/account/create). Limusic looks for the
 pair in three places and takes the first that has both:
 

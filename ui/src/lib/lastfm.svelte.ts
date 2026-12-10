@@ -38,8 +38,12 @@ export function watchLastfm(): () => void {
 export async function connectLastfm() {
 	lastfm.connecting = true;
 	try {
-		await api.lastfmConnect();
-		toast(t('integrations.lastfm_approve_in_browser'));
+		const importing = await api.lastfmConnect();
+		if (importing) {
+			toast('Sign in to Last.fm, select your Limusic API account, and choose Use this API account for Limusic.');
+		} else {
+			toast(t('integrations.lastfm_approve_in_browser'));
+		}
 	} catch (err) {
 		lastfm.connecting = false;
 		toast.error(String(err));

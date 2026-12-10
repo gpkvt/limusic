@@ -3793,7 +3793,7 @@ pub fn log_ui(level: String, message: String) {
 /// Start the browser auth flow. Returns once the authorize page is open; the outcome (session
 /// stored, or an error) arrives via the `lastfm-state` event.
 #[tauri::command]
-pub async fn lastfm_connect(state: St<'_>) -> Result<(), String> {
+pub async fn lastfm_connect(state: St<'_>) -> Result<bool, String> {
     crate::lastfm::connect(state.inner().clone()).await
 }
 
