@@ -359,6 +359,8 @@ pub struct LastfmHandle {
     /// Bumped by every connect/disconnect; in-flight auth polls compare against it and bail when
     /// superseded, so a stale poll can never overwrite a newer session (or a disconnect).
     auth_gen: AtomicU64,
+    // Serialize a generation change with the final synchronous credential/session commit.
+    auth_commit: std::sync::Mutex<()>,
 }
 
 impl LastfmHandle {
@@ -397,6 +399,7 @@ impl LastfmHandle {
     }
 
     fn bump_gen(&self) -> u64 {
+        let _commit = self.auth_commit.lock().unwrap();
         self.auth_gen.fetch_add(1, Ordering::SeqCst) + 1
     }
 
@@ -421,7 +424,7 @@ pub fn spawn(
             s.apply(msg).await;
         }
     });
-    LastfmHandle { tx, auth_gen: AtomicU64::new(0) }
+    LastfmHandle { tx, auth_gen: AtomicU64::new(0), auth_commit: std::sync::Mutex::new(()) }
 }
 
 struct Scrobbler {
@@ -933,9 +936,9 @@ fn emit_state(
     );
 }
 
-/// Start the connect flow: fetch a request token, open the authorize page in the user's browser,
-/// and poll `auth.getSession` in the background until they approve (or the poll times out /
-/// is superseded). Resolution arrives via the `lastfm-state` event, not this command.
+/// Start Connect. If application credentials are absent, open the dedicated API account window
+/// first (return true). Otherwise start the ordinary authorization flow (return false).
+/// Resolution arrives via the `lastfm-state` event, not this command.
 pub async fn connect(state: Arc<AppState>) -> Result<bool, String> {
     let gen = state.lastfm.bump_gen();
     if let Some(keys) = keys().cloned() {
@@ -1005,7 +1008,15 @@ async fn begin_authorization(
                         );
                         return;
                     };
+                    let _commit = state.lastfm.auth_commit.lock().unwrap();
+                    if state.lastfm.gen() != gen {
+                        return;
+                    }
                     if imported {
+                        if IMPORTED_KEYS.get().is_some() {
+                            emit_state(&state.app, false, None, Some("Last.fm API credentials already configured; reconnect"));
+                            return;
+                        }
                         if let Err(error) = key_import::save(&keys) {
                             emit_state(&state.app, false, None, Some(&error));
                             return;

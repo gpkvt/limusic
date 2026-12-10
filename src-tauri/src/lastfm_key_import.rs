@@ -77,7 +77,8 @@ pub(super) async fn open(app: &AppHandle, gen: u64) -> Result<ImportWindow, Stri
                 .inner_size(900.0, 750.0)
                 .incognito(true)
                 .on_navigation(trusted_site)
-                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny),
+                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+                .on_download(|_, _| false),
         ).build();
         match result {
             Ok(window) => {
@@ -152,6 +153,14 @@ pub(super) fn save(keys: &Keys) -> Result<(), String> {
     }
     let parent = keys.path.parent().ok_or("Last.fm configuration path is unavailable")?;
     std::fs::create_dir_all(parent).map_err(|_| "Could not create Last.fm configuration directory")?;
+    // If the user independently supplied a valid pair since startup, do not overwrite it.
+    if let Ok(existing) = std::fs::read_to_string(&keys.path) {
+        if let (Some(key), Some(secret)) = super::parse_keys(&existing) {
+            if key != keys.key || secret != keys.secret {
+                return Err("Last.fm credentials changed during setup; restart Limusic".into());
+            }
+        }
+    }
     let mut file = tempfile::NamedTempFile::new_in(parent)
         .map_err(|_| "Could not create private Last.fm credentials file")?;
     #[cfg(unix)]
@@ -212,6 +221,15 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        let different = Keys {
+            key: "c".repeat(32),
+            ..keys.clone()
+        };
+        assert!(save(&different).is_err());
+        assert_eq!(
+            super::super::parse_keys(&std::fs::read_to_string(&path).unwrap()),
+            (Some(keys.key.clone()), Some(keys.secret.clone())),
+        );
         assert!(!valid_value("bad"));
         assert!(!valid_value(&"g".repeat(32)));
     }
