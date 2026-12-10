@@ -16,6 +16,25 @@ fn trusted_site(url: &Url) -> bool {
         && url.password().is_none()
 }
 
+// Wry's GTK navigation callback also sees iframe navigations. Last.fm's login
+// needs Google's reCAPTCHA frames; restricting every navigation to Last.fm
+// prevented the challenge from rendering. These extra URLs never qualify for
+// credential extraction (which still requires account_page + the JS check).
+fn allowed_navigation(url: &Url) -> bool {
+    if trusted_site(url) || url.as_str() == "about:blank" {
+        return true;
+    }
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            url.host_str(),
+            Some("www.google.com" | "recaptcha.google.com" | "www.recaptcha.net" | "recaptcha.net" | "www.gstatic.com")
+        )
+        && url.path().starts_with("/recaptcha/")
+}
+
 fn account_page(url: &Url) -> bool {
     if !trusted_site(url) {
         return false;
@@ -76,7 +95,14 @@ pub(super) async fn open(app: &AppHandle, gen: u64) -> Result<ImportWindow, Stri
                 .title("Last.fm API setup — sign in and choose your Limusic API account")
                 .inner_size(900.0, 750.0)
                 .incognito(true)
-                .on_navigation(trusted_site)
+                .on_navigation(|url| {
+                    let allowed = allowed_navigation(url);
+                    if !allowed {
+                        // Never log paths or query strings: they may carry account tokens.
+                        tracing::debug!(host = url.host_str().unwrap_or("(none)"), "blocked Last.fm setup navigation");
+                    }
+                    allowed
+                })
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 .on_download(|_, _| false),
         ).build();
@@ -198,6 +224,35 @@ mod tests {
             "https://user@www.last.fm/api/accounts",
         ] {
             assert!(!account_page(&Url::parse(url).unwrap()));
+        }
+    }
+
+    #[test]
+    fn captcha_frames_can_load_but_cannot_supply_credentials() {
+        for url in [
+            "https://www.last.fm/login",
+            "https://www.google.com/recaptcha/api2/anchor",
+            "https://www.google.com/recaptcha/api2/bframe",
+            "https://www.recaptcha.net/recaptcha/api2/anchor",
+            "https://recaptcha.google.com/recaptcha/api2/anchor",
+            "https://www.gstatic.com/recaptcha/releases/example/recaptcha__en.js",
+            "about:blank",
+        ] {
+            let url = Url::parse(url).unwrap();
+            assert!(allowed_navigation(&url));
+            assert!(!account_page(&url));
+        }
+        for url in [
+            "https://www.google.com/search",
+            "https://www.google.com.evil.example/recaptcha/api2/anchor",
+            "https://www.google.com:444/recaptcha/api2/anchor",
+            "https://user@www.google.com/recaptcha/api2/anchor",
+            "http://www.google.com/recaptcha/api2/anchor",
+            "https://www.google.com/recaptcha-evil",
+            "file:///tmp/credentials",
+            "https://example.org/api/accounts",
+        ] {
+            assert!(!allowed_navigation(&Url::parse(url).unwrap()));
         }
     }
 
