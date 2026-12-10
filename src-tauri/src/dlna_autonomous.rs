@@ -250,26 +250,29 @@ async fn play(root: &Path, request: &Request) -> Result<()> {
         }
         marker(root, "ready", request.id.as_bytes())?;
         let deadline = Instant::now() + MAX_SESSION;
-        let mut failures = 0;
+        let mut inactive_samples = 0u8;
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
             if cancelled(root) || Instant::now() >= deadline {
                 break;
             }
             // Only observe ownership/EOF; never send Next or per-track commands.
-            match (renderer.current_uri().await, renderer.state().await) {
-                (Ok(uri), Ok(state)) => {
-                    failures = 0;
-                    if uri != relay.url() || matches!(state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") {
+            // A group can temporarily lose its control endpoint while still fetching audio.
+            // Keep the relay bounded by MAX_SESSION and wait for positive stop evidence.
+            match tokio::time::timeout(Duration::from_secs(4), async {
+                let uri = renderer.current_uri().await?;
+                let state = renderer.state().await?;
+                Ok::<_, anyhow::Error>((uri, state))
+            }).await {
+                Ok(Ok((uri, state))) => {
+                    let inactive = (!uri.is_empty() && uri != relay.url())
+                        || matches!(state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT");
+                    inactive_samples = if inactive { inactive_samples.saturating_add(1) } else { 0 };
+                    if inactive_samples >= 2 {
                         break;
                     }
                 }
-                _ => {
-                    failures += 1;
-                    if failures >= 3 {
-                        break;
-                    }
-                }
+                _ => inactive_samples = 0,
             }
         }
         Ok(())
