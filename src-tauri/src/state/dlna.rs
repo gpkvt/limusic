@@ -915,7 +915,7 @@ impl AppState {
         speaker_id: &str,
     ) -> Result<Option<bool>, String> {
         let requested_gen = self.generation.load(Ordering::SeqCst);
-        let page = self.dlna_browse_server(server_id, folder, offset).await?;
+        let page = self.dlna_browse_server(server_id, folder, offset, None).await?;
         let mut tracks = page.entries.iter().filter(|entry| !entry.folder);
         let entry = tracks
             .find(|entry| entry.id == track_id)
