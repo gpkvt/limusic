@@ -561,7 +561,7 @@ impl AppState {
         if start >= order.len() { return Err("Invalid playlist start".into()); }
         let start = if shuffle {
             use rand::seq::SliceRandom;
-            order.shuffle(&mut rand::rng());
+            order.shuffle(&mut rand::thread_rng());
             0
         } else { start };
         let playlist = playlist.reordered(&server, &order).map_err(|e| e.to_string())?;
@@ -706,7 +706,10 @@ impl AppState {
             "track" => {
                 let target = value.ok_or("Missing track number")? as usize;
                 if target == 0 || target > queue.items.len() { return Err("Track outside native queue".into()); }
-                r.native_queue_seek_track(target).await
+                r.native_queue_seek_track(target).await.map_err(|e| e.to_string())?;
+                if state != "PLAYING" && self.native_active() && r.current_uri().await.ok().as_deref() == Some(uri) {
+                    r.play().await
+                } else { Ok(()) }
             }
             "toggle" if state == "PLAYING" => r.pause().await,
             "toggle" if state == "PAUSED_PLAYBACK" || state == "STOPPED" => r.play().await,

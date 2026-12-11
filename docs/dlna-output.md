@@ -67,11 +67,27 @@ Ordinary DLNA now prepares at most one upcoming non-local track in the backgroun
 Select a speaker or native group advertising QPlay, browse the FRITZ!Box media server, open a playlist containing audio tracks, and choose **Play playlist autonomously**. Limusic resolves every page of the selected container in server order (including duplicates), validates all HTTP resources against the media server address and checks speaker capacity before replacing playback. It sends the complete queue to the speaker using QPlay. No MP3 relay, conversion, background process, or desktop queue polling is used. The media server must remain online. The selected speaker/group must support the original audio formats and native queue advancement. Playlists are limited to 200 tracks, the renderer's advertised capacity, and the bounded metadata request; over-limit, mixed folders, unsupported entries, incomplete pages and partial queue acceptance are errors, never silently truncated. This supports playlists exposed as ContentDirectory containers, not raw M3U/PLS resources. Single-track handoff and the desktop autonomous relay remain separate. The native queue is independent of Limusic's playback controls; stop it with the speaker controls or replace it explicitly. QPlay HTTP playback was previously tested; this full server playlist and group advancement need hardware verification. Test a playlist crossing a 32-item page, duplicate tracks, unsupported codecs, capacity rejection and three short tracks on both an individual speaker and a group; quit Limusic and suspend the computer during playback, verifying transitions through the final track.
 
 
-## Browsing large media libraries
+## Network playlists in the library
 
-The media browser automatically appends up to 32 server pages per batch (normally 1,024 entries). It reports the scanned and supported entry counts separately, so filtered entries and incomplete results are visible. Use **Load more entries** for larger folders, and **Refresh folder** if the server changes its listing. Search matches titles across all loaded pages in the current folder, including playlist folders; it is not a recursive search of the entire server. Individual track handoff retains the original server page offset. The native QPlay playlist handoff, track order, duplicate handling and queue capacity checks are unchanged. Raw M3U/PLS resources are still not supported.
+Open **Library → DLNA**, choose a media server, and browse its playlist folders.
+The server browser loads up to 32 pages per batch; larger folders offer Load more.
+Search filters the loaded entries in the current folder. Containers advertised
+as playlists, or inside a Playlists/Wiedergabelisten folder, use the standard
+playlist cards. Other folders remain navigable; a folder containing tracks can
+be opened as a playlist. Raw M3U/PLS resources are not supported.
 
+The existing playlist route provides the header, track search, sort, play,
+shuffle-at-start and individual track selection. The speaker must advertise
+QPlay. Before handing over, Limusic re-resolves all server entries and validates
+the requested order, preserves duplicates, and checks native queue capacity
+(up to 200 tracks). The normal player bar, queue, now-playing and mini-player
+views display the actual speaker queue; media keys and transport commands
+control the speaker. Queue status is polled in Rust, independent of popup
+visibility. The speaker advances on its own; closing Limusic does not stop it.
 
-## Remote control of the autonomous speaker queue
-
-After a successful native playlist handoff, the device picker shows the current track, queue position, elapsed/total time, volume and the handed-off playlist. Controls send explicit AVTransport requests to that same queue (play/pause, previous/next, track selection, time seek, volume); support for each command depends on the renderer. The UI polls only while the picker is open. It does not enqueue tracks, relay media, advance the queue or stop it on exit. Queue identity is checked before control; if another controller replaces it, controls report an error rather than intentionally taking over. This initial remote view is session-local: it does not reconnect to the native queue after restarting Limusic, and it does not yet replace the main desktop player or media keys. Actual renderer control support remains to be tested.
+Native queues are read-only after handoff: editing, autoplay, repeat and
+in-place shuffle are not supported. Selecting another output detaches the
+remote view without stopping the native queue. The desktop queue is preserved.
+The view is session-local and does not reconnect after an application restart.
+The UI shows the server's title, artist, album and duration; artwork is not
+yet imported. Seek and skip support depends on the renderer.

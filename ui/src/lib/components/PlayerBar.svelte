@@ -252,7 +252,7 @@
 				class="block max-w-full text-xs text-muted-foreground"
 			/>
 		</div>
-		{#if playback.now}
+		{#if playback.now && !playback.queue.native}
 			<div class="flex items-center">
 				<!-- A local file has no YouTube identity (see api.isLocalId): nothing to like. It can
 				     still go in a playlist on this machine, so + stays. Below lg both drop and the ⋮
@@ -327,6 +327,7 @@
 				<Button
 					variant="ghost"
 					size="icon-sm"
+					disabled={!!playback.queue.native}
 					onclick={() => api.toggleShuffle()}
 					aria-label={shuffleLabel}
 					title={shuffleLabel}
@@ -384,6 +385,7 @@
 			<Button
 				variant="ghost"
 				size="icon-sm"
+				disabled={!!playback.queue.native}
 				onclick={cycleRepeat}
 				aria-label={t('player.repeat_state', {
 					state: repeat === 'off' ? t('player.repeat_off') : repeat === 'one' ? t('player.repeat_one') : t('player.repeat_all')
@@ -483,7 +485,7 @@
 		<div class="flex items-center gap-0.5">
 			{#if link.status !== 'off'}<DevicePicker />{/if}
 			<!-- Speed, pitch and reverb are this desktop's player's; hidden while it controls a linked device. -->
-			{#if !link.remote}
+			{#if !link.remote && !playback.queue.native}
 			<Button
 				variant={ui.tempoPitchOpen ? 'secondary' : 'ghost'}
 				size="icon-sm"

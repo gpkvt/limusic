@@ -247,7 +247,7 @@
 		{@attach toBody}
 		{@attach fitMenu(anchor)}
 	>
-		{#if !linksOnly}
+		{#if !linksOnly && !playback.queue.native && !api.isDlnaTrack(song.video_id)}
 			<button
 				class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/10"
 				onclick={(e) => run(e, playNext)}
@@ -388,7 +388,7 @@
 		<!-- #404: fix how this track scrobbles, for good. Opens the Scrobbling tab on it, where the
 		     preview shows what both services get before and after. Only for someone actually
 		     scrobbling: connected somewhere, and the tab's switch on. -->
-		{#if (lastfm.connected || listenbrainz.connected) && prefs.scrobbling}
+		{#if !api.isDlnaTrack(song.video_id) && (lastfm.connected || listenbrainz.connected) && prefs.scrobbling}
 			<button
 				class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/10"
 				onclick={(e) =>
@@ -401,7 +401,7 @@
 				<HugeiconsIcon icon={PencilEdit02Icon} class="h-4 w-4" /> {t('player.edit_scrobble')}
 			</button>
 		{/if}
-		{#if linksOnly}
+		{#if linksOnly && !playback.queue.native}
 			<button
 				class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/10"
 				onclick={(e) => run(e, () => (ui.tempoPitchOpen = true))}
@@ -411,7 +411,7 @@
 		{/if}
 		<!-- Always here, including the player bar at full width where the + button is right there:
 		     people look for this in the menu and miss the icon. -->
-		{#if onAdd}
+		{#if onAdd && !api.isDlnaTrack(song.video_id)}
 			<button
 				class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/10"
 				onclick={(e) => run(e, onAdd)}

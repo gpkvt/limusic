@@ -253,7 +253,8 @@
 	const isOnRepeat = $derived(id === ON_REPEAT_ID);
 	// Kept on this machine (#251): no YouTube item behind it, so no radio and nothing to share, and
 	// every row is already here (no pages to walk).
-	const isLocalList = $derived(api.isLocalPlaylist(id));
+	const isDlnaList = $derived(api.isDlnaPlaylist(id));
+	const isLocalList = $derived(api.isLocalPlaylist(id) || isDlnaList);
 	// Imported from a Spotify link (#375): the header offers to bring it up to date with Spotify,
 	// and the menu to keep it up to date on its own.
 	let spotify = $state<{ url: string; auto: boolean } | null>(null);
@@ -319,7 +320,7 @@
 	const inAccount = $derived(
 		!!auth.account?.signedIn && (isSynced(id) || library.items.some((i) => i.id === id))
 	);
-	const savable = $derived(!isOnRepeat && !isLiked && !editable && !inAccount);
+	const savable = $derived(!isDlnaList && !isOnRepeat && !isLiked && !editable && !inAccount);
 	const savedHere = $derived(isSaved(id));
 	// YouTube's header count includes rows that never make it into the list (unavailable or
 	// region-blocked tracks), so it reads high. Once every page is in, we know the real number, so
@@ -1051,7 +1052,7 @@
 	const shuffling = $derived(shuffleMode === 'on' || shuffleMode === 'dynamic');
 	// Dynamic shuffle draws on the playlist's YouTube radio: a playlist on this machine has none,
 	// and a mix is all suggestions already (`dynamic_allowed` in state.rs).
-	const dynamicOffered = $derived(!!sourceId && !api.isLocalPlaylist(id) && !api.isMixId(id));
+	const dynamicOffered = $derived(!!sourceId && !isLocalList && !api.isMixId(id));
 
 	// Untouched by the sort: the backend shuffles the whole playlist (continuation pages included),
 	// so what order it was handed is irrelevant.
@@ -1359,10 +1360,10 @@
 							>
 								<HugeiconsIcon icon={MoreVerticalIcon} class="h-5 w-5" />
 							</Button>
-							<TrackSelectButton
+							{#if !isDlnaList}<TrackSelectButton
 								{selection}
 								class="-ml-2 flex h-9 w-9 cursor-pointer items-center justify-center rounded-full transition hover:bg-muted hover:text-foreground"
-							/>
+							/>{/if}
 						</div>
 						<!-- Pushed to the far end of the header, away from the play controls. At the narrowest window a
 						     long sort label (another language, "Newest first") would clip it, so the row wraps and
@@ -1413,11 +1414,11 @@
 					/>
 				</div>
 			</div>
-			<TrackSelectionBar
+			{#if !isDlnaList}<TrackSelectionBar
 				{selection}
 				from={pl.title}
 				onRemove={isLiked || editable ? removeSelected : undefined}
-			/>
+			/>{/if}
 			<div
 				class="p-4 transition-opacity {resorting ? 'opacity-50' : ''}"
 				aria-busy={resorting}
@@ -1453,13 +1454,13 @@
 									{/if}
 									<TrackRow
 										song={item}
-										{selection}
-										selectionKey={selection.visibleKeys[n]}
+										selection={isDlnaList ? undefined : selection}
+										selectionKey={isDlnaList ? undefined : selection.visibleKeys[n]}
 										index={n}
 										columns={cols}
 										active={item.video_id === nowId}
 										onplay={() => playAll(n)}
-										onAdd={() => openAddToPlaylist(item)}
+										onAdd={isDlnaList ? undefined : () => openAddToPlaylist(item)}
 										onRemove={isLiked || item.set_video_id
 											? () => removeTrack(item)
 											: undefined}
@@ -1571,6 +1572,7 @@
 		style={anchor.style}
 		{@attach fitMenu(anchor)}
 	>
+		{#if !isDlnaList && !playback.queue.native}
 		<button
 			class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/10"
 			onclick={() => run(() => queue(true))}
@@ -1585,6 +1587,7 @@
 		>
 			<HugeiconsIcon icon={ArrowDownWideNarrowIcon} class="h-4 w-4" /> {t('player.add_to_queue')}
 		</button>
+		{/if}
 		<!-- On Repeat is built from local play counts, and a playlist on this machine is no YouTube
 		     playlist either: neither has a radio to seed. -->
 		{#if !isOnRepeat && !isLocalList}
@@ -1597,7 +1600,7 @@
 		{/if}
 		<!-- Copies the tracks into another of your playlists. On Repeat is built from local play
 		     counts, so there is nothing YouTube would take. -->
-		{#if !isOnRepeat}
+		{#if !isOnRepeat && !isDlnaList}
 			<button
 				class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/10 disabled:opacity-50"
 				onclick={saveToPlaylist}

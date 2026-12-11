@@ -1543,7 +1543,9 @@ export function playFrom(
 	pl.touchPick(personal, source.id);
 	savePersonal();
 	openPlayer();
-	return api.playPlaylist(items, start, sourceId, source.title, shuffle, continuation, dynamic);
+	const play = api.playPlaylist(items, start, sourceId, source.title, shuffle, continuation, dynamic);
+	if (api.isDlnaPlaylist(sourceId)) return play.catch((e) => { toast.error(String(e)); });
+	return play;
 }
 
 /**
@@ -1590,6 +1592,10 @@ export async function enqueue(
 	continuation?: string
 ) {
 	if (!items.length) return;
+	if (playback.queue.native || items.some((item) => api.isDlnaTrack(item.video_id))) {
+		toast.error('The native speaker queue cannot be edited.');
+		return;
+	}
 	try {
 		// A "Play next" block is capped at the tracks the page has loaded: shoving 5000 in front of
 		// what's playing isn't what anyone means by "next". "Add to queue" walks the rest.
@@ -1745,6 +1751,7 @@ export function openShare(item: BrowseItem) {
 }
 
 export function openAddToPlaylist(song: SongItem) {
+	if (api.isDlnaTrack(song.video_id)) return;
 	openAddManyToPlaylist([song]);
 }
 

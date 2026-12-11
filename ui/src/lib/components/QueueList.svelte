@@ -32,8 +32,8 @@
 	// Guests are add-only in a session: no removing, reordering, clearing or autoplay of their own.
 	// The playing row can't be removed either (backend guards it too). A host who lets guests
 	// control the room gets their removes and reorders, run on the host's queue (#603).
-	const canEdit = $derived(lt.role !== 'guest');
-	const canReorder = $derived(canEdit || lt.guestControl);
+	const canEdit = $derived(!playback.queue.native && lt.role !== 'guest');
+	const canReorder = $derived(!playback.queue.native && (canEdit || lt.guestControl));
 
 	// --- drag to reorder ---------------------------------------------------------------------
 	// Upcoming rows only: the playing track and what came before it stay put (the backend clamps to
@@ -289,7 +289,7 @@
 					active={i === playback.queue.currentIndex}
 					hideRating
 					onplay={() => play(i)}
-					onAdd={() => openAddToPlaylist(item)}
+					onAdd={playback.queue.native ? undefined : () => openAddToPlaylist(item)}
 					onRemove={canReorder && i !== playback.queue.currentIndex
 						? () => api.removeFromQueue(i)
 						: undefined}

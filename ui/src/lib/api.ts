@@ -99,6 +99,8 @@ export interface NowPlaying {
 export type RepeatMode = 'off' | 'all' | 'one';
 
 export interface QueueState {
+	/** A speaker-owned queue; transport works, but desktop queue editing does not. */
+	native?: boolean;
 	items: SongItem[];
 	currentIndex: number;
 	shuffle?: boolean;
@@ -229,6 +231,14 @@ export const LIBRARY_UPLOADS_ID = 'FEmusic_library_privately_owned_tracks';
  * an album of them is a browseId `LOCALALBUM:<key>` — so local items ride every existing surface
  * (cards, queue, Shortcuts, the album page) and play with no network.
  */
+export const DLNA_PLAYLIST_PREFIX = 'DLNAPLAYLIST:';
+export const DLNA_TRACK_PREFIX = 'DLNATRACK:';
+export const isDlnaPlaylist = (id: string | undefined | null): boolean =>
+	!!id && id.startsWith(DLNA_PLAYLIST_PREFIX);
+export const isDlnaTrack = (id: string | undefined | null): boolean =>
+	!!id && id.startsWith(DLNA_TRACK_PREFIX);
+export const dlnaPlaylistId = (server: string, folder: string, title: string) =>
+	DLNA_PLAYLIST_PREFIX + JSON.stringify([server, folder, title]);
 export const LOCAL_SONG_PREFIX = 'LOCAL:';
 export const LOCAL_ALBUM_PREFIX = 'LOCALALBUM:';
 /** An artist on this disk. Renders through the album route: same page, no YouTube channel. */
@@ -248,7 +258,7 @@ export const isMixId = (id: string | undefined | null): boolean =>
 /** Anything with no YouTube item behind it: nothing to share, no radio, no account to save it to. */
 export const isLocalId = (id: string | undefined | null): boolean =>
 	!!id &&
-	(id.startsWith(LOCAL_SONG_PREFIX) ||
+	(isDlnaPlaylist(id) || isDlnaTrack(id) || id.startsWith(LOCAL_SONG_PREFIX) ||
 		id.startsWith(LOCAL_ALBUM_PREFIX) ||
 		id.startsWith(LOCAL_ARTIST_PREFIX) ||
 		id.startsWith(LOCAL_PLAYLIST_PREFIX));
@@ -1918,7 +1928,7 @@ export interface DlnaMediaServer {
 }
 export const dlnaDiscover = () => invoke<{ renderers: DlnaRenderer[]; servers: DlnaMediaServer[] }>('dlna_discover');
 export interface DlnaMediaPage {
-	entries: { id: string; title: string; folder: boolean }[];
+	entries: { id: string; title: string; folder: boolean; class: string; artist: string; album: string | null; duration: string | null }[];
 	next_offset: number | null;
 	total: number;
 	returned: number;

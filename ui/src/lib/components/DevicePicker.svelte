@@ -21,7 +21,6 @@
 
 	let open = $state(false);
 	let renderers = $state<api.DlnaRenderer[]>([]);
-	let servers = $state<api.DlnaMediaServer[]>([]);
 	let scanning = $state(false);
 	let scanError = $state('');
 	let manualLocation = $state('');
@@ -69,57 +68,7 @@
 		catch (e) { toast.error(String(e)); }
 		finally { switching = false; await refreshAutonomous(); }
 	}
-	let mediaServer = $state<api.DlnaMediaServer | null>(null);
-	let mediaPath = $state([{ id: '0', title: '' }]);
-	// Retain the source page of every row: single-track handoff still browses that page.
-	type MediaRow = api.DlnaMediaPage['entries'][number] & { offset: number };
-	let mediaRows = $state<MediaRow[]>([]);
-	let mediaNext = $state<number | null>(null);
-	let mediaTotal = $state<number | null>(null);
-	let mediaScanned = $state(0);
-	let mediaFilter = $state('');
-	let mediaLoaded = $state(false);
-	let mediaComplete = $state(false);
-	let visibleMedia = $derived(mediaRows.filter((entry) =>
-		entry.title.toLocaleLowerCase().includes(mediaFilter.trim().toLocaleLowerCase())));
-	const MEDIA_BATCH = 32;
-	let mediaBusy = $state(false);
-	let mediaError = $state('');
-	const mediaFolder = $derived(mediaPath[mediaPath.length - 1]);
 	const selected = $derived(playback.dlna);
-	let nativeQueue = $state<api.DlnaNativeQueue | null>(null);
-	let nativeBusy = $state(false);
-	let nativePolling = false;
-	let nativeError = $state('');
-	async function refreshNativeQueue() {
-		if (nativePolling || nativeBusy) return;
-		nativePolling = true;
-		try {
-			nativeQueue = await api.dlnaNativeQueueStatus();
-			nativeError = '';
-		} catch (e) {
-			nativeQueue = null;
-			nativeError = String(e);
-		} finally { nativePolling = false; }
-	}
-	async function controlNativeQueue(action: string, value?: number) {
-		if (!nativeQueue || nativeBusy || nativePolling) return;
-		nativeBusy = true;
-		try { await api.dlnaNativeQueueControl(nativeQueue.uri, action, value); }
-		catch (e) { toast.error(String(e)); }
-		finally { nativeBusy = false; await refreshNativeQueue(); }
-	}
-	function clock(seconds: number | null) {
-		if (seconds === null) return '—';
-		const n = Math.floor(seconds);
-		return Math.floor(n / 60) + ':' + String(n % 60).padStart(2, '0');
-	}
-	$effect(() => {
-		if (!open) return;
-		untrack(() => { void refreshNativeQueue(); });
-		const timer = setInterval(() => { void refreshNativeQueue(); }, 2500);
-		return () => clearInterval(timer);
-	});
 
 	const here = $derived(!link.remote && !selected);
 	const remotePlayer = $derived(link.remote ? link.player : null);
@@ -138,17 +87,15 @@
 		try {
 			const discovered = await api.dlnaDiscover();
 			renderers = discovered.renderers;
-			servers = discovered.servers;
 		} catch (e) {
 			renderers = [];
-			servers = [];
 			scanError = String(e);
 		}
 		finally { scanning = false; }
 	}
 
 	$effect(() => {
-		if (!open || mediaServer) return;
+		if (!open) return;
 		untrack(() => { void refreshRenderers(); void refreshAutonomous(); });
 		// Speakers can wake or rejoin a native group while the picker is open.
 		const timer = setInterval(() => {
@@ -157,85 +104,6 @@
 		}, 15000);
 		return () => clearInterval(timer);
 	});
-
-	async function loadMediaPages() {
-		if (mediaBusy || !mediaServer || mediaNext === null) return;
-		mediaBusy = true;
-		mediaError = '';
-		const server = mediaServer;
-		const folder = mediaFolder.id;
-		try {
-			// Automatically append pages instead of replacing the list. Keep the work
-			// bounded per batch; larger libraries can continue with Load more.
-			for (let batch = 0; batch < MEDIA_BATCH && mediaNext !== null; batch++) {
-				const offset: number = mediaNext;
-				const page = await api.dlnaBrowseServer(server.udn, folder, offset);
-				if (mediaTotal !== null && mediaTotal !== page.total)
-					throw new Error('The server folder changed while loading. Refresh the folder.');
-				if (page.next_offset !== null && page.next_offset <= offset)
-					throw new Error('The server did not advance to the next page. Refresh the folder.');
-				const scanned = offset + page.returned;
-				if (page.next_offset === null && scanned < page.total)
-					throw new Error('The server ended browsing before returning all entries. Refresh the folder.');
-				mediaTotal = page.total;
-				mediaRows = [...mediaRows, ...page.entries.map((entry) => ({ ...entry, offset }))];
-				mediaScanned = scanned;
-				mediaNext = page.next_offset;
-				mediaLoaded = true;
-			}
-			mediaComplete = mediaNext === null;
-		} catch (e) {
-			mediaError = String(e);
-		} finally {
-			mediaBusy = false;
-		}
-	}
-
-	async function browseMedia(server: api.DlnaMediaServer, path: typeof mediaPath) {
-		if (mediaBusy) return;
-		mediaServer = server;
-		mediaPath = path;
-		mediaRows = [];
-		mediaNext = 0;
-		mediaTotal = null;
-		mediaScanned = 0;
-		mediaFilter = '';
-		mediaLoaded = false;
-		mediaComplete = false;
-		await loadMediaPages();
-	}
-
-	async function playPlaylist() {
-		if (mediaBusy || !mediaServer || !selected?.qplay_supported || remotePlayer) return;
-		mediaBusy = true;
-		mediaError = '';
-		try {
-			const count = await api.dlnaPlayServerPlaylist(mediaServer.udn, mediaFolder.id, selected.udn);
-			toast.success(`${count} tracks handed over to the speaker's native queue`);
-			await refreshNativeQueue();
-		} catch (e) {
-			mediaError = String(e);
-		} finally {
-			mediaBusy = false;
-		}
-	}
-
-	async function playMedia(trackId: string, offset: number) {
-		if (mediaBusy || !mediaServer || !selected || remotePlayer) return;
-		mediaBusy = true;
-		mediaError = '';
-		try {
-			const queued = await api.dlnaPlayServerTrack(
-				mediaServer.udn, mediaFolder.id, offset, trackId, selected.udn
-			);
-			toast.success(queued ? 'Track sent to the speaker and the next track queued' : 'Track sent to the speaker');
-			if (queued === false) mediaError = 'The speaker did not accept the next track.';
-		} catch (e) {
-			mediaError = String(e);
-		} finally {
-			mediaBusy = false;
-		}
-	}
 
 	async function selectRenderer(udn: string) {
 		if (switching) return;
@@ -339,81 +207,6 @@
 		sideOffset={10}
 		class="w-80 max-w-[calc(100vw-2rem)] max-h-[70vh] gap-0 overflow-y-auto p-0"
 	>
-		{#if nativeQueue}
-			<div class="border-b p-3">
-				<p class="text-xs text-muted-foreground">Autonomous speaker queue · {nativeQueue.speaker}</p>
-				<p class="break-words text-sm font-semibold">{nativeQueue.titles[nativeQueue.track - 1] ?? 'Native queue'}</p>
-				<p class="text-xs text-muted-foreground">{nativeQueue.track}/{nativeQueue.titles.length} · {nativeQueue.state} · {clock(nativeQueue.position)} / {clock(nativeQueue.duration)}</p>
-				<div class="flex justify-center gap-1 py-1">
-					<Button size="sm" variant="ghost" disabled={nativeBusy || nativeQueue.track <= 1} onclick={() => controlNativeQueue('previous')}>Previous</Button>
-					<Button size="sm" variant="outline" disabled={nativeBusy} onclick={() => controlNativeQueue('toggle')}>{nativeQueue.state === 'PLAYING' ? 'Pause' : 'Play'}</Button>
-					<Button size="sm" variant="ghost" disabled={nativeBusy || nativeQueue.track >= nativeQueue.titles.length} onclick={() => controlNativeQueue('next')}>Next</Button>
-				</div>
-				{#if nativeQueue.duration !== null && nativeQueue.duration > 0}
-					<input type="range" class="w-full" aria-label="Native playlist progress" min="0" max={Math.floor(nativeQueue.duration)} value={Math.floor(nativeQueue.position ?? 0)} disabled={nativeBusy} onchange={(e) => controlNativeQueue('seek', Number(e.currentTarget.value))} />
-				{/if}
-				{#if nativeQueue.volume !== null}
-					<label class="text-xs text-muted-foreground">Speaker volume
-						<input type="range" class="w-full" min="0" max="100" value={nativeQueue.volume} disabled={nativeBusy} onchange={(e) => controlNativeQueue('volume', Number(e.currentTarget.value))} />
-					</label>
-				{/if}
-				<details>
-					<summary class="cursor-pointer text-xs">Playlist ({nativeQueue.titles.length} tracks)</summary>
-					<div class="max-h-40 overflow-y-auto">
-						{#each nativeQueue.titles as title, index}
-							<button class="block w-full truncate rounded px-2 py-1 text-left text-xs hover:bg-muted" class:font-semibold={nativeQueue.track === index + 1} disabled={nativeBusy} title={title} onclick={() => controlNativeQueue('track', index + 1)}>{index + 1}. {title}</button>
-						{/each}
-					</div>
-				</details>
-			</div>
-		{:else if nativeError}
-			<p class="break-words px-3 py-1 text-xs text-muted-foreground">{nativeError}</p>
-		{/if}
-		{#if mediaServer}
-			<div class="border-b px-4 py-3">
-				<Button size="sm" variant="ghost" disabled={mediaBusy} onclick={() => { mediaServer = null; mediaRows = []; mediaNext = null; }}>
-					Back to devices
-				</Button>
-				<p class="break-words text-sm font-semibold">{mediaFolder.title || mediaServer.name}</p>
-				<p class="mt-1 text-xs text-muted-foreground">
-					{selected ? `Play directly on ${selected.name}` : 'Select a DLNA speaker to play tracks.'}
-				</p>
-			</div>
-			<div class="max-h-[45vh] overflow-y-auto p-2">
-				{#if mediaPath.length > 1}
-					<Button size="sm" variant="ghost" disabled={mediaBusy} onclick={() => mediaServer && browseMedia(mediaServer, mediaPath.slice(0, -1))}>Parent folder</Button>
-				{/if}
-				{#if selected && mediaRows.some((entry) => !entry.folder)}
-					<Button size="sm" variant="outline" class="my-1 w-full" disabled={mediaBusy || !!remotePlayer || !selected.qplay_supported} onclick={playPlaylist}>Play playlist autonomously</Button>
-					{#if !selected.qplay_supported}<p class="px-2 text-xs text-muted-foreground">This speaker does not advertise a native QPlay queue.</p>{/if}
-				{/if}
-				<div class="sticky top-0 z-10 bg-popover pb-2">
-					<input class="w-full rounded border bg-background px-2 py-1.5 text-sm" aria-label="Search playlists and tracks" placeholder="Search playlists and tracks…" bind:value={mediaFilter} />
-					<p class="mt-1 text-xs text-muted-foreground" aria-live="polite">
-						{visibleMedia.length} shown · {mediaRows.length} supported entries
-						{#if mediaTotal !== null} · {mediaScanned}/{mediaTotal} scanned{/if}
-						{#if !mediaComplete} · results may be incomplete{/if}
-					</p>
-					{#if mediaServer}<Button size="sm" variant="ghost" disabled={mediaBusy} onclick={() => mediaServer && browseMedia(mediaServer, mediaPath)}>Refresh folder</Button>{/if}
-				</div>
-				{#each visibleMedia as entry}
-					<button class="block w-full truncate rounded-md px-2 py-2 text-left text-sm enabled:hover:bg-muted disabled:opacity-50"
-						title={entry.title}
-						disabled={mediaBusy || (!entry.folder && (!selected || !!remotePlayer))}
-						onclick={() => entry.folder && mediaServer ? browseMedia(mediaServer, [...mediaPath, { id: entry.id, title: entry.title }]) : playMedia(entry.id, entry.offset)}>
-						{entry.title}{entry.folder ? ' ›' : ''}
-					</button>
-				{/each}
-				{#if mediaBusy}<p class="px-2 text-xs text-muted-foreground">Contacting DLNA device…</p>{/if}
-				{#if !mediaBusy && mediaLoaded && !visibleMedia.length}
-					<p class="px-2 text-xs text-muted-foreground">{mediaFilter.trim() ? 'No matching entries loaded.' : 'No playable tracks or folders loaded.'}</p>
-				{/if}
-				{#if mediaError}<p class="break-words px-2 text-xs text-destructive">{mediaError}</p>{/if}
-				{#if mediaNext !== null && !mediaBusy}
-					<Button size="sm" variant="outline" class="my-1 w-full" onclick={loadMediaPages}>Load more entries</Button>
-				{/if}
-			</div>
-		{:else}
 		<div class="flex items-start gap-3 border-b px-4 pb-3 pt-3.5">
 			<div class="min-w-0 flex-1">
 				<p class="font-heading text-sm font-semibold">{t('player.devices_title')}</p>
@@ -491,16 +284,7 @@
 				<input class="min-w-0 flex-1 rounded border bg-background px-2 text-xs" aria-label="DLNA device description URL" placeholder="http://speaker/description.xml" bind:value={manualLocation} />
 				<Button size="sm" variant="outline" type="submit" disabled={scanning || !manualLocation.trim()}>Add</Button>
 			</form>
-			{#if servers.length}
-				<div class="px-2.5 pt-2 text-xs text-muted-foreground">DLNA media servers</div>
-				{#each servers as server (server.udn)}
-					<button class="rounded-md px-2.5 py-1.5 text-left hover:bg-muted"
-						onclick={() => browseMedia(server, [{ id: '0', title: '' }])}>
-						<span class="block truncate text-sm font-medium">{server.name}</span>
-						<span class="block text-xs text-muted-foreground">{server.address}</span>
-					</button>
-				{/each}
-			{/if}
+
 		</div>
 		<div class="border-t p-1.5">
 			<button
@@ -513,6 +297,5 @@
 				{link.devices.length ? t('settings.devices.link_another') : t('settings.devices.link_phone')}
 			</button>
 		</div>
-		{/if}
 	</Popover.Content>
 </Popover.Root>
