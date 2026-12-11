@@ -297,7 +297,8 @@ pub async fn get_queue(state: St<'_>) -> Result<serde_json::Value, String> {
 /// `visitor_data`) and internal blobs (`queue_json`, `queue_index`, `queue_position`) never cross
 /// into the webview: they'd otherwise ship the login credential to the renderer on every open, and
 /// the webview can't overwrite them either.
-pub(crate) const UI_SETTINGS: [&str; 34] = [
+pub(crate) const UI_SETTINGS: [&str; 35] = [
+    "dlna_system_volume",
     "volume",
     "proxy",
     "quality",
@@ -454,6 +455,8 @@ pub async fn get_settings(state: St<'_>) -> Result<serde_json::Value, String> {
         .filter(|(k, _)| UI_SETTINGS.contains(&k.as_str()))
         .map(|(k, v)| (k, serde_json::Value::String(v)))
         .collect();
+    #[cfg(target_os = "linux")]
+    map.insert("dlna_system_volume_available".into(), crate::system_volume::available().to_string().into());
     map.insert("native_chrome".into(), native_chrome(&state.db).into());
     // Windows 11 rounds an undecorated window with a shadow (our main window) by itself, so the
     // SPA's own rounding would leave transparent slivers inside DWM's curve (#504). Windows 10
@@ -475,6 +478,19 @@ pub async fn set_setting(
 ) -> Result<(), String> {
     if !UI_SETTINGS.contains(&key.as_str()) {
         return Err(format!("unknown setting: {key}"));
+    }
+    if key == "dlna_system_volume" {
+        if !matches!(value.as_str(), "true" | "false") {
+            return Err("Invalid system volume synchronization setting".into());
+        }
+        #[cfg(target_os = "linux")]
+        if value == "true" && !crate::system_volume::available() {
+            return Err("System volume synchronization requires pactl (pulseaudio-utils)".into());
+        }
+        #[cfg(not(target_os = "linux"))]
+        if value == "true" {
+            return Err("System volume synchronization is supported only on Linux".into());
+        }
     }
     if key == "volume" && state.dlna_active() {
         // The local mpv level stays independent of the selected renderer.

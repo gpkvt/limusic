@@ -22,6 +22,21 @@
 	import { t } from '$lib/i18n.svelte';
 	import type { LinkDevice } from '$lib/api';
 
+	let { settings }: { settings: Record<string, string> } = $props();
+	let volumeSaving = $state(false);
+
+	async function setSystemVolume(on: boolean) {
+		volumeSaving = true;
+		try {
+			await api.setSetting('dlna_system_volume', String(on));
+			settings.dlna_system_volume = String(on);
+		} catch (e) {
+			toast.error(String(e));
+		} finally {
+			volumeSaving = false;
+		}
+	}
+
 	const GROUP = 'mb-7 last:mb-1';
 	const LABEL =
 		'mb-2 px-1 text-[11px] font-semibold uppercase tracking-[0.08em] text-muted-foreground';
@@ -152,6 +167,26 @@
 			<p class="text-sm text-muted-foreground">{t('settings.devices.subtitle')}</p>
 		</div>
 	</header>
+
+	{#if settings.dlna_system_volume_available !== undefined}
+		<section class={GROUP}>
+			<div class="{CARD} flex items-center justify-between gap-4 p-4">
+				<div class="min-w-0">
+					<p class="text-sm font-medium">{t('settings.devices.system_volume')}</p>
+					<p class="text-xs text-muted-foreground">{t('settings.devices.system_volume_hint')}</p>
+					{#if settings.dlna_system_volume_available !== 'true'}
+						<p class="mt-1 text-xs text-muted-foreground">{t('settings.devices.system_volume_unavailable')}</p>
+					{/if}
+				</div>
+				<Switch
+					checked={settings.dlna_system_volume === 'true'}
+					disabled={volumeSaving || settings.dlna_system_volume_available !== 'true'}
+					aria-label={t('settings.devices.system_volume')}
+					onCheckedChange={setSystemVolume}
+				/>
+			</div>
+		</section>
+	{/if}
 
 	{#if showCode}
 		<section class={GROUP}>

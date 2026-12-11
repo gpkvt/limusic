@@ -4,6 +4,8 @@ mod appicon;
 mod audioproxy;
 mod auto_backup;
 mod autopause;
+#[cfg(target_os = "linux")]
+mod system_volume;
 mod backup;
 mod blocked;
 mod cipher;
@@ -1310,6 +1312,8 @@ pub fn run() {
                 app_state.db.get_setting("auto_pause_other_audio").as_deref() == Some("true"),
             );
             autopause::spawn(app_state.clone());
+            #[cfg(target_os = "linux")]
+            system_volume::spawn(app_state.clone());
             import::spawn_auto_updates(app_state.clone());
 
             // The player view's <video> pulls its bytes from Rust over loopback, so the webview

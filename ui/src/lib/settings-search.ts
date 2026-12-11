@@ -43,7 +43,7 @@ const TABLE: [SettingsTab, K | null, Row[]][] = [
 	['hotkeys', null, [['settings.tabs.hotkeys', 'settings.tabs.hotkeys_hint']]],
 	['discord', null, [['settings.tabs.discord', 'settings.tabs.discord_hint']]],
 	['scrobbling', null, [['settings.tabs.scrobbling', 'settings.tabs.scrobbling_hint']]],
-	['devices', null, [['settings.tabs.devices', 'settings.tabs.devices_hint']]],
+	['devices', null, [['settings.tabs.devices', 'settings.tabs.devices_hint'], ['settings.devices.system_volume', 'settings.devices.system_volume_hint']]],
 	['data', null, [['settings.tabs.data', 'settings.tabs.data_hint']]],
 	['about', null, [['settings.tabs.about', 'settings.tabs.about_hint']]],
 

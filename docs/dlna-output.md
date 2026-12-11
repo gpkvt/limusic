@@ -12,6 +12,14 @@ This first integration supports finite tracks, local files, play/pause, seeking,
 
 Build/test: `cargo test -p limusic-dlna --lib`, `cargo test -p limusic-app --lib`, and the ordinary Limusic desktop/UI build. Hardware-test switching outputs, skips, pause/resume, seeking, EOF/repeat, volume, group/ungroup and renderer disconnection before merging.
 
+## System volume keys (Linux)
+
+Enable **Settings → Devices → Synchronize system volume** to forward changes to the default system audio output to the selected DLNA renderer. Requires the host `pactl` executable (Ubuntu/Pop!_OS package `pulseaudio-utils`) and a PulseAudio-compatible server, including PipeWire.
+
+The feature is off by default. It subscribes to audio-server events only while a DLNA renderer is selected. It reads the initial level without changing the speaker, then applies subsequent volume steps relative to the speaker's own level (0–100%). System mute temporarily sets the speaker to zero and unmute restores its prior level when applicable. Changing the default audio device establishes a fresh baseline without changing the speaker. If the system level is already at an endpoint, adjust it away from that endpoint or use Limusic's volume slider. Limusic never writes the local system volume; the system's own keys continue to affect local audio normally. This is system-to-speaker control, not a bidirectional absolute volume mirror.
+
+Standalone speakers and their advertised groups use the same selected renderer's RenderingControl service. No playback commands, polling of remote volume, keyboard grabs or changes to local audio routing are introduced. Switching to This computer or disabling the setting stops forwarding. Detached autonomous playback is not controlled by this feature.
+
 ## Playback and group discovery diagnostics
 
 Linux also checks the Libratone description endpoint (TCP 49152) on up to 16 already-contacted ARP neighbours per selected LAN interface, without scanning the subnet. It lists only validated MediaRenderer descriptions from Libratone; the native group name must come from the speaker. If the leader's DLNA service is stopped or refuses connections, Limusic cannot restore or emulate the group. No group membership is changed.
