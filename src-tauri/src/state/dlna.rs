@@ -780,8 +780,13 @@ impl AppState {
             .and_then(|path| self.expose_dlna_artwork(path))
             .or_else(|| items.iter().find_map(|item| item.thumbnail.clone()));
         crate::local::allow_covers(&self.app, &items);
+        let source = match server.recovered_original_available(&folder).await {
+            Some(true) => " • Original M3U",
+            Some(false) => " • Recovered directory (M3U unavailable)",
+            None => "",
+        };
         Ok(innertube::PlaylistPage {
-            title: Some(title), subtitle: Some(format!("{} • {} tracks", server.name, items.len())),
+            title: Some(title), subtitle: Some(format!("{} • {} tracks{source}", server.name, items.len())),
             thumbnail, description: None, privacy: None, cover: None, items,
             continuation: None, owned: false, collaborative: false, contributor: false,
             sort_menu: None, suggestions: None,
