@@ -80,3 +80,22 @@ export function fullListingAddsEntries(
 	return known.every(e => !e.folder || folders.has(e.id)) &&
 		folders.size > new Set(known.filter(e => e.folder).map(e => e.id)).size;
 }
+
+// Replace a native card only when its display name identifies one directory.
+// Ambiguous and unmatched native containers remain accessible.
+export function mergeRecovered<T extends { id: string; title: string; folder: boolean; class: string }>(
+    native: T[], recovered: T[], playlistDirectory: boolean
+): T[] {
+    const names = new Map<string, number>();
+    const candidates = recovered.filter(e => e.folder && e.class.toLowerCase().includes('playlistcontainer'));
+    for (const entry of candidates) {
+        const name = entry.title.split(' / ').slice(-1)[0].toLocaleLowerCase();
+        names.set(name, (names.get(name) ?? 0) + 1);
+    }
+    return [
+        ...native.filter(e => !e.id.startsWith('limusic-recovered:') &&
+            (!e.folder || (!playlistDirectory && !e.class.toLowerCase().includes('playlistcontainer')) ||
+                names.get(e.title.toLocaleLowerCase()) !== 1)),
+        ...candidates,
+    ];
+}
