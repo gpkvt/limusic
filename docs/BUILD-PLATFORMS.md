@@ -31,6 +31,8 @@ From the repository root, with the documented build dependencies and Tauri CLI a
 make
 # Build only, without modifying the installed image:
 make appimage
+# After compilation succeeds but packaging fails, retry packaging/install only:
+make bundle
 # Optional explicit installation location and reusable build cache:
 make APPIMAGE_DEST="$HOME/.local/opt/limusic/limusic.AppImage" CARGO_TARGET_DIR="$HOME/.cache/limusic-fork-build/target"
 ```
@@ -45,6 +47,16 @@ is not forcibly killed; quit via the tray and reopen to use the replacement. An 
 speaker queue or independent relay is not intentionally stopped by the build/install script.
 Use `make appimage` for an unsigned local build without installation. These builds are not
 release artifacts; the existing upstream updater configuration is unchanged.
+
+The local script prints the Tauri CLI version and always enables verbose packaging output, including
+linuxdeploy diagnostics. The upstream Linux CI pins Tauri CLI 2.11.5. If packaging fails after a
+successful release compile, `make bundle` reuses that binary (with the same `CARGO_TARGET_DIR`, if
+set) and retries packaging, repair and atomic installation without rebuilding. Do not use this
+shortcut after changing application source. To capture the diagnostic log, run
+`make bundle 2>&1 | tee /tmp/limusic-bundle.log` (the make exit status is available with pipefail).
+The release workflow lists the full Linux packaging dependencies, including GTK, GStreamer,
+`patchelf`, `file`, `glib-networking`, and `dconf-gsettings-backend`. Install missing distribution
+packages as needed; the build script does not install system packages.
 
 ### Fedora / RHEL
 ```bash

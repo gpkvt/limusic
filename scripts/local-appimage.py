@@ -80,6 +80,8 @@ def atomic_copy(source, target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--install", action="store_true")
+    parser.add_argument("--bundle-only", action="store_true",
+                        help="Package an existing release binary without rebuilding")
     args = parser.parse_args()
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError("The existing AppDir repair script requires Linux x86_64")
@@ -110,15 +112,27 @@ def main():
         raise RuntimeError(f"Not a regular installation file: {target}")
 
     cli = ["tauri"] if shutil.which("tauri") else ["cargo", "tauri"]
-    run("pnpm", "install", "--frozen-lockfile", cwd=ROOT / "ui", env=env)
-    run("pnpm", "build", cwd=ROOT / "ui", env=env)
+    version = subprocess.check_output([*cli, "--version"], cwd=ROOT, env=env, text=True).strip()
+    print(f"Using {version}", flush=True)
+    if not version.endswith(" 2.11.5"):
+        print("Note: upstream Linux release CI pins Tauri CLI 2.11.5; other versions may package differently.", flush=True)
+    if args.bundle_only:
+        binary = bundle.parents[1] / "limusic-app"
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise RuntimeError(f"No compiled release binary at {binary}; run make first")
+        print(f"Packaging existing binary: {binary} (source changes will not be compiled)", flush=True)
+    else:
+        run("pnpm", "install", "--frozen-lockfile", cwd=ROOT / "ui", env=env)
+        run("pnpm", "build", cwd=ROOT / "ui", env=env)
     # Remove only this version's stale output so a missing bundle cannot be mistaken for success.
     artifact.unlink(missing_ok=True)
     override = json.dumps({
         "build": {"beforeBuildCommand": ""},
         "bundle": {"createUpdaterArtifacts": False},
     })
-    run(*cli, "build", "--bundles", "appimage", "--config", override, env=env)
+    # Tauri hides linuxdeploy stderr in its default mode. Always show the underlying diagnostics.
+    action = "bundle" if args.bundle_only else "build"
+    run(*cli, action, "--verbose", "--bundles", "appimage", "--config", override, env=env)
     validate_image(artifact)
     # The existing repair script selects the first version in a directory. Give it only the
     # newly built artifact and AppDir, even when the shared Cargo cache holds older versions.
