@@ -43,6 +43,30 @@ export async function initialBrowse<T extends BrowsePage>(
 	throw new Error('Unable to browse the first page.');
 }
 
+// Search has a separate cursor from Browse. Bound the number of pages, detect
+// repeated pages (even if their filtered folder list is empty by the count cap),
+// and accept partial discoveries without changing the Browse cursor.
+export async function collectPlaylistSearch<T extends BrowsePage>(
+    request: (offset: number) => Promise<T>,
+    accept: (page: T) => void,
+    cancelled: () => boolean
+): Promise<void> {
+    const seen = new Set<string>();
+    let offset = 0;
+    let total: number | null = null;
+    for (let batch = 0; batch < 32; batch++) {
+        if (cancelled()) return;
+        const page = await request(offset);
+        if (cancelled()) return;
+        const progress = advanceBrowse(offset, page, total, seen);
+        accept(page);
+        if (progress.next === null) return;
+        offset = progress.next;
+        total = progress.total;
+    }
+    throw new Error('Search stopped at the 32-page safety limit; results may be incomplete.');
+}
+
 // A full-list response must cover the previously observed prefix of folder IDs.
 // Never replace a partial but useful listing with a smaller or inconsistent one.
 export function fullListingAddsEntries(
