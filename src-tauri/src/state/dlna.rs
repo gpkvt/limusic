@@ -748,11 +748,16 @@ impl AppState {
     pub(crate) async fn native_playlist_page(&self, id: &str) -> Result<innertube::PlaylistPage, String> {
         let (server_id, folder, title) = playlist_parts(id)?;
         let server = self.native_server(&server_id).await?;
-        let playlist = server.native_playlist(&folder).await.map_err(|e| e.to_string())?;
+        // Recovered folders may exceed the renderer's native queue capacity.
+        // Display all indexed tracks; the handoff path still checks its limits.
+        let mut entries = if folder.starts_with("limusic-recovered:") {
+            server.browse_library(&folder, 0, 0).await.map_err(|e| e.to_string())?.entries
+        } else {
+            server.native_playlist(&folder).await.map_err(|e| e.to_string())?.entries().to_vec()
+        };
         let dir = crate::local::covers_dir(&self.app);
         // Best effort: missing or slow images must not block opening a playlist indefinitely.
         let mut seen = std::collections::HashSet::new();
-        let mut entries = playlist.entries().to_vec();
         if entries.iter().any(|entry| entry.artwork.is_none()) {
             if let Some(index) = self.dlna_artwork_index(&server).await {
                 for entry in &mut entries {
