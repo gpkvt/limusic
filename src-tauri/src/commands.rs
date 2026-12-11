@@ -3026,6 +3026,18 @@ pub async fn dlna_play_server_playlist(
 }
 
 #[tauri::command]
+pub async fn dlna_native_queue_status(state: St<'_>) -> Result<serde_json::Value, String> {
+    state.dlna_native_queue_status().await
+}
+
+#[tauri::command]
+pub async fn dlna_native_queue_control(
+    state: St<'_>, uri: String, action: String, value: Option<u32>,
+) -> Result<(), String> {
+    state.dlna_native_queue_control(&uri, &action, value).await
+}
+
+#[tauri::command]
 pub async fn dlna_play_server_track(
     state: St<'_>,
     server_id: String,

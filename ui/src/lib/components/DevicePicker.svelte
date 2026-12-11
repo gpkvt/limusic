@@ -87,6 +87,39 @@
 	let mediaError = $state('');
 	const mediaFolder = $derived(mediaPath[mediaPath.length - 1]);
 	const selected = $derived(playback.dlna);
+	let nativeQueue = $state<api.DlnaNativeQueue | null>(null);
+	let nativeBusy = $state(false);
+	let nativePolling = false;
+	let nativeError = $state('');
+	async function refreshNativeQueue() {
+		if (nativePolling || nativeBusy) return;
+		nativePolling = true;
+		try {
+			nativeQueue = await api.dlnaNativeQueueStatus();
+			nativeError = '';
+		} catch (e) {
+			nativeQueue = null;
+			nativeError = String(e);
+		} finally { nativePolling = false; }
+	}
+	async function controlNativeQueue(action: string, value?: number) {
+		if (!nativeQueue || nativeBusy || nativePolling) return;
+		nativeBusy = true;
+		try { await api.dlnaNativeQueueControl(nativeQueue.uri, action, value); }
+		catch (e) { toast.error(String(e)); }
+		finally { nativeBusy = false; await refreshNativeQueue(); }
+	}
+	function clock(seconds: number | null) {
+		if (seconds === null) return '—';
+		const n = Math.floor(seconds);
+		return Math.floor(n / 60) + ':' + String(n % 60).padStart(2, '0');
+	}
+	$effect(() => {
+		if (!open) return;
+		untrack(() => { void refreshNativeQueue(); });
+		const timer = setInterval(() => { void refreshNativeQueue(); }, 2500);
+		return () => clearInterval(timer);
+	});
 
 	const here = $derived(!link.remote && !selected);
 	const remotePlayer = $derived(link.remote ? link.player : null);
@@ -179,6 +212,7 @@
 		try {
 			const count = await api.dlnaPlayServerPlaylist(mediaServer.udn, mediaFolder.id, selected.udn);
 			toast.success(`${count} tracks handed over to the speaker's native queue`);
+			await refreshNativeQueue();
 		} catch (e) {
 			mediaError = String(e);
 		} finally {
@@ -305,6 +339,36 @@
 		sideOffset={10}
 		class="w-80 max-w-[calc(100vw-2rem)] max-h-[70vh] gap-0 overflow-y-auto p-0"
 	>
+		{#if nativeQueue}
+			<div class="border-b p-3">
+				<p class="text-xs text-muted-foreground">Autonomous speaker queue · {nativeQueue.speaker}</p>
+				<p class="break-words text-sm font-semibold">{nativeQueue.titles[nativeQueue.track - 1] ?? 'Native queue'}</p>
+				<p class="text-xs text-muted-foreground">{nativeQueue.track}/{nativeQueue.titles.length} · {nativeQueue.state} · {clock(nativeQueue.position)} / {clock(nativeQueue.duration)}</p>
+				<div class="flex justify-center gap-1 py-1">
+					<Button size="sm" variant="ghost" disabled={nativeBusy || nativeQueue.track <= 1} onclick={() => controlNativeQueue('previous')}>Previous</Button>
+					<Button size="sm" variant="outline" disabled={nativeBusy} onclick={() => controlNativeQueue('toggle')}>{nativeQueue.state === 'PLAYING' ? 'Pause' : 'Play'}</Button>
+					<Button size="sm" variant="ghost" disabled={nativeBusy || nativeQueue.track >= nativeQueue.titles.length} onclick={() => controlNativeQueue('next')}>Next</Button>
+				</div>
+				{#if nativeQueue.duration !== null && nativeQueue.duration > 0}
+					<input type="range" class="w-full" aria-label="Native playlist progress" min="0" max={Math.floor(nativeQueue.duration)} value={Math.floor(nativeQueue.position ?? 0)} disabled={nativeBusy} onchange={(e) => controlNativeQueue('seek', Number(e.currentTarget.value))} />
+				{/if}
+				{#if nativeQueue.volume !== null}
+					<label class="text-xs text-muted-foreground">Speaker volume
+						<input type="range" class="w-full" min="0" max="100" value={nativeQueue.volume} disabled={nativeBusy} onchange={(e) => controlNativeQueue('volume', Number(e.currentTarget.value))} />
+					</label>
+				{/if}
+				<details>
+					<summary class="cursor-pointer text-xs">Playlist ({nativeQueue.titles.length} tracks)</summary>
+					<div class="max-h-40 overflow-y-auto">
+						{#each nativeQueue.titles as title, index}
+							<button class="block w-full truncate rounded px-2 py-1 text-left text-xs hover:bg-muted" class:font-semibold={nativeQueue.track === index + 1} disabled={nativeBusy} title={title} onclick={() => controlNativeQueue('track', index + 1)}>{index + 1}. {title}</button>
+						{/each}
+					</div>
+				</details>
+			</div>
+		{:else if nativeError}
+			<p class="break-words px-3 py-1 text-xs text-muted-foreground">{nativeError}</p>
+		{/if}
 		{#if mediaServer}
 			<div class="border-b px-4 py-3">
 				<Button size="sm" variant="ghost" disabled={mediaBusy} onclick={() => { mediaServer = null; mediaRows = []; mediaNext = null; }}>
