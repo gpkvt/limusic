@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { untrack, tick } from 'svelte';
 	import { page } from '$app/state';
+	import DevicePicker from '$lib/components/DevicePicker.svelte';
 	import { goto } from '$app/navigation';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { HugeiconsIcon } from '@hugeicons/svelte';
@@ -1324,7 +1325,8 @@
 						</div>
 					{/if}
 					<div class="mt-4 flex flex-wrap items-center justify-between gap-2">
-						<div class="flex items-center gap-2">
+						<div class="flex flex-wrap items-center gap-2">
+							{#if isDlnaList}<DevicePicker library />{/if}
 							<Button
 								class="gap-2"
 								onclick={() => playAll(null)}

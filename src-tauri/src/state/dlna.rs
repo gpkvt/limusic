@@ -19,6 +19,7 @@ pub(super) struct Output {
     native_queue: Mutex<Option<NativeQueueRemote>>,
     native_generation: AtomicU64,
     native_position: AtomicU64,
+    artwork_slots: tokio::sync::Semaphore,
 }
 
 impl Default for Output {
@@ -38,6 +39,7 @@ impl Default for Output {
             native_queue: Mutex::new(None),
             native_generation: AtomicU64::new(u64::MAX),
             native_position: AtomicU64::new(0),
+            artwork_slots: tokio::sync::Semaphore::new(4),
         }
     }
 }
@@ -94,10 +96,26 @@ fn playlist_parts(id: &str) -> Result<(String, String, String), String> {
     Ok((server, folder, name))
 }
 
-fn native_rows(id: &str, entries: &[limusic_dlna::MediaEntry]) -> Vec<SongItem> {
+fn artwork_key(kind: &str, server: &MediaServer, value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let identity = serde_json::json!([kind, server.udn, server.address, value]);
+    format!("{:x}", Sha256::digest(identity.to_string().as_bytes()))
+}
+
+fn cached_artwork(dir: &std::path::Path, key: &str) -> Option<String> {
+    ["jpg", "png", "webp"].iter().find_map(|ext| {
+        let path = dir.join(format!("dlna-{key}.{ext}"));
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        (meta.is_file() && meta.len() > 0 && meta.len() <= 2 * 1024 * 1024)
+            .then(|| path.to_string_lossy().into_owned())
+    })
+}
+
+fn native_rows(id: &str, server: &MediaServer, dir: &std::path::Path, entries: &[limusic_dlna::MediaEntry]) -> Vec<SongItem> {
     entries.iter().enumerate().map(|(index, entry)| SongItem {
         video_id: format!("{DLNA_TRACK_PREFIX}{}", serde_json::json!([id, index, entry.id])),
         title: entry.title.clone(), artists: entry.artist.clone(),
+        thumbnail: entry.artwork.as_ref().and_then(|url| cached_artwork(dir, &artwork_key("image", server, url))),
         album: entry.album.clone(), duration: entry.duration.as_deref().and_then(seconds).map(|s| {
             let s = s as u64;
             if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) }
@@ -523,14 +541,79 @@ impl AppState {
             .cloned().ok_or("Media server is no longer available. Refresh DLNA library.".into())
     }
 
+    fn expose_dlna_artwork(&self, path: String) -> Option<String> {
+        // The cover directory may not have existed at startup. Scope exactly this generated file.
+        let scope = self.app.asset_protocol_scope();
+        scope.allow_file(&path).ok()?;
+        if let Ok(real) = std::path::Path::new(&path).canonicalize() {
+            scope.allow_file(real).ok()?;
+        }
+        Some(path)
+    }
+
+    async fn cache_dlna_artwork(&self, server: &MediaServer, url: &str, key: &str) -> Option<String> {
+        use std::io::Write;
+        let dir = crate::local::covers_dir(&self.app);
+        if let Some(path) = cached_artwork(&dir, key) { return self.expose_dlna_artwork(path); }
+        let _slot = self.dlna.artwork_slots.acquire().await.ok()?;
+        if let Some(path) = cached_artwork(&dir, key) { return self.expose_dlna_artwork(path); }
+        let (bytes, ext) = server.download_artwork(url).await.ok()?;
+        std::fs::create_dir_all(&dir).ok()?;
+        let out = dir.join(format!("dlna-{key}.{ext}"));
+        let mut temp = tempfile::NamedTempFile::new_in(&dir).ok()?;
+        temp.write_all(&bytes).ok()?;
+        // Never follow or overwrite an existing cache entry, including a symlink.
+        let _ = temp.persist_noclobber(&out);
+        cached_artwork(&dir, key).and_then(|path| self.expose_dlna_artwork(path))
+    }
+
+    pub(crate) async fn dlna_playlist_cover(&self, id: &str) -> Result<Option<String>, String> {
+        let (server_id, folder, _) = playlist_parts(id)?;
+        let server = self.native_server(&server_id).await?;
+        let dir = crate::local::covers_dir(&self.app);
+        let key = artwork_key("folder", &server, &folder);
+        if let Some(path) = cached_artwork(&dir, &key) { return Ok(self.expose_dlna_artwork(path)); }
+        // Limit metadata lookups as well as downloads, but don't hold a slot across both.
+        let candidates = {
+            let _slot = self.dlna.artwork_slots.acquire().await.map_err(|e| e.to_string())?;
+            server.folder_artwork(&folder).await.map_err(|e| e.to_string())?
+        };
+        for url in candidates {
+            if let Some(path) = self.cache_dlna_artwork(&server, &url, &key).await {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) async fn native_playlist_page(&self, id: &str) -> Result<innertube::PlaylistPage, String> {
         let (server_id, folder, title) = playlist_parts(id)?;
         let server = self.native_server(&server_id).await?;
         let playlist = server.native_playlist(&folder).await.map_err(|e| e.to_string())?;
-        let items = native_rows(id, playlist.entries());
+        let dir = crate::local::covers_dir(&self.app);
+        // Best effort: missing or slow images must not block opening a playlist indefinitely.
+        use futures_util::{stream, StreamExt};
+        let urls: Vec<_> = playlist.entries().iter().filter_map(|entry| entry.artwork.clone())
+            .filter({ let mut seen = std::collections::HashSet::new(); move |url| seen.insert(url.clone()) }).collect();
+        let artwork = stream::iter(urls).for_each_concurrent(4, |url| {
+            let server = &server;
+            async move {
+                let key = artwork_key("image", server, &url);
+                let _ = self.cache_dlna_artwork(server, &url, &key).await;
+            }
+        });
+        // One overall deadline for both track and container covers, even when cards are busy.
+        let _ = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(artwork, self.dlna_playlist_cover(id))
+        }).await;
+        let items = native_rows(id, &server, &dir, playlist.entries());
+        let thumbnail = cached_artwork(&dir, &artwork_key("folder", &server, &folder))
+            .and_then(|path| self.expose_dlna_artwork(path))
+            .or_else(|| items.iter().find_map(|item| item.thumbnail.clone()));
+        crate::local::allow_covers(&self.app, &items);
         Ok(innertube::PlaylistPage {
             title: Some(title), subtitle: Some(format!("{} • {} tracks", server.name, items.len())),
-            thumbnail: None, description: None, privacy: None, cover: None, items,
+            thumbnail, description: None, privacy: None, cover: None, items,
             continuation: None, owned: false, collaborative: false, contributor: false,
             sort_menu: None, suggestions: None,
         })
@@ -551,7 +634,9 @@ impl AppState {
         let (server_id, folder, title) = playlist_parts(id)?;
         let server = self.native_server(&server_id).await?;
         let playlist = server.native_playlist(&folder).await.map_err(|e| e.to_string())?;
-        let rows = native_rows(id, playlist.entries());
+        // No artwork I/O on the handoff path: reuse files fetched while browsing.
+        let rows = native_rows(id, &server, &crate::local::covers_dir(&self.app), playlist.entries());
+        crate::local::allow_covers(&self.app, &rows);
         let mut order: Vec<usize> = (0..rows.len()).collect();
         if let Some(requested) = requested {
             order = requested.iter().map(|row| rows.iter().position(|r| r.video_id == row.video_id)

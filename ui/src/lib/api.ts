@@ -1935,6 +1935,8 @@ export interface DlnaMediaPage {
 }
 export const dlnaBrowseServer = (serverId: string, folder: string, offset: number) =>
 	invoke<DlnaMediaPage>('dlna_browse_server', { serverId, folder, offset });
+export const dlnaPlaylistCover = (id: string) =>
+	invoke<string | null>('dlna_playlist_cover', { id });
 export const dlnaPlayServerPlaylist = (serverId: string, folder: string, speakerId: string) =>
 	invoke<number>('dlna_play_server_playlist', { serverId, folder, speakerId });
 export interface DlnaNativeQueue {

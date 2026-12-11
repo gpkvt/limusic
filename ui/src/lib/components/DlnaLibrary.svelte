@@ -6,7 +6,8 @@
 	import { advanceBrowse } from '$lib/dlna-browse';
 	import { Button } from '$lib/components/ui/button';
 	import TrackFilter from './TrackFilter.svelte';
-	import MediaCard from './MediaCard.svelte';
+	import DlnaPlaylistCard from './DlnaPlaylistCard.svelte';
+	import DevicePicker from './DevicePicker.svelte';
 	import LimusicLoader from './LimusicLoader.svelte';
 
 	type Folder = { id: string; title: string; playlists?: boolean };
@@ -80,6 +81,7 @@
 			<p class="text-sm text-muted-foreground">{playback.dlna?.qplay_supported ? `Playback on ${playback.dlna.name}` : 'Select a compatible DLNA speaker using the device selector to play network playlists.'}</p>
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
+			<DevicePicker library />
 			<TrackFilter bind:value={query} placeholder="Search playlists" />
 			<Button variant="outline" size="sm" disabled={busy} onclick={discover}>Refresh servers</Button>
 		</div>
@@ -111,7 +113,7 @@
 		{#if playlistCards.length}
 			<div class="card-grid">
 				{#each playlistCards as folder, index (`${folder.id}:${index}`)}
-					<MediaCard item={card(folder)} />
+					<DlnaPlaylistCard item={card(folder)} />
 				{/each}
 			</div>
 		{/if}

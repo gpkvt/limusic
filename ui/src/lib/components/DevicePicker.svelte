@@ -19,6 +19,8 @@
 	import { playback, toast, ui } from '$lib/player.svelte';
 	import { t } from '$lib/i18n.svelte';
 
+	// Same selector in the transport bar and DLNA library, with a labeled library trigger.
+	let { library = false }: { library?: boolean } = $props();
 	let open = $state(false);
 	let renderers = $state<api.DlnaRenderer[]>([]);
 	let scanning = $state(false);
@@ -184,12 +186,12 @@
 	     No title: on Hyprland and niri the GTK tooltip opens under the pointer at the bottom
 	     edge, the hover drops, the tooltip hides, and it loops into a flicker. -->
 	<Popover.Trigger
-		class={remotePlayer || selected
+		class={remotePlayer || selected || library
 			? 'inline-flex h-8 max-w-44 cursor-pointer items-center gap-1.5 rounded-full bg-primary/15 px-3 text-xs font-medium text-primary transition hover:bg-primary/25'
 			: `inline-flex size-8 cursor-pointer items-center justify-center rounded-md transition hover:bg-muted ${here
 					? 'text-muted-foreground hover:text-foreground'
 					: 'text-primary'}`}
-		aria-label={label}
+		aria-label={library && !selected && !remotePlayer ? 'Select speaker' : label}
 	>
 		{#if selected}
 			<HugeiconsIcon icon={VolumeHighIcon} class="size-4 shrink-0" />
@@ -199,10 +201,11 @@
 			<span class="truncate">{remotePlayer.name}</span>
 		{:else}
 			<HugeiconsIcon icon={ComputerPhoneSyncIcon} class="h-5 w-5" />
+			{#if library}<span>Select speaker</span>{/if}
 		{/if}
 	</Popover.Trigger>
 	<Popover.Content
-		side="top"
+		side={library ? 'bottom' : 'top'}
 		align="end"
 		sideOffset={10}
 		class="w-80 max-w-[calc(100vw-2rem)] max-h-[70vh] gap-0 overflow-y-auto p-0"

@@ -3028,6 +3028,11 @@ pub async fn dlna_browse_server(
 }
 
 #[tauri::command]
+pub async fn dlna_playlist_cover(state: St<'_>, id: String) -> Result<Option<String>, String> {
+    state.dlna_playlist_cover(&id).await
+}
+
+#[tauri::command]
 pub async fn dlna_play_server_playlist(
     state: St<'_>, server_id: String, folder: String, speaker_id: String,
 ) -> Result<usize, String> {
