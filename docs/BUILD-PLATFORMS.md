@@ -77,7 +77,10 @@ files; symlinks and hard-linked files are not changed. Other packaging failures 
 Local Makefile builds run on the packaging host, so the repair keeps that host’s TLS library
 layout instead of requiring the Ubuntu release runner’s Nettle 3 fallback libraries. A partially
 repaired AppDir can be recovered without recompiling. The cross-distribution release path retains
-its strict fallback checks.
+its strict fallback checks. If the local GTK hook is absent, a generated launcher sources
+Limusic's environment settings before executing the preserved original AppRun. The recovery
+packer also supports appimagetool embedded in a cached linuxdeploy AppImage, without rerunning
+linuxdeploy's deployment step or downloading new build tools explicitly.
 
 New local builds derive a valid version such as `1.6.2-pr.29` from the most recent merged
 fork PR in Git’s first-parent history (override with `make PR_NUMBER=29`). Settings displays
