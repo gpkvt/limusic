@@ -65,16 +65,20 @@ pub struct MediaPage {
     returned: u32,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct MediaEntry {
     pub id: String,
     pub title: String,
     pub folder: bool,
+    pub class: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub duration: Option<String>,
     #[serde(skip)]
     audio: Option<DirectAudio>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct DirectAudio {
     uri: Url,
     protocol: String,
@@ -727,7 +731,14 @@ fn parse_media_page(xml: &str, source: Ipv4Addr, offset: u32) -> Result<MediaPag
                 None
             };
             if folder || audio.is_some() {
-                entries.push(MediaEntry { id: id.to_owned(), title, folder, audio });
+                let artist = value(node, "artist");
+                let artist = if artist.is_empty() { value(node, "creator") } else { artist };
+                let album = value(node, "album");
+                let duration = audio.as_ref().and_then(|a| a.duration.clone());
+                entries.push(MediaEntry {
+                    id: id.to_owned(), title, folder, class: value(node, "class"),
+                    artist, album: (!album.is_empty()).then_some(album), duration, audio,
+                });
             }
         }
     }

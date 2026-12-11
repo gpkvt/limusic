@@ -11,7 +11,7 @@ const MP3_PROTOCOL: &str = "http-get:*:audio/mpeg:DLNA.ORG_PN=MP3;DLNA.ORG_OP=01
 /// Validated snapshot of a server container, in server order.
 pub struct NativePlaylist {
     payload: String,
-    first_uri: String,
+    entries: Vec<MediaEntry>,
     count: usize,
     titles: Vec<String>,
 }
@@ -22,6 +22,16 @@ impl NativePlaylist {
     }
 
     pub fn titles(&self) -> &[String] { &self.titles }
+
+    pub fn entries(&self) -> &[MediaEntry] { &self.entries }
+
+    /// Only indices of validated server entries may be used, never a URL supplied by the UI.
+    pub fn reordered(&self, server: &MediaServer, order: &[usize]) -> Result<Self> {
+        let mut seen = std::collections::HashSet::new();
+        ensure!(order.len() == self.len() && order.iter().all(|i| *i < self.len() && seen.insert(*i)), "Playlist changed; refresh it before playing");
+        let entries: Vec<_> = order.iter().map(|i| self.entries[*i].clone()).collect();
+        Self::from_entries(server, &entries)
+    }
 
     pub fn is_empty(&self) -> bool {
         self.count == 0
@@ -42,8 +52,8 @@ impl NativePlaylist {
             tracks.push(json!({
                 "trackURIs": [audio.uri.as_str()],
                 "title": entry.title,
-                "creator": "",
-                "album": "",
+                "creator": entry.artist,
+                "album": entry.album.as_deref().unwrap_or(""),
                 "albumArtURI": "",
                 "songID": (index + 1).to_string(),
                 "duration": duration,
@@ -56,7 +66,7 @@ impl NativePlaylist {
         ensure!(super::escape(&payload).len() <= MAX_XML / 2, "Native playlist metadata is too large");
         Ok(Self {
             payload,
-            first_uri: entries[0].audio.as_ref().context("Missing first track")?.uri.to_string(),
+            entries: entries.to_vec(),
             count: entries.len(),
             titles: entries.iter().map(|entry| entry.title.clone()).collect(),
         })
@@ -121,6 +131,14 @@ impl Renderer {
     pub async fn play_native_playlist(
         &self, playlist: &NativePlaylist, still_requested: impl Fn() -> bool,
     ) -> Result<String> {
+        self.play_native_playlist_at(playlist, 0, still_requested).await
+    }
+
+    pub async fn play_native_playlist_at(
+        &self, playlist: &NativePlaylist, start: usize, still_requested: impl Fn() -> bool,
+    ) -> Result<String> {
+        let first = playlist.entries.get(start).and_then(|e| e.audio.as_ref()).context("Invalid playlist start")?;
+        let track_number = (start + 1).to_string();
         ensure!(still_requested(), "Playback superseded");
         ensure!(idle(&self.state().await?), "Stop current speaker playback first");
         ensure!(still_requested(), "Playback superseded");
@@ -137,10 +155,10 @@ impl Renderer {
             let count: usize = response_field(&self.qplay("GetTracksCount", &[]).await?, "NrTracks")?.parse()?;
             ensure!(inserted == playlist.len() && count == playlist.len(), "Speaker accepted only part of the playlist");
             ensure!(still_requested() && self.current_uri().await? == uri, "Native queue ownership changed");
-            self.transport("Seek", &[("Unit", "TRACK_NR"), ("Target", "1")]).await?;
+            self.transport("Seek", &[("Unit", "TRACK_NR"), ("Target", &track_number)]).await?;
             let pos = self.transport("GetPositionInfo", &[]).await?;
-            ensure!(response_field(&pos, "Track")? == "1"
-                && response_field(&pos, "TrackURI")? == playlist.first_uri, "Speaker did not activate the first playlist track");
+            ensure!(response_field(&pos, "Track")? == track_number
+                && response_field(&pos, "TrackURI")? == first.uri.as_str(), "Speaker did not activate the requested playlist track");
             ensure!(self.current_uri().await? == uri && still_requested(), "Native queue ownership changed");
             self.play().await?;
             ensure!(still_requested(), "Playback superseded");
@@ -193,6 +211,9 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&playlist.payload).unwrap();
         let tracks = value["TracksMetaData"].as_array().unwrap();
         assert_eq!(playlist.len(), 3);
+        assert!(playlist.reordered(&server, &[0, 0, 2]).is_err());
+        assert!(playlist.reordered(&server, &[0, 2]).is_err());
+        assert_eq!(playlist.reordered(&server, &[1, 2, 0]).unwrap().titles(), &["two", "one", "one"]);
         assert_eq!(tracks[0]["trackURIs"][0], "http://192.168.42.1/a.mp3");
         assert_eq!(tracks[1]["trackURIs"][0], "http://192.168.42.1/b.mp3");
         assert_eq!(tracks[2]["trackURIs"][0], "http://192.168.42.1/a.mp3");

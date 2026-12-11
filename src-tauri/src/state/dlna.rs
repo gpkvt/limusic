@@ -17,6 +17,8 @@ pub(super) struct Output {
     prepared: Mutex<Option<Prepared>>,
     preparing: Mutex<()>,
     native_queue: Mutex<Option<NativeQueueRemote>>,
+    native_generation: AtomicU64,
+    native_position: AtomicU64,
 }
 
 impl Default for Output {
@@ -34,6 +36,8 @@ impl Default for Output {
             prepared: Mutex::new(None),
             preparing: Mutex::new(()),
             native_queue: Mutex::new(None),
+            native_generation: AtomicU64::new(u64::MAX),
+            native_position: AtomicU64::new(0),
         }
     }
 }
@@ -52,7 +56,55 @@ impl Output {
 struct NativeQueueRemote {
     renderer: Renderer,
     uri: String,
-    titles: Vec<String>,
+    generation: u64,
+    source_id: String,
+    source_name: String,
+    items: Vec<SongItem>,
+    index: usize,
+    playing: bool,
+    position: f64,
+    duration: f64,
+    shuffle: bool,
+    unavailable: bool,
+}
+
+impl NativeQueueRemote {
+    fn queue_json(&self) -> serde_json::Value {
+        serde_json::json!({"items": self.items, "currentIndex": self.index,
+            "sourceId": self.source_id, "sourceName": self.source_name,
+            "shuffle": self.shuffle, "repeat": "off", "dynamic": false, "autoplay": false, "native": true})
+    }
+    fn playback_json(&self, volume: i64, reverb: impl serde::Serialize) -> serde_json::Value {
+        serde_json::json!({
+            "now": self.items.get(self.index).map(|item| AppState::now_playing_json(item, "dlna", false)),
+            "paused": !self.playing, "position": self.position, "duration": self.duration,
+            "volume": volume, "dlna": self.renderer, "speed": 1.0, "semitones": 0,
+            "reverb": reverb
+        })
+    }
+}
+
+fn playlist_parts(id: &str) -> Result<(String, String, String), String> {
+    let raw = id.strip_prefix(DLNA_PLAYLIST_PREFIX).ok_or("Not a DLNA playlist")?;
+    let (server, folder, name): (String, String, String) =
+        serde_json::from_str(raw).map_err(|_| "Invalid DLNA playlist ID")?;
+    if server.is_empty() || folder.is_empty() || server.len() > 4096 || folder.len() > 4096 || name.len() > 4096 {
+        return Err("Invalid DLNA playlist ID".into());
+    }
+    Ok((server, folder, name))
+}
+
+fn native_rows(id: &str, entries: &[limusic_dlna::MediaEntry]) -> Vec<SongItem> {
+    entries.iter().enumerate().map(|(index, entry)| SongItem {
+        video_id: format!("{DLNA_TRACK_PREFIX}{}", serde_json::json!([id, index, entry.id])),
+        title: entry.title.clone(), artists: entry.artist.clone(),
+        album: entry.album.clone(), duration: entry.duration.as_deref().and_then(seconds).map(|s| {
+            let s = s as u64;
+            if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) }
+            else { format!("{}:{:02}", s / 60, s % 60) }
+        }),
+        ..Default::default()
+    }).collect()
 }
 
 #[derive(Default)]
@@ -319,6 +371,7 @@ impl AppState {
 
     pub(crate) async fn set_output_volume(&self, volume: i64) -> Result<(), String> {
         let volume = volume.clamp(0, 100);
+        if let Some(result) = self.native_control("volume", Some(volume as u32)).await { return result; }
         let session = self.dlna.session.lock().await;
         if let Some(renderer) = &session.renderer {
             renderer.set_volume(volume as u8).await.map_err(|e| e.to_string())?;
@@ -440,13 +493,79 @@ impl AppState {
         server.browse(folder, offset).await.map_err(|error| error.to_string())
     }
 
+    pub(super) fn native_active(&self) -> bool {
+        self.dlna.native_generation.load(Ordering::SeqCst) == self.generation.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn native_position(&self) -> f64 {
+        f64::from_bits(self.dlna.native_position.load(Ordering::Relaxed))
+    }
+
+    async fn native_remote(&self) -> Option<NativeQueueRemote> {
+        self.dlna.native_queue.lock().await.clone()
+            .filter(|q| q.generation == self.generation.load(Ordering::SeqCst))
+    }
+
+    pub(super) async fn native_queue_snapshot(&self) -> Option<serde_json::Value> {
+        self.native_remote().await.map(|q| q.queue_json())
+    }
+
+    pub(super) async fn native_playback_snapshot(&self) -> Option<serde_json::Value> {
+        self.native_remote().await.map(|q| q.playback_json(self.output_volume(), self.player.playback_params().2))
+    }
+
+    async fn native_server(&self, server_id: &str) -> Result<MediaServer, String> {
+        if let Some(server) = self.dlna.servers.lock().await.iter().find(|s| s.udn == server_id).cloned() {
+            return Ok(server);
+        }
+        let _ = self.dlna_discover().await?;
+        self.dlna.servers.lock().await.iter().find(|s| s.udn == server_id)
+            .cloned().ok_or("Media server is no longer available. Refresh DLNA library.".into())
+    }
+
+    pub(crate) async fn native_playlist_page(&self, id: &str) -> Result<innertube::PlaylistPage, String> {
+        let (server_id, folder, title) = playlist_parts(id)?;
+        let server = self.native_server(&server_id).await?;
+        let playlist = server.native_playlist(&folder).await.map_err(|e| e.to_string())?;
+        let items = native_rows(id, playlist.entries());
+        Ok(innertube::PlaylistPage {
+            title: Some(title), subtitle: Some(format!("{} • {} tracks", server.name, items.len())),
+            thumbnail: None, description: None, privacy: None, cover: None, items,
+            continuation: None, owned: false, collaborative: false, contributor: false,
+            sort_menu: None, suggestions: None,
+        })
+    }
+
     pub(crate) async fn dlna_play_server_playlist(
         &self, server_id: &str, folder: &str, speaker_id: &str,
     ) -> Result<usize, String> {
+        let id = format!("{DLNA_PLAYLIST_PREFIX}{}", serde_json::json!([server_id, folder, "DLNA playlist"]));
+        self.play_native(&id, None, None, false, Some(speaker_id)).await
+    }
+
+    pub(crate) async fn play_native(
+        &self, id: &str, requested: Option<&[SongItem]>, start: Option<usize>, shuffle: bool,
+        speaker_id: Option<&str>,
+    ) -> Result<usize, String> {
         let requested_gen = self.generation.load(Ordering::SeqCst);
-        let server = self.dlna.servers.lock().await.iter().find(|s| s.udn == server_id)
-            .cloned().ok_or("Media server is no longer available. Refresh devices.")?;
-        let playlist = server.native_playlist(folder).await.map_err(|e| e.to_string())?;
+        let (server_id, folder, title) = playlist_parts(id)?;
+        let server = self.native_server(&server_id).await?;
+        let playlist = server.native_playlist(&folder).await.map_err(|e| e.to_string())?;
+        let rows = native_rows(id, playlist.entries());
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        if let Some(requested) = requested {
+            order = requested.iter().map(|row| rows.iter().position(|r| r.video_id == row.video_id)
+                .ok_or("Playlist changed; refresh it before playing")).collect::<Result<Vec<_>, _>>()?;
+        }
+        let start = start.unwrap_or(0);
+        if start >= order.len() { return Err("Invalid playlist start".into()); }
+        let start = if shuffle {
+            use rand::seq::SliceRandom;
+            order.shuffle(&mut rand::rng());
+            0
+        } else { start };
+        let playlist = playlist.reordered(&server, &order).map_err(|e| e.to_string())?;
+        let items: Vec<_> = order.iter().map(|i| rows[*i].clone()).collect();
         let _switch = self.dlna.switch.lock().await;
         if self.showing_remote() || self.lt.in_room().await {
             return Err("Leave shared listening first".into());
@@ -457,85 +576,148 @@ impl AppState {
         }
         let _load = self.reload_mutex.lock().await;
         let mut session = self.dlna.session.lock().await;
-        let selected = session.renderer.as_ref().filter(|r| r.udn == speaker_id)
+        let selected = session.renderer.as_ref().filter(|r| speaker_id.is_none_or(|id| id == r.udn))
             .ok_or("Select a DLNA speaker first.")?;
         let renderer = limusic_dlna::renderer_at(selected.description_url()).await.map_err(|e| e.to_string())?;
-        if renderer.udn != speaker_id { return Err("Speaker identity changed. Refresh devices.".into()); }
+        if renderer.udn != selected.udn { return Err("Speaker identity changed. Refresh devices.".into()); }
         renderer.check_native_playlist(&playlist).await.map_err(|e| e.to_string())?;
         let gen = requested_gen + 1;
         self.generation.compare_exchange(requested_gen, gen, Ordering::SeqCst, Ordering::SeqCst)
             .map_err(|_| "Playback changed while opening the playlist.")?;
+        self.dlna.native_generation.store(u64::MAX, Ordering::SeqCst);
+        self.dlna.native_queue.lock().await.take();
         let result = session.stop_owned().await;
         self.dlna_play_state(false);
         result.map_err(|e| e.to_string())?;
-        if !self.dlna_wants_playback(gen) { return Err("Playback superseded".into()); }
-        let state = renderer.state().await.map_err(|e| e.to_string())?;
-        if !self.dlna_wants_playback(gen) { return Err("Playback superseded".into()); }
-        // Explicit playlist handoff replaces the selected speaker's current playback.
-        if !matches!(state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") {
-            renderer.stop().await.map_err(|e| e.to_string())?;
-        }
-        let uri = renderer.play_native_playlist(&playlist, || self.dlna_wants_playback(gen)).await
-            .map_err(|e| e.to_string())?;
-        *self.dlna.native_queue.lock().await = Some(NativeQueueRemote {
-            renderer, uri, titles: playlist.titles().to_vec(),
-        });
-        // No owned relay/session: the speaker fetches every URL itself after exit.
+        let result = async {
+            if !self.dlna_wants_playback(gen) { return Err("Playback superseded".into()); }
+            let state = renderer.state().await.map_err(|e| e.to_string())?;
+            if !self.dlna_wants_playback(gen) { return Err("Playback superseded".into()); }
+            if !matches!(state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") {
+                renderer.stop().await.map_err(|e| e.to_string())?;
+            }
+            renderer.play_native_playlist_at(&playlist, start, || self.dlna_wants_playback(gen))
+                .await.map_err(|e| e.to_string())
+        }.await;
+        drop(session);
+        let uri = match result {
+            Ok(uri) => uri,
+            Err(error) => {
+                if self.generation.load(Ordering::SeqCst) == gen { self.emit_own_playback().await; }
+                return Err(error);
+            }
+        };
+        let queue = NativeQueueRemote {
+            renderer, uri, generation: gen, source_id: id.into(), source_name: title,
+            items, index: start, playing: true, position: 0.0, duration: 0.0, shuffle,
+            unavailable: false,
+        };
+        self.dlna.native_position.store(0, Ordering::Relaxed);
+        *self.dlna.native_queue.lock().await = Some(queue.clone());
+        self.dlna.native_generation.store(gen, Ordering::SeqCst);
+        self.publish_native(&queue, true);
         Ok(playlist.len())
     }
 
-    /// Remote inspection is independent of the desktop relay and never starts/stops playback.
+    fn publish_native(&self, queue: &NativeQueueRemote, changed: bool) {
+        if self.generation.load(Ordering::SeqCst) != queue.generation { return; }
+        self.dlna.native_position.store(queue.position.to_bits(), Ordering::Relaxed);
+        if changed {
+            self.emit_own("queue-changed", queue.queue_json());
+            if let Some(item) = queue.items.get(queue.index) {
+                self.emit_own("now-playing", Self::now_playing_json(item, "dlna", false));
+                crate::windowtitle::apply(&self.app, Some(item));
+                self.media_show(item);
+            }
+        }
+        self.emit_own("position", serde_json::json!({"position": queue.position}));
+        self.emit_own("duration", serde_json::json!({"duration": queue.duration}));
+        self.emit_own("playback-state", if queue.playing { "playing" } else { "paused" });
+        self.media_set_playing(queue.playing);
+        crate::tray::set_playing(&self.app, queue.playing);
+        if let Some(m) = &self.media { m.set_duration(queue.duration, 1.0); }
+    }
+
+    async fn poll_native(&self) {
+        let Ok(_switch) = self.dlna.switch.try_lock() else { return };
+        let Some(mut queue) = self.native_remote().await else { return };
+        let sample = tokio::time::timeout(Duration::from_secs(5), async {
+            let position = queue.renderer.native_queue_position(&queue.uri).await?;
+            let volume = queue.renderer.volume().await.ok();
+            Ok::<_, anyhow::Error>((position, volume))
+        }).await;
+        let old_index = queue.index;
+        match sample {
+            Ok(Ok(((state, track, position, duration), volume))) => {
+                if track > 0 && track <= queue.items.len() { queue.index = track - 1; }
+                queue.position = position.as_deref().and_then(seconds).unwrap_or(0.0);
+                queue.duration = duration.as_deref().and_then(seconds).unwrap_or(0.0);
+                queue.playing = state == "PLAYING";
+                queue.unavailable = false;
+                if let Some(volume) = volume {
+                    self.dlna.volume.store(volume as i64, Ordering::Relaxed);
+                    self.emit_own("volume", volume as i64);
+                    self.media_set_volume(volume as i64);
+                }
+            }
+            _ => {
+                if !queue.unavailable { self.emit_notice("Native speaker queue unavailable; playback controls will verify ownership before sending commands."); }
+                queue.unavailable = true;
+                queue.playing = false;
+            }
+        }
+        if self.generation.load(Ordering::SeqCst) != queue.generation { return; }
+        *self.dlna.native_queue.lock().await = Some(queue.clone());
+        self.publish_native(&queue, old_index != queue.index);
+    }
+
     pub(crate) async fn dlna_native_queue_status(&self) -> Result<serde_json::Value, String> {
-        let queue = self.dlna.native_queue.lock().await.clone();
-        let Some(queue) = queue else { return Ok(serde_json::Value::Null) };
-        let (state, track, position, duration) = queue.renderer.native_queue_position(&queue.uri)
-            .await.map_err(|e| e.to_string())?;
-        let volume = queue.renderer.volume().await.ok();
-        Ok(serde_json::json!({
-            "uri": queue.uri, "speaker": queue.renderer.name, "titles": queue.titles,
-            "state": state, "track": track,
-            "position": position.as_deref().and_then(seconds),
-            "duration": duration.as_deref().and_then(seconds), "volume": volume
-        }))
+        Ok(self.native_remote().await.map(|q| serde_json::json!({
+            "uri": q.uri, "speaker": q.renderer.name, "titles": q.items.iter().map(|i| &i.title).collect::<Vec<_>>(),
+            "track": q.index + 1, "state": if q.playing { "PLAYING" } else { "PAUSED_PLAYBACK" },
+            "position": q.position, "duration": q.duration, "volume": self.output_volume()
+        })).unwrap_or(serde_json::Value::Null))
+    }
+
+    pub(super) async fn native_control(&self, action: &str, value: Option<u32>) -> Option<Result<(), String>> {
+        let q = self.native_remote().await?;
+        Some(self.dlna_native_queue_control(&q.uri, action, value).await)
     }
 
     pub(crate) async fn dlna_native_queue_control(
         &self, uri: &str, action: &str, value: Option<u32>,
     ) -> Result<(), String> {
-        // Serialize with output switches, and reject commands addressed to a stale queue.
         let _switch = self.dlna.switch.lock().await;
-        let queue = self.dlna.native_queue.lock().await.clone()
-            .filter(|q| q.uri == uri).ok_or("Native queue is no longer selected")?;
-        if self.showing_remote() || self.lt.in_room().await {
-            return Err("Leave shared listening first".into());
-        }
-        let selected = self.dlna.session.lock().await.renderer.clone()
-            .ok_or("Select the native queue's speaker first")?;
-        if selected.udn != queue.renderer.udn {
-            return Err("Select the native queue's speaker first".into());
-        }
+        let queue = self.native_remote().await.filter(|q| q.uri == uri)
+            .ok_or("Native queue is no longer selected")?;
+        if self.showing_remote() || self.lt.in_room().await { return Err("Leave shared listening first".into()); }
+        let selected = self.dlna_selected().await.ok_or("Select the native queue's speaker first")?;
+        if selected.udn != queue.renderer.udn { return Err("Select the native queue's speaker first".into()); }
         let r = &queue.renderer;
-        let (state, track, _, _) = r.native_queue_position(uri).await.map_err(|e| e.to_string())?;
-        let requested_track = match action {
-            "previous" if track > 1 => Some(track - 1),
-            "next" if track < queue.titles.len() => Some(track + 1),
-            "track" => Some(value.ok_or("Missing track number")? as usize),
-            "previous" | "next" => return Err("End of native queue".into()),
-            _ => None,
-        };
-        if let Some(target) = requested_track {
-            if target == 0 || target > queue.titles.len() {
-                return Err("Track outside native queue".into());
-            }
-            return r.native_queue_seek_track(target).await.map_err(|e| e.to_string());
-        }
+        let (state, track, position, _) = r.native_queue_position(uri).await.map_err(|e| e.to_string())?;
+        if !self.native_active() { return Err("Playback superseded".into()); }
+        if track == 0 || track > queue.items.len() { return Err("Speaker did not report a valid queue position".into()); }
         let result = match action {
+            "previous" if position.as_deref().and_then(seconds).unwrap_or(0.0) > PREV_REWIND_SECS => r.seek(0).await,
+            "previous" if track > 1 => r.native_queue_seek_track(track - 1).await,
+            "previous" => r.seek(0).await,
+            "next" if track < queue.items.len() => r.native_queue_seek_track(track + 1).await,
+            "next" => return Ok(()),
+            "track" => {
+                let target = value.ok_or("Missing track number")? as usize;
+                if target == 0 || target > queue.items.len() { return Err("Track outside native queue".into()); }
+                r.native_queue_seek_track(target).await
+            }
             "toggle" if state == "PLAYING" => r.pause().await,
             "toggle" if state == "PAUSED_PLAYBACK" || state == "STOPPED" => r.play().await,
+            "pause" if state == "PLAYING" => r.pause().await,
+            "pause" => return Ok(()),
             "seek" => r.seek(value.ok_or("Missing seek position")? as u64).await,
             "volume" => {
                 let v = value.filter(|v| *v <= 100).ok_or("Invalid volume")?;
-                r.set_volume(v as u8).await
+                r.set_volume(v as u8).await.map_err(|e| e.to_string())?;
+                self.dlna.volume.store(v as i64, Ordering::Relaxed);
+                Ok(())
             }
             _ => return Err("Unsupported native queue action or transport state".into()),
         };
@@ -676,14 +858,17 @@ impl AppState {
         if udn.is_some() {
             self.dlna_autonomous_stop().await?;
         }
+        let was_native = self.native_active();
         let loading = self.current_loading();
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let guard = self.reload_mutex.lock().await;
         if self.generation.load(Ordering::SeqCst) != gen {
             return Err("Playback selection superseded".into());
         }
-        let position = self.current_position();
-        let was_playing = loading || self.is_playing.load(Ordering::Relaxed);
+        let position = f64::from_bits(self.latest_position.load(Ordering::Relaxed));
+        let was_playing = !was_native && (loading || self.is_playing.load(Ordering::Relaxed));
+        self.dlna.native_generation.store(u64::MAX, Ordering::SeqCst);
+        self.dlna.native_queue.lock().await.take();
         let mut session = self.dlna.session.lock().await;
         if let Err(error) = session.stop_owned().await {
             self.dlna_play_state(false);
@@ -716,6 +901,7 @@ impl AppState {
         }
         drop(guard);
         drop(_switch);
+        if was_native { self.emit_own_playback().await; }
         if resume && was_playing && self.generation.load(Ordering::SeqCst) == gen {
             if self.start_current(gen).await {
                 self.prime_lookahead(gen).await;
@@ -1200,6 +1386,10 @@ impl AppState {
     }
 
     pub(crate) async fn dlna_toggle(self: &Arc<Self>) {
+        if let Some(result) = self.native_control("toggle", None).await {
+            if let Err(e) = result { self.emit_notice(&e); }
+            return;
+        }
         if self.current_loading() {
             self.generation.fetch_add(1, Ordering::SeqCst);
             let _ = self.dlna_before_load(self.generation.load(Ordering::SeqCst)).await;
@@ -1246,6 +1436,10 @@ impl AppState {
     }
 
     pub(crate) async fn pause_output(&self) {
+        if let Some(result) = self.native_control("pause", None).await {
+            if let Err(e) = result { self.emit_notice(&e); }
+            return;
+        }
         if !self.dlna_active() {
             let _ = self.player.pause();
             return;
@@ -1281,6 +1475,7 @@ impl AppState {
         if !position.is_finite() {
             return Err("Invalid seek position".into());
         }
+        if let Some(result) = self.native_control("seek", Some(position.max(0.0) as u32)).await { return result; }
         if self.current_loading() {
             return Err("Wait for the speaker to load the track".into());
         }
@@ -1310,7 +1505,9 @@ impl AppState {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let Some(state) = me.upgrade() else { break };
-                if state.dlna_active() {
+                if state.native_active() {
+                    state.poll_native().await;
+                } else if state.dlna_active() {
                     state.dlna_poll().await;
                 }
             }
