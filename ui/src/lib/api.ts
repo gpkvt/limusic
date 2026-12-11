@@ -1920,6 +1920,8 @@ export const dlnaDiscover = () => invoke<{ renderers: DlnaRenderer[]; servers: D
 export interface DlnaMediaPage {
 	entries: { id: string; title: string; folder: boolean }[];
 	next_offset: number | null;
+	total: number;
+	returned: number;
 }
 export const dlnaBrowseServer = (serverId: string, folder: string, offset: number) =>
 	invoke<DlnaMediaPage>('dlna_browse_server', { serverId, folder, offset });

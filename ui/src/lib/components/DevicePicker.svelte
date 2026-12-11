@@ -71,8 +71,18 @@
 	}
 	let mediaServer = $state<api.DlnaMediaServer | null>(null);
 	let mediaPath = $state([{ id: '0', title: '' }]);
-	let mediaOffsets = $state([0]);
-	let mediaPage = $state<api.DlnaMediaPage | null>(null);
+	// Retain the source page of every row: single-track handoff still browses that page.
+	type MediaRow = api.DlnaMediaPage['entries'][number] & { offset: number };
+	let mediaRows = $state<MediaRow[]>([]);
+	let mediaNext = $state<number | null>(null);
+	let mediaTotal = $state<number | null>(null);
+	let mediaScanned = $state(0);
+	let mediaFilter = $state('');
+	let mediaLoaded = $state(false);
+	let mediaComplete = $state(false);
+	let visibleMedia = $derived(mediaRows.filter((entry) =>
+		entry.title.toLocaleLowerCase().includes(mediaFilter.trim().toLocaleLowerCase())));
+	const MEDIA_BATCH = 32;
 	let mediaBusy = $state(false);
 	let mediaError = $state('');
 	const mediaFolder = $derived(mediaPath[mediaPath.length - 1]);
@@ -115,24 +125,51 @@
 		return () => clearInterval(timer);
 	});
 
-	async function browseMedia(server: api.DlnaMediaServer, path: typeof mediaPath, offsets: number[]) {
-		if (mediaBusy) return;
-		if (!mediaServer) {
-			mediaPath = path;
-			mediaOffsets = offsets;
-		}
-		mediaServer = server;
+	async function loadMediaPages() {
+		if (mediaBusy || !mediaServer || mediaNext === null) return;
 		mediaBusy = true;
 		mediaError = '';
+		const server = mediaServer;
+		const folder = mediaFolder.id;
 		try {
-			mediaPage = await api.dlnaBrowseServer(server.udn, path[path.length - 1].id, offsets[offsets.length - 1]);
-			mediaPath = path;
-			mediaOffsets = offsets;
+			// Automatically append pages instead of replacing the list. Keep the work
+			// bounded per batch; larger libraries can continue with Load more.
+			for (let batch = 0; batch < MEDIA_BATCH && mediaNext !== null; batch++) {
+				const offset: number = mediaNext;
+				const page = await api.dlnaBrowseServer(server.udn, folder, offset);
+				if (mediaTotal !== null && mediaTotal !== page.total)
+					throw new Error('The server folder changed while loading. Refresh the folder.');
+				if (page.next_offset !== null && page.next_offset <= offset)
+					throw new Error('The server did not advance to the next page. Refresh the folder.');
+				const scanned = offset + page.returned;
+				if (page.next_offset === null && scanned < page.total)
+					throw new Error('The server ended browsing before returning all entries. Refresh the folder.');
+				mediaTotal = page.total;
+				mediaRows = [...mediaRows, ...page.entries.map((entry) => ({ ...entry, offset }))];
+				mediaScanned = scanned;
+				mediaNext = page.next_offset;
+				mediaLoaded = true;
+			}
+			mediaComplete = mediaNext === null;
 		} catch (e) {
 			mediaError = String(e);
 		} finally {
 			mediaBusy = false;
 		}
+	}
+
+	async function browseMedia(server: api.DlnaMediaServer, path: typeof mediaPath) {
+		if (mediaBusy) return;
+		mediaServer = server;
+		mediaPath = path;
+		mediaRows = [];
+		mediaNext = 0;
+		mediaTotal = null;
+		mediaScanned = 0;
+		mediaFilter = '';
+		mediaLoaded = false;
+		mediaComplete = false;
+		await loadMediaPages();
 	}
 
 	async function playPlaylist() {
@@ -149,13 +186,13 @@
 		}
 	}
 
-	async function playMedia(trackId: string) {
+	async function playMedia(trackId: string, offset: number) {
 		if (mediaBusy || !mediaServer || !selected || remotePlayer) return;
 		mediaBusy = true;
 		mediaError = '';
 		try {
 			const queued = await api.dlnaPlayServerTrack(
-				mediaServer.udn, mediaFolder.id, mediaOffsets[mediaOffsets.length - 1], trackId, selected.udn
+				mediaServer.udn, mediaFolder.id, offset, trackId, selected.udn
 			);
 			toast.success(queued ? 'Track sent to the speaker and the next track queued' : 'Track sent to the speaker');
 			if (queued === false) mediaError = 'The speaker did not accept the next track.';
@@ -270,7 +307,7 @@
 	>
 		{#if mediaServer}
 			<div class="border-b px-4 py-3">
-				<Button size="sm" variant="ghost" disabled={mediaBusy} onclick={() => { mediaServer = null; mediaPage = null; }}>
+				<Button size="sm" variant="ghost" disabled={mediaBusy} onclick={() => { mediaServer = null; mediaRows = []; mediaNext = null; }}>
 					Back to devices
 				</Button>
 				<p class="break-words text-sm font-semibold">{mediaFolder.title || mediaServer.name}</p>
@@ -280,32 +317,37 @@
 			</div>
 			<div class="max-h-[45vh] overflow-y-auto p-2">
 				{#if mediaPath.length > 1}
-					<Button size="sm" variant="ghost" disabled={mediaBusy} onclick={() => mediaServer && browseMedia(mediaServer, mediaPath.slice(0, -1), [0])}>Parent folder</Button>
+					<Button size="sm" variant="ghost" disabled={mediaBusy} onclick={() => mediaServer && browseMedia(mediaServer, mediaPath.slice(0, -1))}>Parent folder</Button>
 				{/if}
-				{#if selected && mediaPage?.entries.some((entry) => !entry.folder)}
+				{#if selected && mediaRows.some((entry) => !entry.folder)}
 					<Button size="sm" variant="outline" class="my-1 w-full" disabled={mediaBusy || !!remotePlayer || !selected.qplay_supported} onclick={playPlaylist}>Play playlist autonomously</Button>
 					{#if !selected.qplay_supported}<p class="px-2 text-xs text-muted-foreground">This speaker does not advertise a native QPlay queue.</p>{/if}
 				{/if}
-				{#each mediaPage?.entries ?? [] as entry}
+				<div class="sticky top-0 z-10 bg-popover pb-2">
+					<input class="w-full rounded border bg-background px-2 py-1.5 text-sm" aria-label="Search playlists and tracks" placeholder="Search playlists and tracks…" bind:value={mediaFilter} />
+					<p class="mt-1 text-xs text-muted-foreground" aria-live="polite">
+						{visibleMedia.length} shown · {mediaRows.length} supported entries
+						{#if mediaTotal !== null} · {mediaScanned}/{mediaTotal} scanned{/if}
+						{#if !mediaComplete} · results may be incomplete{/if}
+					</p>
+					{#if mediaServer}<Button size="sm" variant="ghost" disabled={mediaBusy} onclick={() => mediaServer && browseMedia(mediaServer, mediaPath)}>Refresh folder</Button>{/if}
+				</div>
+				{#each visibleMedia as entry}
 					<button class="block w-full truncate rounded-md px-2 py-2 text-left text-sm enabled:hover:bg-muted disabled:opacity-50"
+						title={entry.title}
 						disabled={mediaBusy || (!entry.folder && (!selected || !!remotePlayer))}
-						onclick={() => entry.folder && mediaServer ? browseMedia(mediaServer, [...mediaPath, entry], [0]) : playMedia(entry.id)}>
+						onclick={() => entry.folder && mediaServer ? browseMedia(mediaServer, [...mediaPath, { id: entry.id, title: entry.title }]) : playMedia(entry.id, entry.offset)}>
 						{entry.title}{entry.folder ? ' ›' : ''}
 					</button>
 				{/each}
 				{#if mediaBusy}<p class="px-2 text-xs text-muted-foreground">Contacting DLNA device…</p>{/if}
-				{#if !mediaBusy && mediaPage && !mediaPage.entries.length}<p class="px-2 text-xs text-muted-foreground">No playable tracks or folders on this page.</p>{/if}
+				{#if !mediaBusy && mediaLoaded && !visibleMedia.length}
+					<p class="px-2 text-xs text-muted-foreground">{mediaFilter.trim() ? 'No matching entries loaded.' : 'No playable tracks or folders loaded.'}</p>
+				{/if}
 				{#if mediaError}<p class="break-words px-2 text-xs text-destructive">{mediaError}</p>{/if}
-				<div class="flex justify-between">
-					{#if mediaOffsets.length > 1}
-						<Button size="sm" variant="ghost" disabled={mediaBusy} onclick={() => mediaServer && browseMedia(mediaServer, mediaPath, mediaOffsets.slice(0, -1))}>Previous page</Button>
-					{/if}
-					{#if mediaPage?.next_offset != null}
-						<Button size="sm" variant="ghost" disabled={mediaBusy} onclick={() => {
-							if (mediaServer && mediaPage?.next_offset != null) void browseMedia(mediaServer, mediaPath, [...mediaOffsets, mediaPage.next_offset]);
-						}}>Next page</Button>
-					{/if}
-				</div>
+				{#if mediaNext !== null && !mediaBusy}
+					<Button size="sm" variant="outline" class="my-1 w-full" onclick={loadMediaPages}>Load more entries</Button>
+				{/if}
 			</div>
 		{:else}
 		<div class="flex items-start gap-3 border-b px-4 pb-3 pt-3.5">
@@ -389,7 +431,7 @@
 				<div class="px-2.5 pt-2 text-xs text-muted-foreground">DLNA media servers</div>
 				{#each servers as server (server.udn)}
 					<button class="rounded-md px-2.5 py-1.5 text-left hover:bg-muted"
-						onclick={() => browseMedia(server, [{ id: '0', title: '' }], [0])}>
+						onclick={() => browseMedia(server, [{ id: '0', title: '' }])}>
 						<span class="block truncate text-sm font-medium">{server.name}</span>
 						<span class="block text-xs text-muted-foreground">{server.address}</span>
 					</button>
