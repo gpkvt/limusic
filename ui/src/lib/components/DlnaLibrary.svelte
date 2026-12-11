@@ -4,15 +4,21 @@
 	import * as api from '$lib/api';
 	import { playback } from '$lib/player.svelte';
 	import { advanceBrowse, fullListingAddsEntries } from '$lib/dlna-browse';
+	import { readCache, saveFolder, folderKey, type CachedFolder, type Folder } from '$lib/dlna-cache';
 	import { Button } from '$lib/components/ui/button';
 	import TrackFilter from './TrackFilter.svelte';
 	import DlnaPlaylistCard from './DlnaPlaylistCard.svelte';
 	import DevicePicker from './DevicePicker.svelte';
 	import LimusicLoader from './LimusicLoader.svelte';
 
-	type Folder = { id: string; title: string; playlists?: boolean };
 	type Entry = api.DlnaMediaPage['entries'][number];
 	let servers = $state<api.DlnaMediaServer[]>([]);
+	let online = $state<string[]>([]);
+	let saved = $state<CachedFolder[]>([]);
+	let cachedAt = $state<number | null>(null);
+	let cacheAll = $state(false);
+	let refreshBackup: CachedFolder | null = null;
+	let disposed = false;
 	let server = $state<api.DlnaMediaServer | null>(null);
 	let path = $state<Folder[]>([]);
 	let entries = $state<Entry[]>([]);
@@ -28,6 +34,7 @@
 	let error = $state('');
 	let query = $state('');
 	const current = $derived(path[path.length - 1]);
+	const reachable = $derived(!!server && online.includes(server.udn));
 	const visible = $derived(entries.filter(e => e.title.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())));
 	const playlistFolder = (e: Entry) => e.class.toLowerCase().includes('playlistcontainer');
 	const playlistDirectory = (e: Entry) => /^(playlists?|wiedergabelisten|abspiellisten)$/i.test(e.title.trim());
@@ -37,6 +44,33 @@
 	});
 	const playlistCards = $derived(visible.filter(e => e.folder && (playlistFolder(e) || current?.playlists)));
 	const folders = $derived(visible.filter(e => e.folder && !playlistFolder(e) && !current?.playlists));
+
+	function snapshot(): CachedFolder | null {
+		if (!server || !current || total === null) return null;
+		return {
+			server: $state.snapshot(server), path: $state.snapshot(path),
+			entries: $state.snapshot(entries), scanned, total, next,
+			signatures: [...seenPages], savedAt: Date.now()
+		};
+	}
+
+	function persist() {
+		if (disposed || (refreshBackup && next !== null)) return;
+		const value = snapshot();
+		if (!value) return;
+		if (saveFolder(localStorage, value)) {
+			saved = readCache(localStorage);
+			cachedAt = value.savedAt;
+		} else {
+			browseNote = 'Local cache storage is full or unavailable. Current results are still available.';
+		}
+		if (next === null) refreshBackup = null;
+	}
+
+	function restore(value: CachedFolder) {
+		entries = value.entries; scanned = value.scanned; total = value.total; next = value.next;
+		seenPages = new Set(value.signatures); cachedAt = value.savedAt;
+	}
 
 	async function requestPage(device: api.DlnaMediaServer, folder: string, offset: number, count: number) {
 		const prefix = `Start=${offset} Count=${count}`;
@@ -75,13 +109,14 @@
 			next = progress.next;
 			error = '';
 			browseNote = `Recovered ${known.size} folders using a full-list request.`;
+			persist();
 		} catch (e) {
 			browseNote = `Full-list request failed; existing results kept. ${String(e)}`;
 		}
 	}
 
 	async function tryFullListing() {
-		if (busy || !server || !current) return;
+		if (busy || !server || !current || !reachable || disposed) return;
 		const device = server;
 		const folder = current.id;
 		busy = true;
@@ -90,7 +125,7 @@
 	}
 
 	async function loadMore() {
-		if (busy || !server || !current || next === null) return;
+		if (busy || !server || !current || !reachable || next === null || disposed) return;
 		const device = server;
 		const folder = current.id;
 		const offset = next;
@@ -98,6 +133,7 @@
 		try {
 			// One bounded page per request. Cards render before the next page.
 			const page = await requestPage(device, folder, offset, BATCH_SIZE);
+			if (disposed) return;
 			const progress = advanceBrowse(offset, page, total, seenPages);
 			const known = new Set(entries.filter(e => e.folder).map(e => e.id));
 			entries = [...entries, ...page.entries.filter(e => {
@@ -109,7 +145,18 @@
 			scanned = progress.scanned;
 			total = progress.total;
 			next = progress.next;
-		} catch (e) { error = String(e); }
+			persist();
+			if (next === null) cacheAll = false;
+		} catch (e) {
+			error = String(e);
+			// A failed refresh must not replace a previously useful snapshot.
+			if (refreshBackup) {
+				restore(refreshBackup);
+				refreshBackup = null;
+				browseNote = 'Refresh failed; previous cached listing restored.';
+			}
+			cacheAll = false;
+		}
 		finally { busy = false; }
 	}
 
@@ -119,8 +166,8 @@
 	$effect(() => {
 		const searching = query.trim().length > 0;
 		const node = sentinel;
-		if (busy || error || next === null || !server || !current) return;
-		if (searching) {
+		if (busy || error || next === null || !server || !current || !reachable) return;
+		if (searching || cacheAll) {
 			untrack(() => { void loadMore(); });
 			return;
 		}
@@ -135,22 +182,56 @@
 		return () => observer.disconnect();
 	});
 
-	async function openFolder(device: api.DlnaMediaServer, parts: Folder[]) {
-		if (busy) return;
+	async function openFolder(device: api.DlnaMediaServer, parts: Folder[], refresh = false) {
+		if (busy || disposed) return;
 		server = device; path = parts; entries = []; next = 0; total = null; scanned = 0; query = '';
 		seenPages = new Set<string>();
-		browseNote = ''; diagnostics = [];
-		await loadMore();
+		browseNote = ''; diagnostics = []; error = ''; cachedAt = null;
+		refreshBackup = null;
+		const key = folderKey(device.udn, parts[parts.length - 1].id);
+		const old = saved.find(v => folderKey(v.server.udn, v.path[v.path.length - 1].id) === key);
+		cacheAll = refresh || !!parts[parts.length - 1].playlists;
+		if (old && !refresh) {
+			restore(old);
+			// Finish any incomplete cache in the playlist directory automatically.
+			if (next === null) cacheAll = false;
+			return;
+		}
+		if (old && refresh) refreshBackup = old;
+		if (online.includes(device.udn)) await loadMore();
 	}
 	async function discover() {
-		if (busy) return;
+		if (busy || disposed) return;
 		busy = true; error = '';
-		try { servers = (await api.dlnaDiscover()).servers; }
-		catch (e) { error = String(e); }
+		try {
+			const live = (await api.dlnaDiscover()).servers;
+			if (disposed) return;
+			online = live.map(d => d.udn);
+			const all = new Map(saved.map(v => [v.server.udn, v.server]));
+			for (const device of live) all.set(device.udn, device);
+			servers = [...all.values()];
+			if (server) server = all.get(server.udn) ?? server;
+		}
+		catch (e) { online = []; error = String(e); }
 		finally { busy = false; }
-		if (servers.length === 1) await openFolder(servers[0], [{ id: '0', title: servers[0].name }]);
+		if (!disposed && !server && servers.length === 1) {
+			await openFolder(servers[0], [{ id: '0', title: servers[0].name }]);
+		}
 	}
-	onMount(() => { void discover(); });
+	onMount(() => {
+		saved = readCache(localStorage);
+		servers = [...new Map(saved.map(v => [v.server.udn, v.server])).values()];
+		// Restore the most recently saved folder before waiting for SSDP.
+		const last = saved[0];
+		if (last) {
+			server = last.server;
+			path = last.path;
+			restore(last);
+			cacheAll = !!last.path[last.path.length - 1].playlists && last.next !== null;
+		}
+		void discover();
+		return () => { disposed = true; };
+	});
 </script>
 
 <div class="space-y-4 pb-8">
@@ -168,7 +249,7 @@
 	{#if servers.length}
 		<div class="flex flex-wrap gap-2">
 			{#each servers as device (device.udn)}
-				<Button variant={device.udn === server?.udn ? 'secondary' : 'outline'} size="sm" disabled={busy} onclick={() => openFolder(device, [{ id: '0', title: device.name }])}>{device.name}</Button>
+				<Button variant={device.udn === server?.udn ? 'secondary' : 'outline'} size="sm" disabled={busy} onclick={() => openFolder(device, [{ id: '0', title: device.name }])}>{device.name}{online.includes(device.udn) ? '' : ' (cached)'}</Button>
 			{/each}
 		</div>
 	{/if}
@@ -178,14 +259,19 @@
 				<Button variant="ghost" size="sm" disabled={busy || index === path.length - 1} onclick={() => server && openFolder(server, path.slice(0, index + 1))}>{folder.title}</Button>
 				{#if index < path.length - 1}<span class="text-muted-foreground">/</span>{/if}
 			{/each}
-			<Button variant="outline" size="sm" disabled={busy} onclick={() => server && openFolder(server, path)}>Refresh folder</Button>
-			<Button variant="outline" size="sm" disabled={busy} onclick={tryFullListing}>Request full listing</Button>
-			{#if next !== null}<Button variant="outline" size="sm" disabled={busy} onclick={loadMore}>{error ? 'Retry loading' : 'Load more (25)'}</Button>{/if}
+			<Button variant="outline" size="sm" disabled={busy || !reachable} onclick={() => server && openFolder(server, path, true)}>Refresh folder</Button>
+			{#if next !== null && reachable}
+				<Button variant="outline" size="sm" onclick={() => { cacheAll = !cacheAll; if (cacheAll) { error = ''; void loadMore(); } }}>{cacheAll ? 'Pause caching' : 'Cache all playlists'}</Button>
+			{/if}
+			<Button variant="outline" size="sm" disabled={busy || !reachable} onclick={tryFullListing}>Request full listing</Button>
+			{#if next !== null}<Button variant="outline" size="sm" disabled={busy || !reachable} onclick={loadMore}>{error ? 'Retry loading' : 'Load more (25)'}</Button>{/if}
 		</nav>
 		<p class="text-xs text-muted-foreground" aria-live="polite">
 			{playlistCards.length} playlists shown · {entries.filter(e => e.folder).length} folders loaded
 			{#if total !== null} · {scanned} entries scanned{/if}
-			{#if next !== null} · {error ? 'Listing incomplete; retry loading' : query.trim() ? 'Searching remaining playlists…' : busy ? 'Loading next batch…' : 'More results may be available'}{:else if query.trim()} · Search complete{/if}
+			{#if cachedAt !== null} · Saved locally{/if}
+			{#if !reachable} · Offline / discovering servers{/if}
+			{#if next !== null} · {!reachable ? 'Cached listing incomplete' : error ? 'Listing incomplete; retry loading' : query.trim() ? 'Searching remaining playlists…' : cacheAll ? 'Caching playlists…' : busy ? 'Loading next batch…' : 'More results may be available'}{:else if query.trim()} · Search complete{/if}
 		</p>
 		{#if browseNote}<p class="text-xs text-muted-foreground" aria-live="polite">{browseNote}</p>{/if}
 		{#if diagnostics.length}
@@ -214,7 +300,7 @@
 		{/if}
 		{#if next !== null}
 			<div class="flex justify-center" bind:this={sentinel}>
-				<Button variant="outline" disabled={busy} onclick={loadMore}>{busy ? 'Loading…' : error ? 'Retry loading' : 'Load more (25)'}</Button>
+				<Button variant="outline" disabled={busy || !reachable} onclick={loadMore}>{busy ? 'Loading…' : error ? 'Retry loading' : 'Load more (25)'}</Button>
 			</div>
 		{/if}
 		{#if !visible.length && !error && !busy && (next === null || !query.trim())}<p class="text-sm text-muted-foreground">{next === null ? 'No matching entries.' : 'No matches in loaded entries yet.'}</p>{/if}
