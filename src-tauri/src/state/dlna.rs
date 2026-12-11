@@ -20,6 +20,7 @@ pub(super) struct Output {
     native_generation: AtomicU64,
     native_position: AtomicU64,
     artwork_slots: tokio::sync::Semaphore,
+    folder_artwork_hints: Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl Default for Output {
@@ -40,6 +41,7 @@ impl Default for Output {
             native_generation: AtomicU64::new(u64::MAX),
             native_position: AtomicU64::new(0),
             artwork_slots: tokio::sync::Semaphore::new(4),
+            folder_artwork_hints: Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -552,8 +554,19 @@ impl AppState {
             .find(|s| s.udn == server_id)
             .cloned()
             .ok_or("Media server is no longer available. Refresh devices.")?;
-        server.browse_library(folder, offset, requested_count.unwrap_or(32))
-            .await.map_err(|error| error.to_string())
+        let page = server.browse_library(folder, offset, requested_count.unwrap_or(32))
+            .await.map_err(|error| error.to_string())?;
+        let mut hints = self.dlna.folder_artwork_hints.lock().await;
+        for entry in page.entries.iter().filter(|e| e.folder) {
+            let key = artwork_key("folder", &server, &entry.id);
+            if let Some(url) = &entry.artwork {
+                if hints.len() >= 4096 && !hints.contains_key(&key) { hints.clear(); }
+                hints.insert(key, url.clone());
+            } else {
+                hints.remove(&key);
+            }
+        }
+        Ok(page)
     }
 
     pub(super) fn native_active(&self) -> bool {
@@ -617,43 +630,65 @@ impl AppState {
         cached_artwork(&dir, key).and_then(|path| self.expose_dlna_artwork(path))
     }
 
-    pub(crate) async fn dlna_playlist_cover(&self, id: &str) -> Result<Option<String>, String> {
+    async fn dlna_playlist_cover(&self, id: &str) -> Result<Option<String>, String> {
+        self.dlna_playlist_cover_status(id).await.map(|(path, _)| path)
+    }
+
+    pub(crate) async fn dlna_playlist_cover_status(&self, id: &str) -> Result<(Option<String>, String), String> {
         let (server_id, folder, _) = playlist_parts(id)?;
         let server = self.native_server(&server_id).await?;
         let dir = crate::local::covers_dir(&self.app);
         let key = artwork_key("folder", &server, &folder);
-        if let Some(path) = cached_artwork(&dir, &key) { return Ok(self.expose_dlna_artwork(path)); }
-        // Limit metadata lookups as well as downloads, but don't hold a slot across both.
+        if let Some(path) = cached_artwork(&dir, &key) {
+            let path = self.expose_dlna_artwork(path);
+            let detail = if path.is_some() { "Loaded cached artwork" } else { "Cached artwork could not be exposed to the webview" };
+            return Ok((path, detail.into()));
+        }
+        let hint = self.dlna.folder_artwork_hints.lock().await.get(&key).cloned();
+        if let Some(url) = hint.as_deref() {
+            if let Some(path) = self.cache_dlna_artwork(&server, url, &key).await {
+                return Ok((Some(path), "Artwork from the parent folder listing".into()));
+            }
+        }
         let (candidates, samples) = {
             let _slot = self.dlna.artwork_slots.acquire().await.map_err(|e| e.to_string())?;
             server.folder_artwork(&folder).await.map_err(|e| e.to_string())?
         };
+        let advertised = candidates.len() + usize::from(hint.is_some());
+        let sampled = samples.len();
+        let mut failures = 0usize;
         for url in candidates {
+            if hint.as_deref() == Some(url.as_str()) { continue; }
             if let Some(path) = self.cache_dlna_artwork(&server, &url, &key).await {
-                return Ok(Some(path));
+                return Ok((Some(path), "Artwork advertised by the media server".into()));
             }
         }
-        // Some servers do not advertise albumArtURI at all. Sample only the
-        // first three supported tracks; reuse the first real embedded cover.
         for entry in samples {
             let track_key = artwork_key("embedded", &server, &entry.id);
             let _slot = self.dlna.artwork_slots.acquire().await.map_err(|e| e.to_string())?;
-            if let Some(path) = cached_artwork(&dir, &key) { return Ok(self.expose_dlna_artwork(path)); }
+            if let Some(path) = cached_artwork(&dir, &key).and_then(|path| self.expose_dlna_artwork(path)) {
+                return Ok((Some(path), "Loaded cached artwork".into()));
+            }
             if let Some(path) = cached_artwork(&dir, &track_key) {
                 if let (Ok(bytes), Some(ext)) = (std::fs::read(&path), std::path::Path::new(&path).extension().and_then(|v| v.to_str())) {
                     if let Some(path) = self.store_dlna_artwork(&key, &bytes, ext) {
-                        return Ok(Some(path));
+                        return Ok((Some(path), "Cached embedded track artwork".into()));
                     }
                 }
             }
-            if let Ok(Some((bytes, ext))) = server.embedded_artwork(&entry).await {
-                let _ = self.store_dlna_artwork(&track_key, &bytes, ext);
-                if let Some(path) = self.store_dlna_artwork(&key, &bytes, ext) {
-                    return Ok(Some(path));
+            match server.embedded_artwork(&entry).await {
+                Ok(Some((bytes, ext))) => {
+                    let _ = self.store_dlna_artwork(&track_key, &bytes, ext);
+                    if let Some(path) = self.store_dlna_artwork(&key, &bytes, ext) {
+                        return Ok((Some(path), "Embedded track artwork".into()));
+                    }
+                    failures += 1;
                 }
+                Ok(None) => {}
+                Err(_) => failures += 1,
             }
         }
-        Ok(None)
+        Ok((None, format!("No usable artwork: {advertised} advertised image candidates, {sampled} MP3/FLAC samples, {failures} sample read/cache failures.")))
     }
 
     async fn cache_track_artwork(&self, server: &MediaServer, url: Option<&String>) {

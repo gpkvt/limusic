@@ -131,6 +131,10 @@ Limusic samples the first three MP3/FLAC tracks using bounded HTTP Range request
 ID3v2.3/v2.4 APIC or FLAC picture it can read. Unsupported tag layouts, missing
 or oversized pictures use the normal placeholder. Artwork is loaded lazily;
 no full playlist audio download or external artwork lookup is performed.
+Artwork advertised by a parent folder listing is also retained. Expand Artwork
+details to see the lookup result, retry, or select a local custom JPEG/PNG
+cover. Custom covers override automatic artwork and are stored by server and
+folder identity; they are never uploaded to YouTube Music or the media server.
 Handoff does not fetch artwork or change the native queue payload. The same device picker is available
 in the DLNA library and network playlist header, with the selected speaker
 shared with the normal player. Seek and skip support depends on the renderer.

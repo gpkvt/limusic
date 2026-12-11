@@ -1466,7 +1466,9 @@ pub async fn get_playlist(
     desc: Option<bool>,
 ) -> Result<PlaylistPage, String> {
     if id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX) {
-        return state.native_playlist_page(&id).await;
+        let mut page = state.native_playlist_page(&id).await?;
+        page.cover = custom_cover(&state, &id);
+        return Ok(page);
     }
     if id == ON_REPEAT_ID {
         let items = on_repeat_songs(&state);
@@ -2466,11 +2468,13 @@ pub(crate) fn store_cover(
     // Timestamped, so replacing a cover can't be served out of the webview's cache under the name
     // it already has. The id is filtered to filename characters rather than trusted: it arrives
     // from the UI, and a `..` in it would write outside this directory.
-    let stem: String = playlist_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    let dest = dir.join(format!("{stem}-{}.{ext}", crate::db::now_secs()));
+    let stem: String = if playlist_id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX) {
+        use sha2::{Digest, Sha256};
+        format!("dlna-{:x}", Sha256::digest(key.as_bytes()))
+    } else {
+        playlist_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect()
+    };
+    let dest = dir.join(format!("{stem}-{}-{:016x}.{ext}", crate::db::now_secs(), rand::random::<u64>()));
     std::fs::copy(src, &dest).map_err(|e| e.to_string())?;
     // Only now is the cover it replaces safe to unlink. Dropping it any earlier means a picked
     // file this command goes on to refuse (wrong format, too big, unreadable) takes the artwork
@@ -2503,7 +2507,7 @@ pub struct CoverResult {
 /// playlist's cover on this machine. Signed out (or On Repeat, which YouTube has never heard of),
 /// there is nothing to sync and local is all there ever was.
 fn sync_cover(state: &Arc<AppState>, playlist_id: &str, path: String) {
-    if playlist_id == ON_REPEAT_ID || is_local_playlist(playlist_id) || !state.it.is_logged_in() {
+    if playlist_id == ON_REPEAT_ID || is_local_playlist(playlist_id) || playlist_id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX) || !state.it.is_logged_in() {
         return;
     }
     let state = Arc::clone(state);
@@ -2541,7 +2545,7 @@ async fn clear_cover_on_youtube(
     state: &Arc<AppState>,
     playlist_id: &str,
 ) -> Result<Option<String>, String> {
-    if playlist_id == ON_REPEAT_ID || is_local_playlist(playlist_id) || !state.it.is_logged_in() {
+    if playlist_id == ON_REPEAT_ID || is_local_playlist(playlist_id) || playlist_id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX) || !state.it.is_logged_in() {
         return Ok(None);
     }
     let client = metadata_client(state)?;
@@ -2550,6 +2554,11 @@ async fn clear_cover_on_youtube(
 
 fn cover_key(playlist_id: &str) -> String {
     // Browse ids arrive `VL`-prefixed and playlist ids don't; one playlist, one key either way.
+    if let Some(raw) = playlist_id.strip_prefix(crate::state::DLNA_PLAYLIST_PREFIX) {
+        if let Ok((server, folder, _)) = serde_json::from_str::<(String, String, String)>(raw) {
+            return format!("playlist_cover:DLNA:{}", serde_json::json!([server, folder]));
+        }
+    }
     format!("playlist_cover:{}", playlist_id.strip_prefix("VL").unwrap_or(playlist_id))
 }
 
@@ -3029,8 +3038,12 @@ pub async fn dlna_browse_server(
 }
 
 #[tauri::command]
-pub async fn dlna_playlist_cover(state: St<'_>, id: String) -> Result<Option<String>, String> {
-    state.dlna_playlist_cover(&id).await
+pub async fn dlna_playlist_cover(state: St<'_>, id: String) -> Result<(Option<String>, String), String> {
+    if let Some(path) = custom_cover(&state, &id) {
+        let _ = state.app.asset_protocol_scope().allow_file(&path);
+        return Ok((Some(path), "Local custom artwork".into()));
+    }
+    state.dlna_playlist_cover_status(&id).await
 }
 
 #[tauri::command]

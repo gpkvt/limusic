@@ -1936,7 +1936,7 @@ export interface DlnaMediaPage {
 export const dlnaBrowseServer = (serverId: string, folder: string, offset: number, requestedCount?: number) =>
 	invoke<DlnaMediaPage>('dlna_browse_server', { serverId, folder, offset, requestedCount: requestedCount ?? null });
 export const dlnaPlaylistCover = (id: string) =>
-	invoke<string | null>('dlna_playlist_cover', { id });
+	invoke<[string | null, string]>('dlna_playlist_cover', { id });
 export const dlnaPlayServerPlaylist = (serverId: string, folder: string, speakerId: string) =>
 	invoke<number>('dlna_play_server_playlist', { serverId, folder, speakerId });
 export interface DlnaNativeQueue {
