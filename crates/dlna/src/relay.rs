@@ -100,8 +100,18 @@ impl Mp3Relay {
                                 let track = track.clone();
                                 async move {
                                     let method = request.method().clone();
+                                    // Log only a validated byte range, not the secret relay path
+                                    // or arbitrary request headers. Distinguish reconnects and
+                                    // decoder probes from another desktop load/play command.
+                                    let requested = request.headers().get(header::RANGE)
+                                        .and_then(|v| v.to_str().ok())
+                                        .and_then(|v| range(v, track.data.len()));
                                     let response = serve(request, &track);
                                     eprintln!("DLNA relay: {method} from {} -> {}", peer.ip(), response.status());
+                                    if std::env::var_os("LIMUSIC_DLNA_VERBOSE").is_some() {
+                                        eprintln!("DLNA relay: byte range {requested:?}, response bytes {:?}",
+                                            response.headers().get(header::CONTENT_LENGTH));
+                                    }
                                     Ok::<_, Infallible>(response)
                                 }
                             });
