@@ -324,20 +324,39 @@ fi
 GNUTLS_STACK="libgnutls.so.30 libnettle.so.8 libhogweed.so.6 libgmp.so.10 libtasn1.so.6
               libp11-kit.so.0 libidn2.so.0 libunistring.so.5"
 FALLBACK="$APPDIR/usr/lib/gnutls-fallback"
-mkdir -p "$FALLBACK"
-for soname in $GNUTLS_STACK; do
-  for lib in "$APPDIR"/usr/lib/"$soname"* "$APPDIR"/usr/lib64/"$soname"*; do
-    [ -e "$lib" ] || continue
-    mv -f "$lib" "$FALLBACK/$(basename "$lib")"
-    echo "==> moved $(basename "$lib") into gnutls-fallback/"
+if [ "${LIMUSIC_LOCAL_APPIMAGE:-0}" = 1 ]; then
+  # Local builds are used on the same host whose libraries linuxdeploy collected.
+  # Unlike the Ubuntu release runner, the host may use Nettle 4, or linuxdeploy
+  # may intentionally exclude the whole TLS stack. Do not copy nonexistent
+  # Nettle 3 files or invent compatibility symlinks. Keep the system's ABI.
+  echo "==> Local AppImage: retaining the build host's TLS library layout"
+  # A previous interrupted release-style repair may already have moved files.
+  # Restore only files that were moved, not the extra release fallback copies.
+  if [ -d "$FALLBACK" ]; then
+    for lib in "$FALLBACK"/lib*.so*; do
+      [ -e "$lib" ] || [ -L "$lib" ] || continue
+      destination="$APPDIR/usr/lib/$(basename "$lib")"
+      if [ ! -e "$destination" ] && [ ! -L "$destination" ]; then
+        mv "$lib" "$destination"
+      fi
+    done
+  fi
+else
+  mkdir -p "$FALLBACK"
+  for soname in $GNUTLS_STACK; do
+    for lib in "$APPDIR"/usr/lib/"$soname"* "$APPDIR"/usr/lib64/"$soname"*; do
+      [ -e "$lib" ] || continue
+      mv -f "$lib" "$FALLBACK/$(basename "$lib")"
+      echo "==> moved $(basename "$lib") into gnutls-fallback/"
+    done
   done
-done
-mkdir -p "$FALLBACK/nettle"
-cp -a "$FALLBACK"/libnettle.so.8* "$FALLBACK"/libhogweed.so.6* "$FALLBACK/nettle/"
-# p11-kit's module directory goes with it: nothing can load those without libp11-kit.so.0 anyway.
-rm -rf "$APPDIR/usr/lib/pkcs11" "$APPDIR/usr/lib64/pkcs11"
-[ -e "$FALLBACK/libgnutls.so.30" ] || {
-  echo "no libgnutls.so.30 in the AppDir at all — did linuxdeploy stop bundling it?"; exit 1; }
+  mkdir -p "$FALLBACK/nettle"
+  cp -a "$FALLBACK"/libnettle.so.8* "$FALLBACK"/libhogweed.so.6* "$FALLBACK/nettle/"
+  # p11-kit's module directory goes with it: nothing can load those without libp11-kit.so.0 anyway.
+  rm -rf "$APPDIR/usr/lib/pkcs11" "$APPDIR/usr/lib64/pkcs11"
+  [ -e "$FALLBACK/libgnutls.so.30" ] || {
+    echo "no libgnutls.so.30 in the AppDir at all — did linuxdeploy stop bundling it?"; exit 1; }
+fi
 
 # 2. Point GIO_EXTRA_MODULES at the AppDir's own module directories — never the host's, see the
 #    header. Appended rather than edited in place: AppRun *sources* the hook, so the last assignment
@@ -377,11 +396,18 @@ done
   exit 1; }
 echo "==> bundled gio modules: $MODS"
 
+# When recovering an already repaired release-style AppDir, remove only the known
+# generated fallback block before applying the local-host policy above.
+if [ "${LIMUSIC_LOCAL_APPIMAGE:-0}" = 1 ] && grep -q '^# Limusic: the gnutls stack is deliberately off the library path' "$HOOK"; then
+  sed -i '/^# Limusic: the gnutls stack is deliberately off the library path/,/^unset _d$/d' "$HOOK"
+fi
+
 # 2a. The gnutls fallback from 1e, wired up. Sonames only, no `ldconfig`: that lives in /usr/sbin,
 #     which is not on every user's PATH. AppRun.wrapped appends the existing LD_LIBRARY_PATH after
 #     its own AppDir entries, so what we export here is searched last, which is exactly right for a
 #     fallback.
-grep -q 'gnutls-fallback' "$HOOK" || cat >> "$HOOK" <<'EOF'
+if [ "${LIMUSIC_LOCAL_APPIMAGE:-0}" != 1 ] && ! grep -q 'gnutls-fallback' "$HOOK"; then
+  cat >> "$HOOK" <<'EOF'
 
 # Limusic: the gnutls stack is deliberately off the library path (defect 6). Ubuntu's gnutls
 # hardcodes /etc/ssl/certs/ca-certificates.crt as its trust store, so on a host that keeps its CA
@@ -413,6 +439,7 @@ fi
 unset -f _has
 unset _d
 EOF
+fi
 
 # 2b. Point GStreamer at the bundled plugins. Same shape as GIO_MODULE_DIR above and for the same
 #     reason: GST_PLUGIN_SYSTEM_PATH_1_0 *replaces* the path compiled into libgstreamer, so the

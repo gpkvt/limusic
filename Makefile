@@ -8,6 +8,8 @@ all: install
 # Optional: CARGO_TARGET_DIR=/path/to/cached/target
 export APPIMAGE_DEST
 export CARGO_TARGET_DIR
+# Optional PR_NUMBER overrides automatic fork merge detection for a new build.
+export PR_NUMBER
 
 install:
 	python3 scripts/local-appimage.py --install
@@ -32,4 +34,4 @@ update:
 	bash scripts/update-and-replace.sh --update
 
 help:
-	@printf '%s\n' 'make          Build, repair and atomically replace the installed AppImage' 'make restart  Reuse a current build or rebuild, stop, replace and relaunch' 'make appimage Build and repair only' 'make bundle  Retry packaging and installation without recompiling' 'make bundle-restart  Package the existing binary, replace and restart' 'make repair   Repack existing AppDir, replace and restart (no build)' 'make update   Fast-forward the fork, build if needed, replace and restart' 'APPIMAGE_DEST=... overrides the running AppImage path' 'CARGO_TARGET_DIR=... reuses an existing Cargo build cache'
+	@printf '%s\n' 'make          Build, repair and atomically replace the installed AppImage' 'make restart  Reuse a current build or rebuild, stop, replace and relaunch' 'make appimage Build and repair only' 'make bundle  Retry packaging and installation without recompiling' 'make bundle-restart  Package the existing binary, replace and restart' 'make repair   Repack existing AppDir, replace and restart (no build)' 'make update   Fast-forward the fork, build if needed, replace and restart' 'APPIMAGE_DEST=... overrides the running AppImage path' 'CARGO_TARGET_DIR=... reuses an existing Cargo build cache' 'PR_NUMBER=... overrides the fork PR version suffix for new builds'

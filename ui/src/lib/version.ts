@@ -22,3 +22,7 @@ export function isNewer(a: string, b: string): boolean {
 	// ponytail: numeric collation, not semver's full identifier rules; right for rc.N / beta.N
 	return sa.localeCompare(sb, 'en', { numeric: true }) > 0;
 }
+
+/** Locally built fork versions retain valid semver internally, but show the PR number as #N. */
+export const isForkBuild = (v: string) => /-pr\.[1-9][0-9]*$/.test(v);
+export const displayVersion = (v: string) => v.replace(/-pr\.([1-9][0-9]*)$/, '-pr#$1');

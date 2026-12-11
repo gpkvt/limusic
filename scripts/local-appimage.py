@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import signal
 import select
@@ -147,6 +148,77 @@ def build_fingerprint(env, cli_version):
     return digest.hexdigest()
 
 
+def fork_build_version(base, env):
+    """Use the latest fork merge on the first-parent history, not the upstream PRs."""
+    explicit = env.get("PR_NUMBER")
+    if explicit:
+        if not re.fullmatch(r"[1-9][0-9]*", explicit):
+            raise RuntimeError("PR_NUMBER must be a positive integer")
+        return f"{base}-pr.{explicit}"
+    subjects = subprocess.check_output(
+        ["git", "log", "--first-parent", "--format=%s"], cwd=ROOT, env=env, text=True
+    )
+    for subject in subjects.splitlines():
+        match = re.match(r"Merge pull request #([1-9][0-9]*) from gpkvt/", subject)
+        if match:
+            return f"{base}-pr.{match.group(1)}"
+    return base
+
+
+def valid_recorded_version(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", value)
+
+
+def existing_bundle_version(bundle, base, repair_only):
+    """Never label an old binary with the latest checkout's PR number."""
+    if repair_only:
+        marker = bundle / "limusic.AppDir" / ".limusic-build-version"
+        try:
+            recorded = marker.read_text().strip()
+            if valid_recorded_version(recorded):
+                return recorded
+        except OSError:
+            pass
+        desktop = bundle / "limusic.AppDir/usr/share/applications/limusic.desktop"
+        try:
+            for line in desktop.read_text().splitlines():
+                if line.startswith("X-AppImage-Version="):
+                    recorded = line.partition("=")[2].strip()
+                    if valid_recorded_version(recorded):
+                        return recorded
+        except OSError:
+            pass
+    else:
+        binary = bundle.parents[1] / "limusic-app"
+        try:
+            record = json.loads(binary.with_name("limusic-app.build-version.json").read_text())
+            if valid_recorded_version(record.get("version")) and record.get("sha256") == digest_file(binary):
+                return record["version"]
+        except (OSError, ValueError, AttributeError):
+            pass
+    print(f"No verified version metadata for existing build; using base version {base}.", flush=True)
+    return base
+
+
+def record_bundle_version(bundle, version):
+    appdir = bundle / "limusic.AppDir"
+    marker = appdir / ".limusic-build-version"
+    if marker.is_symlink() or (marker.exists() and not marker.is_file()):
+        raise RuntimeError(f"Unsafe AppDir version marker: {marker}")
+    marker.write_text(version + "\n")
+    marker.chmod(0o644)
+    binary = bundle.parents[1] / "limusic-app"
+    if binary.is_file():
+        record = binary.with_name("limusic-app.build-version.json")
+        fd, temporary = tempfile.mkstemp(prefix=".limusic-version-", dir=record.parent)
+        try:
+            with os.fdopen(fd, "w") as stream:
+                json.dump({"version": version, "sha256": digest_file(binary)}, stream)
+            os.replace(temporary, record)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
+
 def cached_image(artifact, stamp, fingerprint):
     try:
         validate_image(artifact)
@@ -253,7 +325,7 @@ def main():
         env.pop("CARGO_TARGET_DIR", None)
     if env.get("CARGO_TARGET_DIR"):
         env["CARGO_TARGET_DIR"] = str(Path(env["CARGO_TARGET_DIR"]).expanduser().resolve())
-    env.update(NO_STRIP="true", APPIMAGE_EXTRACT_AND_RUN="1")
+    env.update(NO_STRIP="true", APPIMAGE_EXTRACT_AND_RUN="1", LIMUSIC_LOCAL_APPIMAGE="1")
     env.pop("TAURI_SIGNING_PRIVATE_KEY", None)
     env.pop("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", None)
     if args.repair_only:
@@ -267,7 +339,13 @@ def main():
         target_dir = Path(metadata["target_directory"])
     bundle = target_dir / "release/bundle/appimage"
     config = json.loads((ROOT / "src-tauri/tauri.conf.json").read_text())
-    artifact = bundle / f'{config["productName"]}_{config["version"]}_amd64.AppImage'
+    base_version = config["version"]
+    if args.repair_only or args.bundle_only:
+        app_version = existing_bundle_version(bundle, base_version, args.repair_only)
+    else:
+        app_version = fork_build_version(base_version, env)
+    print(f"AppImage version: {app_version}", flush=True)
+    artifact = bundle / f'{config["productName"]}_{app_version}_amd64.AppImage'
     if artifact.resolve() in images or (target is not None and artifact.resolve() == target):
         raise RuntimeError("Build output is also the installed/running AppImage; use another CARGO_TARGET_DIR")
     if artifact.is_symlink():
@@ -311,16 +389,20 @@ def main():
             # Remove only this version's stale output so a missing bundle cannot be mistaken for success.
             artifact.unlink(missing_ok=True)
             override = json.dumps({
+                "version": app_version,
                 "build": {"beforeBuildCommand": ""},
                 "bundle": {"createUpdaterArtifacts": False},
             })
             # Tauri hides linuxdeploy stderr in its default mode. Always show the underlying diagnostics.
             action = "bundle" if args.bundle_only else "build"
+            if not args.bundle_only:
+                (bundle.parents[1] / "limusic-app.build-version.json").unlink(missing_ok=True)
             packaged = run_packaging(cli, action, override, env)
             if packaged:
                 validate_image(artifact)
             elif not (bundle / "limusic.AppDir").is_dir():
                 raise RuntimeError("Packaging failed before producing an AppDir; cannot repair")
+            record_bundle_version(bundle, app_version)
             # Give the repair script the exact output path, including when appimagetool
             # rejected permissions and did not produce an AppImage at all.
             run("bash", str(ROOT / "scripts/fix-appdir-tls.sh"), str(bundle), str(artifact), env=env)

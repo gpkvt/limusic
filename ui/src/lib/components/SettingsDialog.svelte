@@ -60,6 +60,7 @@
 		recheckForUpdates
 	} from '$lib/updater.svelte';
 	import { getVersion } from '@tauri-apps/api/app';
+	import { displayVersion } from '$lib/version';
 	import { t, tEn, setLocale, currentLocale, LOCALES, type TranslationKey } from '$lib/i18n.svelte';
 	import { SETTINGS, indexSettings, type SettingEntry, type SettingsTab } from '$lib/settings-search';
 	import { match } from '$lib/localsearch';
@@ -903,7 +904,7 @@
 					{/each}
 				</div>
 				{#if version}
-					<span class="mt-auto px-3 pb-1 text-[11px] text-muted-foreground">v{version}</span>
+					<span class="mt-auto px-3 pb-1 text-[11px] text-muted-foreground">v{displayVersion(version)}</span>
 				{/if}
 			</nav>
 
@@ -1375,7 +1376,7 @@
 									<span
 										class="rounded-full bg-primary/12 px-2 py-0.5 text-[11px] font-semibold text-primary"
 									>
-										v{version}
+										v{displayVersion(version)}
 									</span>
 								{/if}
 							</div>
@@ -1460,7 +1461,7 @@
 							<div data-settings-card class={CARD}>
 								{@render row({
 									title: t('settings.about.changelog'),
-									desc: t('settings.about.version').replace('{version}', version),
+									desc: t('settings.about.version').replace('{version}', displayVersion(version)),
 									below: changelog
 								})}
 							</div>
