@@ -55,7 +55,7 @@ pub struct MediaServer {
     #[serde(skip)]
     directory: Service,
     #[serde(skip)]
-    recovered: std::sync::Arc<tokio::sync::Mutex<Option<(Instant, BTreeMap<String, Vec<MediaEntry>>)>>>,
+    recovered: std::sync::Arc<tokio::sync::Mutex<Option<(Instant, BTreeMap<String, Vec<MediaEntry>>, BTreeMap<String, bool>)>>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -669,7 +669,7 @@ impl MediaServer {
     pub async fn browse_library(&self, folder: &str, offset: u32, count: u32) -> Result<MediaPage> {
         ensure!(count <= 100, "invalid Browse request count");
         if folder == RECOVERED_ROOT || folder.starts_with(RECOVERED_PREFIX) {
-            return self.browse_recovered(folder, offset, count).await;
+            return self.browse_recovered(folder, offset, count, true).await;
         }
         ensure!(!folder.is_empty() && folder.len() <= 4096, "invalid folder ID");
         let xml = soap(
@@ -692,7 +692,7 @@ impl MediaServer {
     /// expressions. A generic container search is restricted to direct children
     /// so nested album/artist folders cannot be mistaken for playlists.
     pub async fn search_playlists(&self, folder: &str, offset: u32, generic: bool) -> Result<MediaPage> {
-        if folder == RECOVERED_ROOT { return self.browse_recovered(folder, offset, 25).await; }
+        if folder == RECOVERED_ROOT { return self.browse_recovered(folder, offset, 25, true).await; }
         ensure!(!folder.is_empty() && folder.len() <= 4096, "invalid folder ID");
         let criteria = if generic {
             r#"upnp:class derivedfrom "object.container""#
@@ -756,7 +756,14 @@ impl MediaServer {
         }
         // Some servers do not implement BrowseMetadata. Child artwork is still useful.
         let mut samples = Vec::new();
-        if let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(3), self.browse(folder, 0)).await {
+        let browse_samples = async {
+            if folder.starts_with(RECOVERED_PREFIX) {
+                self.browse_recovered(folder, 0, 32, false).await
+            } else {
+                self.browse(folder, 0).await
+            }
+        };
+        if let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(3), browse_samples).await {
             for entry in page.entries.into_iter().filter(|e| !e.folder) {
                 if let Some(art) = &entry.artwork {
                     if candidates.len() < 4 && !candidates.contains(art) { candidates.push(art.clone()); }
@@ -922,9 +929,13 @@ impl MediaServer {
         }
     }
 
-    async fn browse_recovered(&self, folder: &str, offset: u32, count: u32) -> Result<MediaPage> {
+    pub async fn recovered_original_available(&self, folder: &str) -> Option<bool> {
+        self.recovered.lock().await.as_ref()?.2.get(folder).copied()
+    }
+
+    async fn browse_recovered(&self, folder: &str, offset: u32, count: u32, resolve_original: bool) -> Result<MediaPage> {
         let mut cache = self.recovered.lock().await;
-        if cache.as_ref().is_none_or(|(time, _)| time.elapsed() >= Duration::from_secs(300)) {
+        if cache.as_ref().is_none_or(|(time, _, _)| time.elapsed() >= Duration::from_secs(1800)) {
             let mut groups: BTreeMap<String, Vec<MediaEntry>> = BTreeMap::new();
             let mut seen = HashSet::new();
             let mut cursor = 0u32;
@@ -960,9 +971,9 @@ impl MediaServer {
                     path(a).cmp(&path(b))
                 });
             }
-            *cache = Some((Instant::now(), groups));
+            *cache = Some((Instant::now(), groups, BTreeMap::new()));
         }
-        let groups = &cache.as_ref().context("Missing recovery index")?.1;
+        let (_, groups, resolved) = cache.as_mut().context("Missing recovery index")?;
         let entries = if folder == RECOVERED_ROOT {
             groups.keys().filter_map(|id| {
                 let path: Vec<String> = serde_json::from_str(id.strip_prefix(RECOVERED_PREFIX)?).ok()?;
@@ -972,9 +983,147 @@ impl MediaServer {
                     album: None, duration: None, artwork: None, audio: None })
             }).collect()
         } else {
+            if resolve_original && !resolved.contains_key(folder) {
+                let tracks = groups.get(folder).context("Recovered directory is no longer available")?;
+                let original = self.original_m3u(tracks).await?;
+                let found = original.is_some();
+                if let Some(original) = original {
+                    groups.insert(folder.to_owned(), original);
+                }
+                resolved.insert(folder.to_owned(), found);
+            }
             groups.get(folder).context("Recovered directory is no longer available")?.clone()
         };
         Ok(recovered_page(entries, offset, count))
+    }
+}
+
+
+fn fritz_audio_url(template: &Url, profile: &str, path: &[String]) -> Option<Url> {
+    let mut parts = template.path_segments()?;
+    if parts.next()? != "AUDIO" || !parts.next()?.starts_with("DLNA-") {
+        return None;
+    }
+    let mut url = template.clone();
+    url.set_query(None);
+    url.path_segments_mut().ok()?.clear().extend(["AUDIO", profile]).extend(path);
+    Some(url)
+}
+
+// Only relative filenames within the discovered directory are accepted. Never
+// turn arbitrary URLs, absolute paths or parent traversal into HTTP requests.
+fn m3u_filenames(text: &str) -> Result<Vec<(String, Option<String>)>> {
+    let mut entries = Vec::new();
+    let mut title = None;
+    for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        if line.is_empty() { continue; }
+        if let Some(info) = line.strip_prefix("#EXTINF:") {
+            title = info.split_once(',').map(|(_, title)| title.trim().to_owned());
+            continue;
+        }
+        if line.starts_with('#') { continue; }
+        let name = line.strip_prefix("./").unwrap_or(line);
+        ensure!(!name.is_empty() && !name.contains(['/', '\\', ':', '\0']) &&
+            name != "." && name != "..", "Unsupported non-local M3U entry");
+        ensure!(entries.len() < 10000, "M3U exceeds track limit");
+        entries.push((name.to_owned(), title.take()));
+    }
+    ensure!(!entries.is_empty(), "Empty M3U");
+    Ok(entries)
+}
+
+impl MediaServer {
+    async fn recovery_get(&self, url: &Url, audio: bool) -> Result<Option<Vec<u8>>> {
+        validate_url(url, self.address)?;
+        let client = client()?;
+        for attempt in 0..3 {
+            let mut request = client.get(url.clone());
+            if audio { request = request.header(reqwest::header::RANGE, "bytes=0-4095"); }
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) if attempt == 2 => return Err(error.into()),
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+            };
+            if response.status() == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
+            ensure!(response.status().is_success(), "Media HTTP status {}", response.status());
+            let mime = response.headers().get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+            if audio {
+                ensure!(mime.starts_with("audio/") && !mime.contains("mpegurl"), "Not an audio resource");
+            } else {
+                ensure!(mime.contains("mpegurl") || mime == "application/octet-stream", "Not an M3U resource");
+            }
+            let limit = if audio { 4096 } else { 4 * 1024 * 1024 };
+            let mut response = response;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if audio {
+                    bytes.extend_from_slice(&chunk[..chunk.len().min(limit - bytes.len())]);
+                    if bytes.len() == limit { break; }
+                } else {
+                    ensure!(chunk.len() <= limit - bytes.len(), "M3U exceeds size limit");
+                    bytes.extend_from_slice(&chunk);
+                }
+            }
+            ensure!(!bytes.is_empty(), "Empty media resource");
+            return Ok(Some(bytes));
+        }
+        unreachable!()
+    }
+
+    async fn original_m3u(&self, tracks: &[MediaEntry]) -> Result<Option<Vec<MediaEntry>>> {
+        let Some(template) = tracks.first().and_then(|e| e.audio.as_ref()).map(|a| &a.uri) else { return Ok(None); };
+        let Some(mut directory) = media_path(template, false) else { return Ok(None); };
+        directory.pop();
+        let Some(name) = directory.last().cloned() else { return Ok(None); };
+        let mut original = None;
+        for extension in ["m3u", "m3u8"] {
+            let mut path = directory.clone();
+            path.push(format!("{name}.{extension}"));
+            let Some(url) = fritz_audio_url(template, "DLNA-1-0", &path) else { return Ok(None); };
+            if let Some(bytes) = self.recovery_get(&url, false).await? {
+                original = Some(bytes);
+                break;
+            }
+        }
+        let Some(bytes) = original else { return Ok(None); };
+        let entries = m3u_filenames(std::str::from_utf8(&bytes).context("M3U is not UTF-8")?)?;
+        let mut by_name: BTreeMap<String, MediaEntry> = tracks.iter().filter_map(|entry| {
+            let name = media_path(&entry.audio.as_ref()?.uri, false)?.pop()?;
+            Some((name, entry.clone()))
+        }).collect();
+        let mut recovered = Vec::with_capacity(entries.len());
+        for (name, title) in entries {
+            if let Some(entry) = by_name.get(&name) {
+                recovered.push(entry.clone());
+                continue;
+            }
+            // Only the MP3 and M4A profiles observed on this server family
+            // are synthesized. Validate the resource before exposing it.
+            let (profile, mime) = if name.to_ascii_lowercase().ends_with(".mp3") {
+                ("DLNA-1-0", "audio/mpeg")
+            } else if name.to_ascii_lowercase().ends_with(".m4a") {
+                ("DLNA-3-0", "audio/mp4")
+            } else {
+                anyhow::bail!("Unsupported unindexed M3U track: {name}");
+            };
+            let mut path = directory.clone();
+            path.push(name.clone());
+            let url = fritz_audio_url(template, profile, &path).context("Invalid audio path")?;
+            ensure!(self.recovery_get(&url, true).await?.is_some(), "Missing M3U track: {name}");
+            let entry = MediaEntry {
+                id: url.to_string(), title: title.filter(|v| !v.is_empty()).unwrap_or_else(|| name.clone()),
+                folder: false, class: "object.item.audioItem.musicTrack".into(),
+                artist: String::new(), album: None, duration: None, artwork: None,
+                audio: Some(DirectAudio { uri: url, protocol: format!("http-get:*:{mime}:*"), duration: None }),
+            };
+            by_name.insert(name, entry.clone());
+            recovered.push(entry);
+        }
+        Ok(Some(recovered))
     }
 }
 
@@ -1260,6 +1409,19 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn original_m3u_preserves_order_duplicates_and_rejects_external_paths() {
+        let parsed = m3u_filenames("\u{feff}#EXTM3U\n#EXTINF:12,Song B\n./B.mp3\nA.mp3\nB.mp3\n").unwrap();
+        assert_eq!(parsed.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), vec!["B.mp3", "A.mp3", "B.mp3"]);
+        assert_eq!(parsed[0].1.as_deref(), Some("Song B"));
+        for bad in ["../other.mp3", "https://example.com/song.mp3", "/etc/passwd", "a\\b.mp3"] {
+            assert!(m3u_filenames(bad).is_err());
+        }
+        let template = Url::parse("http://192.168.42.1:49200/AUDIO/DLNA-1-0/USB/Band/a.mp3").unwrap();
+        let url = fritz_audio_url(&template, "DLNA-1-0", &["USB".into(), "HÖMMA!".into(), "a #?.mp3".into()]).unwrap();
+        assert_eq!(media_path(&url, false).unwrap(), vec!["USB", "HÖMMA!", "a #?.mp3"]);
+    }
 
     #[test]
     fn recovered_folder_keys_separate_directories_and_page_results() {
