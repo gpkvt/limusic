@@ -540,6 +540,7 @@ impl AppState {
         server_id: &str,
         folder: &str,
         offset: u32,
+        requested_count: Option<u32>,
     ) -> Result<MediaPage, String> {
         let server = self
             .dlna
@@ -550,7 +551,8 @@ impl AppState {
             .find(|s| s.udn == server_id)
             .cloned()
             .ok_or("Media server is no longer available. Refresh devices.")?;
-        server.browse(folder, offset).await.map_err(|error| error.to_string())
+        server.browse_library(folder, offset, requested_count.unwrap_or(32))
+            .await.map_err(|error| error.to_string())
     }
 
     pub(super) fn native_active(&self) -> bool {

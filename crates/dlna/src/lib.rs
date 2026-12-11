@@ -657,6 +657,14 @@ fn document_field(doc: &Document<'_>, field: &str) -> Option<String> {
 
 impl MediaServer {
     pub async fn browse(&self, folder: &str, offset: u32) -> Result<MediaPage> {
+        self.browse_library(folder, offset, 32).await
+    }
+
+    /// Read-only library browsing can ask for larger pages or for all remaining
+    /// entries (RequestedCount=0). Keep the same bounded SOAP response parser.
+    /// Native playlist resolution still uses browse() with its strict checks.
+    pub async fn browse_library(&self, folder: &str, offset: u32, count: u32) -> Result<MediaPage> {
+        ensure!(count <= 100, "invalid Browse request count");
         ensure!(!folder.is_empty() && folder.len() <= 4096, "invalid folder ID");
         let xml = soap(
             &self.directory,
@@ -666,7 +674,7 @@ impl MediaServer {
                 ("BrowseFlag", "BrowseDirectChildren"),
                 ("Filter", "*"),
                 ("StartingIndex", &offset.to_string()),
-                ("RequestedCount", "32"),
+                ("RequestedCount", &count.to_string()),
                 ("SortCriteria", ""),
             ],
         )
