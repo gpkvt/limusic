@@ -68,6 +68,48 @@ struct NativeQueueRemote {
     duration: f64,
     shuffle: bool,
     unavailable: bool,
+    listen: NativeListenClock,
+}
+
+/// One observed native play. Never credit an initial position, a seek, a pause,
+/// or an interval during which the speaker was unreachable.
+#[derive(Clone, Default)]
+struct NativeListenClock {
+    index: Option<usize>,
+    last: Option<(f64, std::time::Instant)>,
+    heard: f64,
+    announced: bool,
+}
+
+impl NativeListenClock {
+    fn observe(&mut self, index: usize, playing: bool, pos: Option<f64>,
+               now: std::time::Instant) -> bool {
+        if self.index != Some(index) {
+            *self = Self { index: Some(index), ..Self::default() };
+        }
+        if !playing {
+            self.last = None;
+            return false;
+        }
+        let announce = !self.announced;
+        self.announced = true;
+        let pos = pos.filter(|p| p.is_finite() && *p >= 0.0);
+        if let (Some(pos), Some((last, at))) = (pos, self.last) {
+            let elapsed = now.saturating_duration_since(at).as_secs_f64();
+            let step = pos - last;
+            // RelTime is commonly rounded to seconds. Permit rounding, but
+            // cap credit by elapsed time and reject long gaps/large jumps.
+            if elapsed <= 8.0 && step > 0.0 && step <= elapsed + 1.0 {
+                self.heard += step.min(elapsed);
+            }
+        }
+        self.last = pos.map(|p| (p, now));
+        announce
+    }
+
+    fn interrupt(&mut self) {
+        self.last = None;
+    }
 }
 
 impl NativeQueueRemote {
@@ -586,23 +628,38 @@ impl AppState {
         Ok(None)
     }
 
+    async fn cache_track_artwork(&self, server: &MediaServer, url: Option<&String>) {
+        if let Some(url) = url {
+            let key = artwork_key("image", server, url);
+            let _ = self.cache_dlna_artwork(server, url, &key).await;
+        }
+    }
+
+    async fn cache_track_artworks(&self, server: &MediaServer, urls: &[String]) {
+        for batch in urls.chunks(4) {
+            tokio::join!(
+                self.cache_track_artwork(server, batch.first()),
+                self.cache_track_artwork(server, batch.get(1)),
+                self.cache_track_artwork(server, batch.get(2)),
+                self.cache_track_artwork(server, batch.get(3)),
+            );
+        }
+    }
+
     pub(crate) async fn native_playlist_page(&self, id: &str) -> Result<innertube::PlaylistPage, String> {
         let (server_id, folder, title) = playlist_parts(id)?;
         let server = self.native_server(&server_id).await?;
         let playlist = server.native_playlist(&folder).await.map_err(|e| e.to_string())?;
         let dir = crate::local::covers_dir(&self.app);
         // Best effort: missing or slow images must not block opening a playlist indefinitely.
-        use futures_util::{stream, StreamExt};
-        let urls: Vec<_> = playlist.entries().iter().filter_map(|entry| entry.artwork.clone())
-            .filter({ let mut seen = std::collections::HashSet::new(); move |url| seen.insert(url.clone()) }).collect();
-        let artwork = stream::iter(urls).for_each_concurrent(4, |url| {
-            let server = &server;
-            async move {
-                let key = artwork_key("image", server, &url);
-                let _ = self.cache_dlna_artwork(server, &url, &key).await;
-            }
-        });
-        // One overall deadline for both track and container covers, even when cards are busy.
+        let mut seen = std::collections::HashSet::new();
+        let urls: Vec<String> = playlist.entries().iter()
+            .filter_map(|entry| entry.artwork.clone())
+            .filter(|url| seen.insert(url.clone()))
+            .collect();
+        // Fixed-size batches avoid the higher-ranked borrowed async closure in
+        // for_each_concurrent that prevented the Tauri command future from being Send.
+        let artwork = self.cache_track_artworks(&server, &urls);
         let _ = tokio::time::timeout(Duration::from_secs(6), async {
             tokio::join!(artwork, self.dlna_playlist_cover(id))
         }).await;
@@ -670,7 +727,9 @@ impl AppState {
         self.generation.compare_exchange(requested_gen, gen, Ordering::SeqCst, Ordering::SeqCst)
             .map_err(|_| "Playback changed while opening the playlist.")?;
         self.dlna.native_generation.store(u64::MAX, Ordering::SeqCst);
-        self.dlna.native_queue.lock().await.take();
+        if let Some(old) = self.dlna.native_queue.lock().await.take() {
+            self.lastfm.end_native(old.generation);
+        }
         let result = session.stop_owned().await;
         self.dlna_play_state(false);
         result.map_err(|e| e.to_string())?;
@@ -695,7 +754,7 @@ impl AppState {
         let queue = NativeQueueRemote {
             renderer, uri, generation: gen, source_id: id.into(), source_name: title,
             items, index: start, playing: true, position: 0.0, duration: 0.0, shuffle,
-            unavailable: false,
+            unavailable: false, listen: NativeListenClock::default(),
         };
         self.dlna.native_position.store(0, Ordering::Relaxed);
         *self.dlna.native_queue.lock().await = Some(queue.clone());
@@ -732,11 +791,19 @@ impl AppState {
             Ok::<_, anyhow::Error>((position, volume))
         }).await;
         let old_index = queue.index;
+        let mut observation = None;
         match sample {
             Ok(Ok(((state, track, position, duration), volume))) => {
-                if track > 0 && track <= queue.items.len() { queue.index = track - 1; }
-                queue.position = position.as_deref().and_then(seconds).unwrap_or(0.0);
-                queue.duration = duration.as_deref().and_then(seconds).unwrap_or(0.0);
+                let position = position.as_deref().and_then(seconds);
+                if track > 0 && track <= queue.items.len() {
+                    queue.index = track - 1;
+                    observation = Some(position);
+                }
+                queue.position = position.unwrap_or(0.0);
+                queue.duration = duration.as_deref().and_then(seconds).filter(|d| *d > 0.0)
+                    .unwrap_or_else(|| queue.items.get(queue.index)
+                        .map(|item| parse_duration_ms(item.duration.as_deref()) as f64 / 1000.0)
+                        .unwrap_or(0.0));
                 queue.playing = state == "PLAYING";
                 queue.unavailable = false;
                 if let Some(volume) = volume {
@@ -751,8 +818,26 @@ impl AppState {
                 queue.playing = false;
             }
         }
+        let mut slot = self.dlna.native_queue.lock().await;
         if self.generation.load(Ordering::SeqCst) != queue.generation { return; }
-        *self.dlna.native_queue.lock().await = Some(queue.clone());
+        if let Some(position) = observation {
+            if queue.listen.index.is_some() && queue.listen.index != Some(queue.index) {
+                self.lastfm.end_native(queue.generation);
+            }
+            let announce = queue.listen.observe(queue.index, queue.playing, position, std::time::Instant::now());
+            if announce {
+                if let Some(item) = queue.items.get(queue.index) {
+                    self.lastfm.set_native_track(queue.generation, queue.index, item, queue.duration);
+                }
+            }
+            if queue.playing && position.is_some() {
+                self.lastfm.native_progress(queue.generation, queue.index, queue.listen.heard, queue.duration);
+            }
+        } else {
+            queue.listen.interrupt();
+        }
+        *slot = Some(queue.clone());
+        drop(slot);
         self.publish_native(&queue, old_index != queue.index);
     }
 
@@ -782,6 +867,13 @@ impl AppState {
         let (state, track, position, _) = r.native_queue_position(uri).await.map_err(|e| e.to_string())?;
         if !self.native_active() { return Err("Playback superseded".into()); }
         if track == 0 || track > queue.items.len() { return Err("Speaker did not report a valid queue position".into()); }
+        // A transport request can move the clock even if the SOAP response is lost.
+        if action != "volume" {
+            if let Some(current) = self.dlna.native_queue.lock().await.as_mut()
+                .filter(|q| q.generation == queue.generation && q.uri == queue.uri) {
+                current.listen.interrupt();
+            }
+        }
         let result = match action {
             "previous" if position.as_deref().and_then(seconds).unwrap_or(0.0) > PREV_REWIND_SECS => r.seek(0).await,
             "previous" if track > 1 => r.native_queue_seek_track(track - 1).await,
@@ -956,7 +1048,9 @@ impl AppState {
         let position = f64::from_bits(self.latest_position.load(Ordering::Relaxed));
         let was_playing = !was_native && (loading || self.is_playing.load(Ordering::Relaxed));
         self.dlna.native_generation.store(u64::MAX, Ordering::SeqCst);
-        self.dlna.native_queue.lock().await.take();
+        if let Some(old) = self.dlna.native_queue.lock().await.take() {
+            self.lastfm.end_native(old.generation);
+        }
         let mut session = self.dlna.session.lock().await;
         if let Err(error) = session.stop_owned().await {
             self.dlna_play_state(false);
@@ -1016,6 +1110,15 @@ impl AppState {
         let mut session = self.dlna.session.lock().await;
         if self.generation.load(Ordering::SeqCst) != gen {
             return false;
+        }
+        // An ordinary desktop/relay play supersedes the native observer.
+        {
+            let mut slot = self.dlna.native_queue.lock().await;
+            if slot.as_ref().is_some_and(|q| q.generation != gen) {
+                if let Some(old) = slot.take() {
+                    self.lastfm.end_native(old.generation);
+                }
+            }
         }
         let result = session.stop_owned().await;
         self.dlna_play_state(false);
@@ -1785,6 +1888,9 @@ impl AppState {
 
     pub(crate) async fn dlna_shutdown(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(old) = self.dlna.native_queue.lock().await.take() {
+            self.lastfm.end_native(old.generation);
+        }
         self.dlna.prepared.lock().await.take();
         let mut session = self.dlna.session.lock().await;
         let _ = session.stop_owned().await;
@@ -1794,6 +1900,32 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_listen_clock_counts_only_observed_playback() {
+        let mut clock = NativeListenClock::default();
+        let start = std::time::Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        assert!(clock.observe(0, true, Some(120.0), at(0)));
+        assert_eq!(clock.heard, 0.0);
+        assert!(!clock.observe(0, true, Some(121.0), at(1)));
+        assert_eq!(clock.heard, 1.0);
+        clock.observe(0, true, Some(180.0), at(2)); // seek forward
+        clock.observe(0, false, Some(180.0), at(3)); // pause
+        clock.observe(0, true, Some(180.0), at(10)); // resume
+        clock.observe(0, true, Some(181.0), at(11));
+        assert_eq!(clock.heard, 2.0);
+        clock.interrupt(); // unavailable or explicit seek
+        clock.observe(0, true, Some(240.0), at(12));
+        clock.observe(0, true, Some(250.0), at(22)); // long observation gap
+        assert_eq!(clock.heard, 2.0);
+        assert!(clock.observe(1, true, Some(0.0), at(23))); // different queue entry
+        assert_eq!(clock.heard, 0.0);
+        assert!(!clock.observe(2, false, Some(0.0), at(24))); // paused track change
+        assert!(clock.observe(2, true, Some(0.0), at(25)));
+        assert!(clock.observe(0, true, None, at(26))); // replay
+        assert_eq!(clock.heard, 0.0);
+    }
 
     #[test]
     fn automatic_retry_is_claimed_at_most_once_per_generation() {

@@ -94,6 +94,9 @@ Native queues are read-only after handoff: editing, autoplay, repeat and
 in-place shuffle are not supported. Selecting another output detaches the
 remote view without stopping the native queue. The desktop queue is preserved.
 The view is session-local and does not reconnect after an application restart.
+Native playback is scrobbled to connected Last.fm and ListenBrainz accounts
+while Limusic can observe the speaker, using the existing scrobbling settings
+and confirmed listening time. See [Scrobbling](scrobbling.md).
 The UI shows server title, artist, album, duration and advertised artwork.
 Playlist cards lazily resolve their container image or a track image from the
 first page. Track artwork is cached when the playlist is opened, with a bounded

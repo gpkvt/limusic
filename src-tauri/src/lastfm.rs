@@ -296,6 +296,9 @@ impl Edit {
 
 enum Msg {
     Track(Box<Track>),
+    NativeTrack { generation: u64, index: usize, track: Box<Track>, duration: f64 },
+    NativeProgress { generation: u64, index: usize, heard: f64, duration: f64 },
+    NativeEnd(u64),
     /// The playing track's album, learned after it started. Unlike `Track`, keeps the clock.
     /// Keyed by video id: nothing serializes a stale `start_current`'s `Track` against the
     /// current one, so an album for a track that is no longer playing has to be dropped.
@@ -354,6 +357,20 @@ pub struct LastfmHandle {
 impl LastfmHandle {
     pub fn set_track(&self, item: &SongItem) {
         let _ = self.tx.send(Msg::Track(Box::new(Track::from(item))));
+    }
+
+    pub(crate) fn set_native_track(&self, generation: u64, index: usize, item: &SongItem, duration: f64) {
+        let _ = self.tx.send(Msg::NativeTrack {
+            generation, index, track: Box::new(Track::from(item)), duration,
+        });
+    }
+
+    pub(crate) fn native_progress(&self, generation: u64, index: usize, heard: f64, duration: f64) {
+        let _ = self.tx.send(Msg::NativeProgress { generation, index, heard, duration });
+    }
+
+    pub(crate) fn end_native(&self, generation: u64) {
+        let _ = self.tx.send(Msg::NativeEnd(generation));
     }
 
     /// A search or home card starts playing with no album name; the radio fetched behind it
@@ -427,6 +444,7 @@ struct Scrobbler {
     started_at: u64,
     duration: f64,
     scrobbled: bool,
+    native: Option<(u64, usize)>,
 }
 
 impl Scrobbler {
@@ -446,12 +464,14 @@ impl Scrobbler {
             started_at: 0,
             duration: 0.0,
             scrobbled: false,
+            native: None,
         }
     }
 
     async fn apply(&mut self, msg: Msg) {
         match msg {
             Msg::Track(t) => {
+                self.native = None;
                 // The Song/Video switch (#442) is the same listen of the same song, carried on
                 // from the same place: keep its clock, or it scrobbles twice.
                 let switched = self
@@ -467,6 +487,38 @@ impl Scrobbler {
                 self.scrobbled = false;
                 self.now_playing().await;
             }
+            Msg::NativeTrack { generation, index, track, duration } => {
+                let key = (generation, index);
+                if self.native == Some(key) {
+                    return;
+                }
+                self.native = Some(key);
+                self.track = Some(*track);
+                self.started_at = now_secs();
+                self.duration = duration;
+                self.scrobbled = false;
+                self.now_playing().await;
+            }
+            Msg::NativeProgress { generation, index, heard, duration } => {
+                if self.native != Some((generation, index)) {
+                    return;
+                }
+                if duration > 0.0 {
+                    self.duration = duration;
+                }
+                if !self.scrobbled && crosses_threshold(heard, self.duration, &self.cfg) {
+                    self.scrobbled = true;
+                    self.scrobble().await;
+                }
+            }
+            Msg::NativeEnd(generation) => {
+                if self.native.is_some_and(|(active, _)| active == generation) {
+                    self.native = None;
+                    self.track = None;
+                    self.duration = 0.0;
+                    self.scrobbled = false;
+                }
+            }
             Msg::Album { video_id, album } => {
                 let Some(t) = self.track.as_mut().filter(|t| t.video_id == video_id) else {
                     return;
@@ -476,9 +528,11 @@ impl Scrobbler {
                 // clock fields stay untouched so the scrobble still times from the real start.
                 self.now_playing().await;
             }
-            Msg::Duration(secs) => self.duration = secs,
+            Msg::Duration(secs) => {
+                if self.native.is_none() { self.duration = secs; }
+            }
             Msg::Position(pos) => {
-                if !self.scrobbled && crosses_threshold(pos, self.duration, &self.cfg) {
+                if self.native.is_none() && !self.scrobbled && crosses_threshold(pos, self.duration, &self.cfg) {
                     self.scrobbled = true; // latch even on failure — never re-fire per tick
                     self.scrobble().await;
                 }
