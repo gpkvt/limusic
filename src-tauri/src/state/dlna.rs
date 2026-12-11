@@ -526,14 +526,14 @@ impl AppState {
         let renderer = self.mixer_renderer(udn).await?;
         if slot.as_ref().is_none_or(|m| !m.matches(&renderer)) {
             *slot = Some(
-                limusic_dlna::libratone_volume::Mixer::new(&renderer)
-                    .map_err(|e| e.to_string())?,
+                limusic_dlna::libratone_volume::Mixer::new(&renderer).map_err(|e| e.to_string())?,
             );
         }
         let mixer = slot.as_mut().expect("mixer initialized");
         mixer.validate_group(&renderer).await.map_err(|e| e.to_string())?;
         if let Some(address) = add {
-            mixer.add(address.parse::<Ipv4Addr>().map_err(|_| "Enter a LAN IPv4 address")?)
+            mixer
+                .add(address.parse::<Ipv4Addr>().map_err(|_| "Enter a LAN IPv4 address")?)
                 .await
                 .map_err(|e| e.to_string())?;
         }
