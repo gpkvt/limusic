@@ -21,6 +21,7 @@
 	let total = $state<number | null>(null);
 	let seenPages = new Set<string>();
 	let triedFull = false;
+	let pageSize = 100;
 	let browseNote = $state('');
 	let diagnostics = $state<string[]>([]);
 	let busy = $state(false);
@@ -98,7 +99,15 @@
 		try {
 			for (let batch = 0; batch < 32 && next !== null; batch++) {
 				const offset: number = next;
-				const page = await requestPage(device, folder, offset, 100);
+				let page: api.DlnaMediaPage;
+				try {
+					page = await requestPage(device, folder, offset, pageSize);
+				} catch (e) {
+					if (pageSize === 32) throw e;
+					// A larger request can exceed the server or SOAP size limit.
+					pageSize = 32;
+					page = await requestPage(device, folder, offset, pageSize);
+				}
 				const progress = advanceBrowse(offset, page, total, seenPages);
 				// Folder IDs are stable; avoid duplicated playlist cards if adjacent pages overlap.
 				const known = new Set(entries.filter(e => e.folder).map(e => e.id));
@@ -126,7 +135,7 @@
 		if (busy) return;
 		server = device; path = parts; entries = []; next = 0; total = null; scanned = 0; query = '';
 		seenPages = new Set<string>();
-		triedFull = false; browseNote = ''; diagnostics = [];
+		triedFull = false; pageSize = 100; browseNote = ''; diagnostics = [];
 		await loadMore();
 	}
 	async function discover() {
