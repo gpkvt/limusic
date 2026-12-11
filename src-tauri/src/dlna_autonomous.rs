@@ -1,5 +1,5 @@
 //! Linux-only independent playback worker. No database, account, UI or upstream URLs.
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use limusic_dlna::{Mp3Relay, Renderer};
 use serde::{Deserialize, Serialize};
 use std::{
