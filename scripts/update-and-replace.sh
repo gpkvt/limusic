@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Update this checkout of gpkvt/limusic and replace its installed desktop AppImage.
+# Recover a failed AppImage packaging step and replace the installed desktop AppImage.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 usage() {
-  printf '%s\n' 'Usage: scripts/update-and-replace.sh [--bundle-only]' \
-    'Default: fast-forward master, build if needed, install and restart.' \
-    '--bundle-only: skip git update and reuse the already compiled binary, then restart.'
+  printf '%s\n' 'Usage: scripts/update-and-replace.sh [--repair-only|--bundle-only|--update]' \
+    'Default / --repair-only: fix and repack the existing AppDir, install and restart. No build or git update.' \
+    '--bundle-only: redeploy the already compiled binary and restart; no compilation.' \
+    '--update: fast-forward master, build if needed, install and restart.'
 }
 
 case "${1:-}" in
@@ -18,8 +19,12 @@ case "${1:-}" in
     usage
     exit 0
     ;;
-  "")
-    [ "$#" -eq 0 ] || { usage >&2; exit 2; }
+  ""|--repair-only)
+    [ "$#" -le 1 ] || { usage >&2; exit 2; }
+    exec python3 scripts/local-appimage.py --repair-only --install --restart
+    ;;
+  --update)
+    [ "$#" -eq 1 ] || { usage >&2; exit 2; }
     ;;
   *)
     usage >&2

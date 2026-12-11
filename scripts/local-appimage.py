@@ -233,8 +233,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--install", action="store_true")
     parser.add_argument("--restart", action="store_true", help="Reuse a verified build if current, then stop and relaunch the desktop")
-    parser.add_argument("--bundle-only", action="store_true",
-                        help="Package an existing release binary without rebuilding")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--bundle-only", action="store_true",
+                      help="Package an existing release binary without rebuilding")
+    mode.add_argument("--repair-only", action="store_true",
+                      help="Fix and repack the existing AppDir; do not run any build tools")
     args = parser.parse_args()
     if args.restart and not args.install:
         parser.error("--restart requires --install")
@@ -253,10 +256,16 @@ def main():
     env.update(NO_STRIP="true", APPIMAGE_EXTRACT_AND_RUN="1")
     env.pop("TAURI_SIGNING_PRIVATE_KEY", None)
     env.pop("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", None)
-    metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=ROOT, env=env
-    ))
-    bundle = Path(metadata["target_directory"]) / "release/bundle/appimage"
+    if args.repair_only:
+        # The failed packaging step already left a complete AppDir. No Cargo,
+        # Tauri, Node, or Git commands are needed to recover it.
+        target_dir = Path(env.get("CARGO_TARGET_DIR", str(ROOT / "target")))
+    else:
+        metadata = json.loads(subprocess.check_output(
+            ["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=ROOT, env=env
+        ))
+        target_dir = Path(metadata["target_directory"])
+    bundle = target_dir / "release/bundle/appimage"
     config = json.loads((ROOT / "src-tauri/tauri.conf.json").read_text())
     artifact = bundle / f'{config["productName"]}_{config["version"]}_amd64.AppImage'
     if artifact.resolve() in images or (target is not None and artifact.resolve() == target):
@@ -266,48 +275,61 @@ def main():
     if target is not None and target.exists() and not stat.S_ISREG(target.stat().st_mode):
         raise RuntimeError(f"Not a regular installation file: {target}")
 
-    cli = ["tauri"] if shutil.which("tauri") else ["cargo", "tauri"]
-    version = subprocess.check_output([*cli, "--version"], cwd=ROOT, env=env, text=True).strip()
-    print(f"Using {version}", flush=True)
-    if not version.endswith(" 2.11.5"):
-        print("Note: upstream Linux release CI pins Tauri CLI 2.11.5; other versions may package differently.", flush=True)
-    stamp = artifact.with_name(artifact.name + ".build.json")
-    fingerprint = None if args.bundle_only else build_fingerprint(env, version)
-    if args.restart and not args.bundle_only and cached_image(artifact, stamp, fingerprint):
-        print(f"Reusing verified AppImage: {artifact}", flush=True)
-    else:
-        if args.bundle_only:
-            stamp.unlink(missing_ok=True)
-            binary = bundle.parents[1] / "limusic-app"
-            if not binary.is_file() or not os.access(binary, os.X_OK):
-                raise RuntimeError(f"No compiled release binary at {binary}; run make first")
-            print(f"Packaging existing binary: {binary} (source changes will not be compiled)", flush=True)
-        else:
-            stamp.unlink(missing_ok=True)
-            run("pnpm", "install", "--frozen-lockfile", cwd=ROOT / "ui", env=env)
-            run("pnpm", "build", cwd=ROOT / "ui", env=env)
-        # Remove only this version's stale output so a missing bundle cannot be mistaken for success.
-        artifact.unlink(missing_ok=True)
-        override = json.dumps({
-            "build": {"beforeBuildCommand": ""},
-            "bundle": {"createUpdaterArtifacts": False},
-        })
-        # Tauri hides linuxdeploy stderr in its default mode. Always show the underlying diagnostics.
-        action = "bundle" if args.bundle_only else "build"
-        packaged = run_packaging(cli, action, override, env)
-        if packaged:
-            validate_image(artifact)
-        elif not (bundle / "limusic.AppDir").is_dir():
-            raise RuntimeError("Packaging failed before producing an AppDir; cannot repair")
-        # Give the repair script the exact output path, including when appimagetool
-        # rejected permissions and did not produce an AppImage at all.
+    if args.repair_only:
+        appdir = bundle / "limusic.AppDir"
+        if appdir.is_symlink() or not appdir.is_dir():
+            raise RuntimeError(f"No existing AppDir at {appdir}; set CARGO_TARGET_DIR to the failed build's target directory")
+        if not (appdir / "usr/bin/limusic-app").is_file() or not (appdir / "AppRun").is_file() or not (appdir / "usr/share/applications/limusic.desktop").is_file():
+            raise RuntimeError(f"Existing AppDir is incomplete: {appdir}; no rebuild attempted")
+        # Do not mark an arbitrary previously deployed AppDir as matching current source.
+        artifact.with_name(artifact.name + ".build.json").unlink(missing_ok=True)
+        print(f"Repairing and repacking existing AppDir: {appdir} (no rebuild)", flush=True)
         run("bash", str(ROOT / "scripts/fix-appdir-tls.sh"), str(bundle), str(artifact), env=env)
         validate_image(artifact)
-        print(f"Built: {artifact}", flush=True)
-        if not args.bundle_only and build_fingerprint(env, version) == fingerprint:
-            record_image(artifact, stamp, fingerprint)
-        elif not args.bundle_only:
-            print("Build inputs changed during compilation; not marking this artifact reusable.", flush=True)
+        print(f"Recovered: {artifact}", flush=True)
+    else:
+        cli = ["tauri"] if shutil.which("tauri") else ["cargo", "tauri"]
+        version = subprocess.check_output([*cli, "--version"], cwd=ROOT, env=env, text=True).strip()
+        print(f"Using {version}", flush=True)
+        if not version.endswith(" 2.11.5"):
+            print("Note: upstream Linux release CI pins Tauri CLI 2.11.5; other versions may package differently.", flush=True)
+        stamp = artifact.with_name(artifact.name + ".build.json")
+        fingerprint = None if args.bundle_only else build_fingerprint(env, version)
+        if args.restart and not args.bundle_only and cached_image(artifact, stamp, fingerprint):
+            print(f"Reusing verified AppImage: {artifact}", flush=True)
+        else:
+            if args.bundle_only:
+                stamp.unlink(missing_ok=True)
+                binary = bundle.parents[1] / "limusic-app"
+                if not binary.is_file() or not os.access(binary, os.X_OK):
+                    raise RuntimeError(f"No compiled release binary at {binary}; run make first")
+                print(f"Packaging existing binary: {binary} (source changes will not be compiled)", flush=True)
+            else:
+                stamp.unlink(missing_ok=True)
+                run("pnpm", "install", "--frozen-lockfile", cwd=ROOT / "ui", env=env)
+                run("pnpm", "build", cwd=ROOT / "ui", env=env)
+            # Remove only this version's stale output so a missing bundle cannot be mistaken for success.
+            artifact.unlink(missing_ok=True)
+            override = json.dumps({
+                "build": {"beforeBuildCommand": ""},
+                "bundle": {"createUpdaterArtifacts": False},
+            })
+            # Tauri hides linuxdeploy stderr in its default mode. Always show the underlying diagnostics.
+            action = "bundle" if args.bundle_only else "build"
+            packaged = run_packaging(cli, action, override, env)
+            if packaged:
+                validate_image(artifact)
+            elif not (bundle / "limusic.AppDir").is_dir():
+                raise RuntimeError("Packaging failed before producing an AppDir; cannot repair")
+            # Give the repair script the exact output path, including when appimagetool
+            # rejected permissions and did not produce an AppImage at all.
+            run("bash", str(ROOT / "scripts/fix-appdir-tls.sh"), str(bundle), str(artifact), env=env)
+            validate_image(artifact)
+            print(f"Built: {artifact}", flush=True)
+            if not args.bundle_only and build_fingerprint(env, version) == fingerprint:
+                record_image(artifact, stamp, fingerprint)
+            elif not args.bundle_only:
+                print("Build inputs changed during compilation; not marking this artifact reusable.", flush=True)
 
     if target is not None:
         # Recheck at installation time: do not touch an unexpected image after a long build.
