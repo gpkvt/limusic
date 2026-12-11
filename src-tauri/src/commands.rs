@@ -3023,8 +3023,9 @@ pub async fn dlna_browse_server(
     server_id: String,
     folder: String,
     offset: u32,
+    requested_count: Option<u32>,
 ) -> Result<limusic_dlna::MediaPage, String> {
-    state.dlna_browse_server(&server_id, &folder, offset).await
+    state.dlna_browse_server(&server_id, &folder, offset, requested_count).await
 }
 
 #[tauri::command]

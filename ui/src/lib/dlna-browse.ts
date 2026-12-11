@@ -23,3 +23,17 @@ export function advanceBrowse(offset: number, page: BrowsePage, previousTotal: n
   // A nonempty response always warrants another request, including a short page.
   return { scanned, total: reported, next: scanned };
 }
+
+// A full-list response must cover the previously observed prefix of folder IDs.
+// Never replace a partial but useful listing with a smaller or inconsistent one.
+export function fullListingAddsEntries(
+	scanned: number,
+	known: BrowsePage['entries'],
+	page: BrowsePage
+): boolean {
+	if (!Number.isSafeInteger(page.returned) || page.returned <= scanned ||
+		page.returned > 0xffffffff || page.entries.length > page.returned) return false;
+	const folders = new Set(page.entries.filter(e => e.folder).map(e => e.id));
+	return known.every(e => !e.folder || folders.has(e.id)) &&
+		folders.size > new Set(known.filter(e => e.folder).map(e => e.id)).size;
+}

@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import * as api from '$lib/api';
 	import { playback } from '$lib/player.svelte';
-	import { advanceBrowse } from '$lib/dlna-browse';
+	import { advanceBrowse, fullListingAddsEntries } from '$lib/dlna-browse';
 	import { Button } from '$lib/components/ui/button';
 	import TrackFilter from './TrackFilter.svelte';
 	import DlnaPlaylistCard from './DlnaPlaylistCard.svelte';
@@ -20,6 +20,9 @@
 	let scanned = $state(0);
 	let total = $state<number | null>(null);
 	let seenPages = new Set<string>();
+	let triedFull = false;
+	let browseNote = $state('');
+	let diagnostics = $state<string[]>([]);
 	let busy = $state(false);
 	let error = $state('');
 	let query = $state('');
@@ -34,13 +37,68 @@
 	const playlistCards = $derived(visible.filter(e => e.folder && (playlistFolder(e) || current?.playlists)));
 	const folders = $derived(visible.filter(e => e.folder && !playlistFolder(e) && !current?.playlists));
 
+	async function requestPage(device: api.DlnaMediaServer, folder: string, offset: number, count: number) {
+		const prefix = `Start=${offset} Count=${count}`;
+		try {
+			const page = await api.dlnaBrowseServer(device.udn, folder, offset, count);
+			const folderCount = page.entries.filter(e => e.folder).length;
+			diagnostics = [...diagnostics, `${prefix}: returned=${page.returned}, total=${page.total}, folders=${folderCount}, supported tracks=${page.entries.length - folderCount}, filtered=${page.returned - page.entries.length}`].slice(-64);
+			return page;
+		} catch (e) {
+			diagnostics = [...diagnostics, `${prefix}: request failed`].slice(-64);
+			throw e;
+		}
+	}
+
+	async function fullListing(device: api.DlnaMediaServer, folder: string) {
+		triedFull = true;
+		try {
+			// Count=0 asks for all entries, not zero entries. Some servers handle
+			// this differently from paginated Browse.
+			const page = await requestPage(device, folder, 0, 0);
+			if (!fullListingAddsEntries(scanned, entries, page)) {
+				browseNote = `Full-list request returned ${page.returned} entries (${page.entries.filter(e => e.folder).length} folders); no additional verified folders found.`;
+				return;
+			}
+			const signatures = new Set<string>();
+			const progress = advanceBrowse(0, page, null, signatures);
+			const known = new Set<string>();
+			entries = page.entries.filter(e => {
+				if (!e.folder) return true;
+				if (known.has(e.id)) return false;
+				known.add(e.id);
+				return true;
+			});
+			seenPages = signatures;
+			scanned = progress.scanned;
+			total = progress.total;
+			next = progress.next;
+			error = '';
+			browseNote = `Recovered ${known.size} folders using a full-list request.`;
+		} catch (e) {
+			browseNote = `Full-list request failed; existing results kept. ${String(e)}`;
+		}
+	}
+
+	async function tryFullListing() {
+		if (busy || !server || !current) return;
+		const device = server;
+		const folder = current.id;
+		busy = true;
+		try { await fullListing(device, folder); }
+		finally { busy = false; }
+		if (next !== null && !error) await loadMore();
+	}
+
 	async function loadMore() {
 		if (busy || !server || !current || next === null) return;
+		const device = server;
+		const folder = current.id;
 		busy = true; error = '';
 		try {
 			for (let batch = 0; batch < 32 && next !== null; batch++) {
 				const offset: number = next;
-				const page = await api.dlnaBrowseServer(server.udn, current.id, offset);
+				const page = await requestPage(device, folder, offset, 100);
 				const progress = advanceBrowse(offset, page, total, seenPages);
 				// Folder IDs are stable; avoid duplicated playlist cards if adjacent pages overlap.
 				const known = new Set(entries.filter(e => e.folder).map(e => e.id));
@@ -55,12 +113,20 @@
 				next = progress.next;
 			}
 		} catch (e) { error = String(e); }
-		finally { busy = false; }
+		finally {
+			// Do not accept the familiar 25-folder cutoff without trying the
+			// alternate request. This is a read-only probe, once per folder.
+			if (!triedFull && entries.filter(e => e.folder).length === 25 && (next === null || error)) {
+				await fullListing(device, folder);
+			}
+			busy = false;
+		}
 	}
 	async function openFolder(device: api.DlnaMediaServer, parts: Folder[]) {
 		if (busy) return;
 		server = device; path = parts; entries = []; next = 0; total = null; scanned = 0; query = '';
 		seenPages = new Set<string>();
+		triedFull = false; browseNote = ''; diagnostics = [];
 		await loadMore();
 	}
 	async function discover() {
@@ -100,6 +166,7 @@
 				{#if index < path.length - 1}<span class="text-muted-foreground">/</span>{/if}
 			{/each}
 			<Button variant="outline" size="sm" disabled={busy} onclick={() => server && openFolder(server, path)}>Refresh folder</Button>
+			<Button variant="outline" size="sm" disabled={busy} onclick={tryFullListing}>Request full listing</Button>
 			{#if next !== null}<Button variant="outline" size="sm" disabled={busy} onclick={loadMore}>{error ? 'Retry loading' : 'Load more'}</Button>{/if}
 		</nav>
 		<p class="text-xs text-muted-foreground" aria-live="polite">
@@ -107,6 +174,13 @@
 			{#if total !== null} · {scanned} entries scanned{/if}
 			{#if next !== null} · {busy ? 'Loading more…' : 'More results may be available'}{/if}
 		</p>
+		{#if browseNote}<p class="text-xs text-muted-foreground" aria-live="polite">{browseNote}</p>{/if}
+		{#if diagnostics.length}
+			<details class="text-xs text-muted-foreground">
+				<summary class="cursor-pointer">Browse diagnostics</summary>
+				<pre class="mt-1 whitespace-pre-wrap break-words rounded border p-2">{diagnostics.join('\n')}</pre>
+			</details>
+		{/if}
 		{#if entries.some(e => !e.folder)}
 			<Button variant="secondary" onclick={() => goto('/playlist/' + encodeURIComponent(card(current).id))}>Open {current.title} as playlist</Button>
 		{/if}

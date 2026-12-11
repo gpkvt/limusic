@@ -1,4 +1,4 @@
-import { advanceBrowse } from './dlna-browse.ts';
+import { advanceBrowse, fullListingAddsEntries } from './dlna-browse.ts';
 
 function runChecks(advance: typeof advanceBrowse) {
   const ok = (condition: boolean, name: string) => { if (!condition) throw new Error(`FAIL: ${name}`); };
@@ -31,3 +31,20 @@ function runChecks(advance: typeof advanceBrowse) {
 
 runChecks(advanceBrowse);
 console.log('ok');
+
+// A capped 25-entry page can be replaced by a larger complete request, but
+// never by a short or unrelated response.
+const folders = (count: number, offset = 0) =>
+	Array.from({ length: count }, (_, i) => ({ id: String(offset + i), folder: true }));
+const known = folders(25);
+if (!fullListingAddsEntries(25, known, { returned: 63, total: 25, entries: folders(63) }))
+	throw new Error('Full-list fallback did not recover capped playlists');
+for (const page of [
+	{ returned: 25, total: 25, entries: known },
+	{ returned: 63, total: 63, entries: folders(63, 25) },
+	{ returned: 63, total: 63, entries: known },
+	{ returned: 26, total: 63, entries: folders(63) }
+]) {
+	if (fullListingAddsEntries(25, known, page))
+		throw new Error('Full-list fallback accepted an inconsistent or unchanged response');
+}
