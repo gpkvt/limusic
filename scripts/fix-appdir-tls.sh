@@ -362,7 +362,34 @@ fi
 #    header. Appended rather than edited in place: AppRun *sources* the hook, so the last assignment
 #    wins, and appending can't be broken by linuxdeploy reshaping the lines above it.
 HOOK="$APPDIR/apprun-hooks/linuxdeploy-plugin-gtk.sh"
-[ -f "$HOOK" ] || { echo "no GTK apprun hook at $HOOK — did linuxdeploy's plugin layout change?"; exit 1; }
+if [ "${LIMUSIC_LOCAL_APPIMAGE:-0}" = 1 ] && [ ! -f "$HOOK" ]; then
+  echo "==> No GTK hook from linuxdeploy; using a local launcher hook"
+  HOOK="$APPDIR/limusic-local-env.sh"
+  if [ ! -e "$HOOK" ]; then
+    (set -o noclobber; printf '%s\n' '# Local Limusic environment, sourced by AppRun.' > "$HOOK")
+  fi
+  [ -f "$HOOK" ] && [ ! -L "$HOOK" ] || { echo "unsafe local hook: $HOOK"; exit 1; }
+  original="$APPDIR/AppRun.limusic-original"
+  if [ ! -e "$original" ] && [ ! -L "$original" ]; then
+    [ -x "$APPDIR/AppRun" ] || { echo "missing executable AppRun"; exit 1; }
+    cp -a "$APPDIR/AppRun" "$original"
+  fi
+  [ -x "$original" ] || { echo "missing original AppRun: $original"; exit 1; }
+  # Stage the wrapper separately, then replace AppRun without following symlinks.
+  wrapper="$(mktemp "$APPDIR/.limusic-apprun.XXXXXX")"
+  cat > "$wrapper" <<'LOCAL_APPRUN'
+#!/bin/sh
+# Limusic local launcher: keep linuxdeploy's original startup behavior.
+APPDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)" || exit 1
+export APPDIR
+. "$APPDIR/limusic-local-env.sh" || exit 1
+exec "$APPDIR/AppRun.limusic-original" "$@"
+LOCAL_APPRUN
+  chmod 0755 "$wrapper"
+  mv -fT "$wrapper" "$APPDIR/AppRun"
+else
+  [ -f "$HOOK" ] || { echo "no GTK apprun hook at $HOOK — did linuxdeploy's plugin layout change?"; exit 1; }
+fi
 echo "==> Overriding GIO_EXTRA_MODULES with the bundled module dirs…"
 # The sentinel is the newest thing this block writes, not the first: grepping for the comment would
 # make the script decide it had already run over an AppDir fixed by an older copy of itself, and
@@ -488,17 +515,57 @@ fi
 echo "==> Normalizing AppDir read/execute permissions…"
 find -P "$APPDIR" -type d -exec chmod a+rx {} +
 find -P "$APPDIR" -type f -links 1 -exec chmod a+rX {} +
-# 3. Repack with the packer Tauri already downloaded for the original bundle.
-# Globbed, not hardcoded: the exact filename is Tauri's business and CI runs a different CLI version.
-PACKER="$(ls "$HOME"/.cache/tauri/linuxdeploy-plugin-appimage*.AppImage 2>/dev/null | head -1 || true)"
-[ -n "$PACKER" ] && [ -x "$PACKER" ] || {
-  echo "no linuxdeploy appimage plugin in $HOME/.cache/tauri — did \`tauri build --bundles appimage\` run?"; exit 1; }
+# 3. Repack using the tools already cached by Tauri. Some versions ship the
+# appimagetool inside linuxdeploy rather than a separate output plugin.
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
+PACKER=""
+for candidate in "$CACHE"/linuxdeploy-plugin-appimage*.AppImage \
+                 "$CACHE"/linuxdeploy-plugin-appimage-x86_64/*.AppImage; do
+  if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+    PACKER="$candidate"
+    break
+  fi
+done
+
 echo "==> Repacking $(basename "$APPIMAGE")…"
-rm -f "$APPIMAGE"
-# NO_STRIP: linuxdeploy ships an ancient `strip` that chokes on modern ELF sections (DT_RELR).
-# APPIMAGE_EXTRACT_AND_RUN: the packer is itself an AppImage and CI runners have no FUSE.
-ARCH=x86_64 NO_STRIP=true OUTPUT="$APPIMAGE" LDAI_OUTPUT="$APPIMAGE" APPIMAGE_EXTRACT_AND_RUN=1 \
-  "$PACKER" --appdir "$APPDIR"
+# Build into a temporary directory on the same filesystem so a failed pack does
+# not remove an existing usable build artifact. Keep the output basename intact.
+PACK_STAGE="$(mktemp -d "$(dirname "$APPIMAGE")/.limusic-pack.XXXXXX")"
+trap 'rm -rf -- "$PACK_STAGE"' EXIT
+PACK_OUTPUT="$PACK_STAGE/$(basename "$APPIMAGE")"
+if [ -n "$PACKER" ]; then
+  ARCH=x86_64 NO_STRIP=true OUTPUT="$PACK_OUTPUT" LDAI_OUTPUT="$PACK_OUTPUT" APPIMAGE_EXTRACT_AND_RUN=1 \
+    "$PACKER" --appdir "$APPDIR"
+elif [ "${LIMUSIC_LOCAL_APPIMAGE:-0}" = 1 ]; then
+  if command -v appimagetool >/dev/null 2>&1; then
+    ARCH=x86_64 appimagetool "$APPDIR" "$PACK_OUTPUT"
+  else
+    DEPLOY=""
+    for candidate in "$CACHE"/linuxdeploy-x86_64.AppImage "$CACHE"/linuxdeploy-*-x86_64/linuxdeploy-*-x86_64.AppImage; do
+      if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+        DEPLOY="$candidate"
+        break
+      fi
+    done
+    [ -n "$DEPLOY" ] || { echo "no cached linuxdeploy or appimagetool; cannot repack existing AppDir"; exit 1; }
+    echo "==> Extracting the cached linuxdeploy packer (no redeployment)"
+    mkdir "$PACK_STAGE/tools"
+    (cd "$PACK_STAGE/tools" && "$DEPLOY" --appimage-extract >/dev/null)
+    TOOL_ROOT="$PACK_STAGE/tools/squashfs-root"
+    TOOL="$(find "$TOOL_ROOT" -name appimagetool -type f -executable -print -quit)"
+    [ -n "$TOOL" ] || { echo "no executable appimagetool in cached linuxdeploy"; exit 1; }
+    TOOL_PREFIX="$(dirname "$(dirname "$TOOL")")"
+    PATH="$(dirname "$TOOL"):$TOOL_ROOT/usr/bin:$PATH" \
+      LD_LIBRARY_PATH="$TOOL_PREFIX/lib:$TOOL_PREFIX/lib64:$TOOL_ROOT/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+      ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" "$APPDIR" "$PACK_OUTPUT"
+  fi
+else
+  echo "no linuxdeploy appimage plugin in $CACHE — did the release build run?"
+  exit 1
+fi
+[ -s "$PACK_OUTPUT" ] || { echo "packer produced no $PACK_OUTPUT"; exit 1; }
+chmod +x "$PACK_OUTPUT"
+mv -fT "$PACK_OUTPUT" "$APPIMAGE"
 [ -f "$APPIMAGE" ] || { echo "packer produced no $APPIMAGE"; exit 1; }
 chmod +x "$APPIMAGE"
 
