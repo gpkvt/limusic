@@ -149,3 +149,5 @@ no full playlist audio download or external artwork lookup is performed.
 Handoff does not fetch artwork or change the native queue payload. The same device picker is available
 in the DLNA library and network playlist header, with the selected speaker
 shared with the normal player. Seek and skip support depends on the renderer.
+
+For servers exposing cover images as separate ContentDirectory image items, Limusic also searches for same-server `cover.jpg`/`folder.jpg` (including supported PNG and WebP variants), matching decoded resource directory paths. This optional index is bounded and cached for five minutes; advertised artwork takes precedence and embedded artwork remains a fallback. FRITZ!Box media URL profile prefixes are recognized without hardcoding the server address or storage name. Playlist labels omit redundant M3U/PLS extensions and appended folder labels; object IDs and server-reported track order are unchanged. Missing or incorrectly resolved server playlists cannot be reconstructed from artwork discovery.

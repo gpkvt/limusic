@@ -706,6 +706,28 @@ impl MediaServer {
         parse_playlist_search(&xml, self.address, offset, &self.directory.control, folder, generic)
     }
 
+
+    /// Index independently advertised cover images. Bounded and optional: servers
+    /// without Search keep the existing metadata/embedded artwork fallback.
+    pub async fn indexed_artwork(&self) -> Result<ArtworkIndex> {
+        let mut index = ArtworkIndex::default();
+        let mut offset = 0u32;
+        for _ in 0..64 {
+            let xml = soap(&self.directory, "Search", &[
+                ("ContainerID", "0"),
+                ("SearchCriteria", r#"upnp:class derivedfrom "object.item.imageItem""#),
+                ("Filter", "*"), ("StartingIndex", &offset.to_string()),
+                ("RequestedCount", "32"), ("SortCriteria", ""),
+            ]).await?;
+            let (returned, total) = index.add_page(&xml, self.address)?;
+            let next = offset.checked_add(returned).context("invalid image count")?;
+            if next >= total { return Ok(index); }
+            ensure!(next > offset, "Image search did not advance");
+            offset = next;
+        }
+        Ok(index)
+    }
+
     /// Prefer the container's own image, then artwork on a track from its first page.
     /// Also return a few validated track entries for a bounded embedded-art fallback.
     pub async fn folder_artwork(&self, folder: &str) -> Result<(Vec<String>, Vec<MediaEntry>)> {
@@ -784,6 +806,99 @@ impl MediaServer {
         let ext = artwork_extension(&bytes).context("Unsupported artwork format")?;
         Ok((bytes, ext))
     }
+}
+
+
+/// A directory-keyed index of server-advertised raster resources. Match complete
+/// path components, not titles or basenames; never manufacture HTTP URLs.
+#[derive(Default)]
+pub struct ArtworkIndex {
+    covers: BTreeMap<Vec<String>, (u8, String)>,
+}
+
+fn decode_path_component(value: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    let mut input = value.as_bytes().iter().copied();
+    while let Some(b) = input.next() {
+        if b == b'%' {
+            let hi = (input.next()? as char).to_digit(16)?;
+            let lo = (input.next()? as char).to_digit(16)?;
+            bytes.push((hi * 16 + lo) as u8);
+        } else { bytes.push(b); }
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    if decoded.contains('/') || decoded.contains('\\') || decoded == "." || decoded == ".." {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn media_path(url: &Url, image: bool) -> Option<Vec<String>> {
+    let mut parts = url.path_segments()?;
+    let kind = parts.next()?;
+    // The FRITZ media HTTP service wraps the original storage path in a
+    // media-kind/profile prefix. For other servers use their literal path.
+    if (image && kind == "IMAGE") || (!image && kind == "AUDIO") {
+        let profile = parts.next()?;
+        if profile.starts_with("DLNA-") {
+            return parts.map(decode_path_component).collect();
+        }
+    }
+    url.path_segments()?.map(decode_path_component).collect()
+}
+
+impl ArtworkIndex {
+    fn add_page(&mut self, xml: &str, source: Ipv4Addr) -> Result<(u32, u32)> {
+        let doc = Document::parse(xml)?;
+        let returned = document_field(&doc, "NumberReturned").context("missing image count")?.parse()?;
+        let total = document_field(&doc, "TotalMatches").context("missing image total")?.parse()?;
+        let result = document_field(&doc, "Result").context("missing image result")?;
+        if result.is_empty() { return Ok((returned, total)); }
+        let didl = Document::parse(&result)?;
+        for node in didl.root_element().children().filter(|n| n.is_element()) {
+            if !value(node, "class").starts_with("object.item.imageItem") { continue; }
+            for res in node.children().filter(|n| n.is_element() && n.tag_name().name() == "res") {
+                if !res.attribute("protocolInfo").is_some_and(|p| p.starts_with("http-get:") &&
+                    matches!(p.split(':').nth(2), Some("image/jpeg" | "image/png" | "image/webp"))) { continue; }
+                let Some(url) = res.text().and_then(|v| Url::parse(v.trim()).ok()) else { continue; };
+                if validate_url(&url, source).is_err() { continue; }
+                let Some(mut path) = media_path(&url, true) else { continue; };
+                let Some(name) = path.pop() else { continue; };
+                let rank = match name.to_ascii_lowercase().as_str() {
+                    "cover.jpg" | "cover.jpeg" | "cover.png" | "cover.webp" => 0,
+                    "folder.jpg" | "folder.jpeg" | "folder.png" | "folder.webp" => 1,
+                    _ => continue,
+                };
+                if path.is_empty() || url.path().starts_with("/SCALEIMAGE/") { continue; }
+                if self.covers.get(&path).is_none_or(|(old, _)| rank < *old) {
+                    self.covers.insert(path, (rank, url.to_string()));
+                }
+            }
+        }
+        Ok((returned, total))
+    }
+
+    pub fn cover(&self, entry: &MediaEntry) -> Option<String> {
+        let mut path = media_path(&entry.audio.as_ref()?.uri, false)?;
+        path.pop()?;
+        self.covers.get(&path).map(|(_, url)| url.clone())
+    }
+}
+
+fn playlist_title(title: String, class: &str) -> String {
+    if !class.to_ascii_lowercase().starts_with("object.container.playlistcontainer") {
+        return title;
+    }
+    let lower = title.to_ascii_lowercase();
+    for ext in [".m3u8", ".m3u", ".pls"] {
+        if lower.ends_with(ext) {
+            return title[..title.len() - ext.len()].to_owned();
+        }
+        if let Some(pos) = lower.rfind(&format!("{ext} (")) {
+            if pos > 0 { return title[..pos].to_owned(); }
+        }
+    }
+    title
 }
 
 fn artwork_extension(bytes: &[u8]) -> Option<&'static str> {
@@ -876,7 +991,7 @@ fn parse_media_page_at(xml: &str, source: Ipv4Addr, offset: u32, base: Option<&U
                     artwork_url(n.text()?.trim(), source, base)
                 });
                 entries.push(MediaEntry {
-                    id: id.to_owned(), title, folder, class: value(node, "class"),
+                    id: id.to_owned(), title: playlist_title(title, &value(node, "class")), folder, class: value(node, "class"),
                     artist, album: (!album.is_empty()).then_some(album), duration, artwork, audio,
                 });
             }
@@ -1052,6 +1167,35 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+
+
+    #[test]
+    fn indexed_artwork_matches_decoded_directory_not_track_title() {
+        let ip = Ipv4Addr::new(192, 168, 42, 1);
+        let didl = r#"<DIDL-Lite>
+          <item id="image"><class>object.item.imageItem.photo</class><res protocolInfo="http-get:*:image/jpeg:*">http://192.168.42.1:49200/IMAGE/DLNA-16-0/USB/Band/H%c3%96MMA!/cover.jpg</res></item>
+          <item id="foreign"><class>object.item.imageItem.photo</class><res protocolInfo="http-get:*:image/jpeg:*">http://192.168.42.2/IMAGE/DLNA-16-0/USB/Other/cover.jpg</res></item>
+        </DIDL-Lite>"#;
+        let xml = format!("<SearchResponse><Result>{}</Result><NumberReturned>2</NumberReturned><TotalMatches>2</TotalMatches></SearchResponse>", escape(didl));
+        let mut index = ArtworkIndex::default();
+        assert_eq!(index.add_page(&xml, ip).unwrap(), (2, 2));
+        let track = |path: &str| {
+            let didl = format!(r#"<DIDL-Lite><item id="a"><title>Same title</title><class>object.item.audioItem.musicTrack</class><res protocolInfo="http-get:*:audio/mpeg:*">http://192.168.42.1:49200/AUDIO/DLNA-1-0/{path}/song.mp3</res></item></DIDL-Lite>"#);
+            let xml = format!("<BrowseResponse><Result>{}</Result><NumberReturned>1</NumberReturned><TotalMatches>1</TotalMatches></BrowseResponse>", escape(&didl));
+            parse_media_page(&xml, ip, 0).unwrap().entries.remove(0)
+        };
+        assert!(index.cover(&track("USB/Band/H%C3%96MMA!")).is_some());
+        assert!(index.cover(&track("USB/Other")).is_none());
+        assert!(index.cover(&track("USB/Band/Other")).is_none());
+    }
+
+    #[test]
+    fn playlist_title_keeps_album_parentheses_and_ignores_non_playlists() {
+        let class = "object.container.playlistContainer";
+        assert_eq!(playlist_title("Lungs (International Version).m3u (Lungs (International Version))".into(), class), "Lungs (International Version)");
+        assert_eq!(playlist_title("Mix.m3u (Truncated folder".into(), class), "Mix");
+        assert_eq!(playlist_title("Mix.m3u".into(), "object.container.storageFolder"), "Mix.m3u");
+    }
     #[test]
     fn search_filters_to_playlists_or_direct_children_without_changing_server_counts() {
         let didl = r#"<DIDL-Lite>
