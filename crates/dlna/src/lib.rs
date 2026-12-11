@@ -55,7 +55,11 @@ pub struct MediaServer {
     #[serde(skip)]
     directory: Service,
     #[serde(skip)]
-    recovered: std::sync::Arc<tokio::sync::Mutex<Option<(Instant, BTreeMap<String, Vec<MediaEntry>>, BTreeMap<String, bool>)>>>,
+    recovered: std::sync::Arc<
+        tokio::sync::Mutex<
+            Option<(Instant, BTreeMap<String, Vec<MediaEntry>>, BTreeMap<String, bool>)>,
+        >,
+    >,
 }
 
 #[derive(Debug, Serialize)]
@@ -203,7 +207,13 @@ fn parse_devices(xml: &str, url: &Url, source: Ipv4Addr) -> Result<Discovery> {
         }
         if versioned_type(&kind, "device", "MediaServer") {
             if let Some(directory) = service(device, &base, source, "ContentDirectory") {
-                found.servers.push(MediaServer { udn, name, address: source, directory, recovered: Default::default() });
+                found.servers.push(MediaServer {
+                    udn,
+                    name,
+                    address: source,
+                    directory,
+                    recovered: Default::default(),
+                });
             }
         } else if versioned_type(&kind, "device", "MediaRenderer") {
             let Some(transport) = service(device, &base, source, "AVTransport") else {
@@ -601,7 +611,9 @@ async fn soap(service: &Service, action: &str, arguments: &[(&str, &str)]) -> Re
     }
     let encoding = if service.kind == "urn:schemas-tencent-com:service:QPlay:1" {
         r#" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/""#
-    } else { "" };
+    } else {
+        ""
+    };
     let body = format!(
         r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"{encoding}><s:Body><u:{action} xmlns:u="{}">{fields}</u:{action}></s:Body></s:Envelope>"#,
         service.kind
@@ -691,8 +703,15 @@ impl MediaServer {
     /// Optional ContentDirectory Search: use fixed criteria, not user-supplied
     /// expressions. A generic container search is restricted to direct children
     /// so nested album/artist folders cannot be mistaken for playlists.
-    pub async fn search_playlists(&self, folder: &str, offset: u32, generic: bool) -> Result<MediaPage> {
-        if folder == RECOVERED_ROOT { return self.browse_recovered(folder, offset, 25, true).await; }
+    pub async fn search_playlists(
+        &self,
+        folder: &str,
+        offset: u32,
+        generic: bool,
+    ) -> Result<MediaPage> {
+        if folder == RECOVERED_ROOT {
+            return self.browse_recovered(folder, offset, 25, true).await;
+        }
         ensure!(!folder.is_empty() && folder.len() <= 4096, "invalid folder ID");
         let criteria = if generic {
             r#"upnp:class derivedfrom "object.container""#
@@ -700,7 +719,9 @@ impl MediaServer {
             r#"upnp:class derivedfrom "object.container.playlistContainer""#
         };
         let xml = soap(
-            &self.directory, "Search", &[
+            &self.directory,
+            "Search",
+            &[
                 ("ContainerID", folder),
                 ("SearchCriteria", criteria),
                 ("Filter", "*"),
@@ -708,10 +729,10 @@ impl MediaServer {
                 ("RequestedCount", "25"),
                 ("SortCriteria", ""),
             ],
-        ).await?;
+        )
+        .await?;
         parse_playlist_search(&xml, self.address, offset, &self.directory.control, folder, generic)
     }
-
 
     /// Index independently advertised cover images. Bounded and optional: servers
     /// without Search keep the existing metadata/embedded artwork fallback.
@@ -719,15 +740,24 @@ impl MediaServer {
         let mut index = ArtworkIndex::default();
         let mut offset = 0u32;
         for _ in 0..64 {
-            let xml = soap(&self.directory, "Search", &[
-                ("ContainerID", "0"),
-                ("SearchCriteria", r#"upnp:class derivedfrom "object.item.imageItem""#),
-                ("Filter", "*"), ("StartingIndex", &offset.to_string()),
-                ("RequestedCount", "32"), ("SortCriteria", ""),
-            ]).await?;
+            let xml = soap(
+                &self.directory,
+                "Search",
+                &[
+                    ("ContainerID", "0"),
+                    ("SearchCriteria", r#"upnp:class derivedfrom "object.item.imageItem""#),
+                    ("Filter", "*"),
+                    ("StartingIndex", &offset.to_string()),
+                    ("RequestedCount", "32"),
+                    ("SortCriteria", ""),
+                ],
+            )
+            .await?;
             let (returned, total) = index.add_page(&xml, self.address)?;
             let next = offset.checked_add(returned).context("invalid image count")?;
-            if next >= total { return Ok(index); }
+            if next >= total {
+                return Ok(index);
+            }
             ensure!(next > offset, "Image search did not advance");
             offset = next;
         }
@@ -740,19 +770,36 @@ impl MediaServer {
         ensure!(!folder.is_empty() && folder.len() <= 4096, "invalid folder ID");
         let mut candidates = Vec::new();
         if !folder.starts_with(RECOVERED_PREFIX) {
-        if let Ok(Ok(xml)) = tokio::time::timeout(Duration::from_secs(3), soap(
-            &self.directory, "Browse", &[
-                ("ObjectID", folder), ("BrowseFlag", "BrowseMetadata"), ("Filter", "*"),
-                ("StartingIndex", "0"), ("RequestedCount", "0"), ("SortCriteria", ""),
-            ],
-        )).await {
-            if let Ok(page) = parse_media_page_at(&xml, self.address, 0, Some(&self.directory.control)) {
-                if let Some(art) = page.entries.into_iter()
-                    .find(|e| e.folder && e.id == folder).and_then(|e| e.artwork) {
-                    candidates.push(art);
+            if let Ok(Ok(xml)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                soap(
+                    &self.directory,
+                    "Browse",
+                    &[
+                        ("ObjectID", folder),
+                        ("BrowseFlag", "BrowseMetadata"),
+                        ("Filter", "*"),
+                        ("StartingIndex", "0"),
+                        ("RequestedCount", "0"),
+                        ("SortCriteria", ""),
+                    ],
+                ),
+            )
+            .await
+            {
+                if let Ok(page) =
+                    parse_media_page_at(&xml, self.address, 0, Some(&self.directory.control))
+                {
+                    if let Some(art) = page
+                        .entries
+                        .into_iter()
+                        .find(|e| e.folder && e.id == folder)
+                        .and_then(|e| e.artwork)
+                    {
+                        candidates.push(art);
+                    }
                 }
             }
-        }
         }
         // Some servers do not implement BrowseMetadata. Child artwork is still useful.
         let mut samples = Vec::new();
@@ -766,10 +813,18 @@ impl MediaServer {
         if let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(3), browse_samples).await {
             for entry in page.entries.into_iter().filter(|e| !e.folder) {
                 if let Some(art) = &entry.artwork {
-                    if candidates.len() < 4 && !candidates.contains(art) { candidates.push(art.clone()); }
+                    if candidates.len() < 4 && !candidates.contains(art) {
+                        candidates.push(art.clone());
+                    }
                 }
-                if samples.len() < 3 && entry.audio.as_ref().is_some_and(|a|
-                    matches!(a.protocol.split(':').nth(2), Some("audio/mpeg" | "audio/flac" | "audio/x-flac"))) {
+                if samples.len() < 3
+                    && entry.audio.as_ref().is_some_and(|a| {
+                        matches!(
+                            a.protocol.split(':').nth(2),
+                            Some("audio/mpeg" | "audio/flac" | "audio/x-flac")
+                        )
+                    })
+                {
                     samples.push(entry);
                 }
             }
@@ -779,18 +834,29 @@ impl MediaServer {
 
     /// Read at most 1 MiB from a validated track, never a complete large song.
     /// Use a Range request and stop reading at the limit even if the server ignores Range.
-    pub async fn embedded_artwork(&self, entry: &MediaEntry) -> Result<Option<(Vec<u8>, &'static str)>> {
+    pub async fn embedded_artwork(
+        &self,
+        entry: &MediaEntry,
+    ) -> Result<Option<(Vec<u8>, &'static str)>> {
         const LIMIT: usize = 1024 * 1024;
         let audio = entry.audio.as_ref().context("missing audio resource")?;
         validate_url(&audio.uri, self.address)?;
-        let mut response = client()?.get(audio.uri.clone())
+        let mut response = client()?
+            .get(audio.uri.clone())
             .header(reqwest::header::RANGE, "bytes=0-1048575")
-            .timeout(Duration::from_secs(3)).send().await?;
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await?;
         ensure!(matches!(response.status().as_u16(), 200 | 206), "Audio prefix request failed");
         if response.status().as_u16() == 206 {
-            ensure!(response.headers().get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("bytes 0-")),
-                "Unexpected audio byte range");
+            ensure!(
+                response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.starts_with("bytes 0-")),
+                "Unexpected audio byte range"
+            );
         }
         let mut bytes = Vec::new();
         while bytes.len() < LIMIT {
@@ -800,7 +866,9 @@ impl MediaServer {
             if bytes.len() >= 4 && !bytes.starts_with(b"ID3") && !bytes.starts_with(b"fLaC") {
                 return Ok(None);
             }
-            if let Some(image) = embedded_artwork::extract(&bytes) { return Ok(Some(image)); }
+            if let Some(image) = embedded_artwork::extract(&bytes) {
+                return Ok(Some(image));
+            }
         }
         Ok(embedded_artwork::extract(&bytes))
     }
@@ -812,7 +880,10 @@ impl MediaServer {
         validate_url(&url, self.address)?;
         let mut response = client()?.get(url).timeout(Duration::from_secs(3)).send().await?;
         ensure!(response.status().is_success(), "Artwork request failed");
-        ensure!(response.content_length().is_none_or(|n| n <= MAX_ARTWORK as u64), "Artwork too large");
+        ensure!(
+            response.content_length().is_none_or(|n| n <= MAX_ARTWORK as u64),
+            "Artwork too large"
+        );
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             ensure!(chunk.len() <= MAX_ARTWORK - bytes.len(), "Artwork too large");
@@ -822,7 +893,6 @@ impl MediaServer {
         Ok((bytes, ext))
     }
 }
-
 
 /// A directory-keyed index of server-advertised raster resources. Match complete
 /// path components, not titles or basenames; never manufacture HTTP URLs.
@@ -839,7 +909,9 @@ fn decode_path_component(value: &str) -> Option<String> {
             let hi = (input.next()? as char).to_digit(16)?;
             let lo = (input.next()? as char).to_digit(16)?;
             bytes.push((hi * 16 + lo) as u8);
-        } else { bytes.push(b); }
+        } else {
+            bytes.push(b);
+        }
     }
     let decoded = String::from_utf8(bytes).ok()?;
     if decoded.contains('/') || decoded.contains('\\') || decoded == "." || decoded == ".." {
@@ -865,26 +937,48 @@ fn media_path(url: &Url, image: bool) -> Option<Vec<String>> {
 impl ArtworkIndex {
     fn add_page(&mut self, xml: &str, source: Ipv4Addr) -> Result<(u32, u32)> {
         let doc = Document::parse(xml)?;
-        let returned = document_field(&doc, "NumberReturned").context("missing image count")?.parse()?;
+        let returned =
+            document_field(&doc, "NumberReturned").context("missing image count")?.parse()?;
         let total = document_field(&doc, "TotalMatches").context("missing image total")?.parse()?;
         let result = document_field(&doc, "Result").context("missing image result")?;
-        if result.is_empty() { return Ok((returned, total)); }
+        if result.is_empty() {
+            return Ok((returned, total));
+        }
         let didl = Document::parse(&result)?;
         for node in didl.root_element().children().filter(|n| n.is_element()) {
-            if !value(node, "class").starts_with("object.item.imageItem") { continue; }
+            if !value(node, "class").starts_with("object.item.imageItem") {
+                continue;
+            }
             for res in node.children().filter(|n| n.is_element() && n.tag_name().name() == "res") {
-                if !res.attribute("protocolInfo").is_some_and(|p| p.starts_with("http-get:") &&
-                    matches!(p.split(':').nth(2), Some("image/jpeg" | "image/png" | "image/webp"))) { continue; }
-                let Some(url) = res.text().and_then(|v| Url::parse(v.trim()).ok()) else { continue; };
-                if validate_url(&url, source).is_err() { continue; }
-                let Some(mut path) = media_path(&url, true) else { continue; };
-                let Some(name) = path.pop() else { continue; };
+                if !res.attribute("protocolInfo").is_some_and(|p| {
+                    p.starts_with("http-get:")
+                        && matches!(
+                            p.split(':').nth(2),
+                            Some("image/jpeg" | "image/png" | "image/webp")
+                        )
+                }) {
+                    continue;
+                }
+                let Some(url) = res.text().and_then(|v| Url::parse(v.trim()).ok()) else {
+                    continue;
+                };
+                if validate_url(&url, source).is_err() {
+                    continue;
+                }
+                let Some(mut path) = media_path(&url, true) else {
+                    continue;
+                };
+                let Some(name) = path.pop() else {
+                    continue;
+                };
                 let rank = match name.to_ascii_lowercase().as_str() {
                     "cover.jpg" | "cover.jpeg" | "cover.png" | "cover.webp" => 0,
                     "folder.jpg" | "folder.jpeg" | "folder.png" | "folder.webp" => 1,
                     _ => continue,
                 };
-                if path.is_empty() || url.path().starts_with("/SCALEIMAGE/") { continue; }
+                if path.is_empty() || url.path().starts_with("/SCALEIMAGE/") {
+                    continue;
+                }
                 if self.covers.get(&path).is_none_or(|(old, _)| rank < *old) {
                     self.covers.insert(path, (rank, url.to_string()));
                 }
@@ -900,14 +994,15 @@ impl ArtworkIndex {
     }
 }
 
-
 const RECOVERED_ROOT: &str = "limusic-recovered-root";
 const RECOVERED_PREFIX: &str = "limusic-recovered:";
 
 fn recovered_key(entry: &MediaEntry) -> Option<String> {
     let mut path = media_path(&entry.audio.as_ref()?.uri, false)?;
     path.pop()?;
-    if path.len() < 2 { return None; }
+    if path.len() < 2 {
+        return None;
+    }
     Some(format!("{RECOVERED_PREFIX}{}", serde_json::to_string(&path).ok()?))
 }
 
@@ -916,15 +1011,23 @@ fn recovered_page(entries: Vec<MediaEntry>, offset: u32, count: u32) -> MediaPag
     let limit = if count == 0 { total } else { count };
     let entries: Vec<_> = entries.into_iter().skip(offset as usize).take(limit as usize).collect();
     let returned = entries.len() as u32;
-    MediaPage { entries, next_offset: (offset.saturating_add(returned) < total && returned > 0)
-        .then_some(offset.saturating_add(returned)), complete: offset <= total, total, returned }
+    MediaPage {
+        entries,
+        next_offset: (offset.saturating_add(returned) < total && returned > 0)
+            .then_some(offset.saturating_add(returned)),
+        complete: offset <= total,
+        total,
+        returned,
+    }
 }
 
 impl MediaServer {
     /// Keep a live recovery index across rediscovery of the same endpoint.
     pub fn reuse_recovery_index(&mut self, previous: &Self) {
-        if self.udn == previous.udn && self.address == previous.address
-            && self.directory.control == previous.directory.control {
+        if self.udn == previous.udn
+            && self.address == previous.address
+            && self.directory.control == previous.directory.control
+        {
             self.recovered = previous.recovered.clone();
         }
     }
@@ -933,7 +1036,13 @@ impl MediaServer {
         self.recovered.lock().await.as_ref()?.2.get(folder).copied()
     }
 
-    async fn browse_recovered(&self, folder: &str, offset: u32, count: u32, resolve_original: bool) -> Result<MediaPage> {
+    async fn browse_recovered(
+        &self,
+        folder: &str,
+        offset: u32,
+        count: u32,
+        resolve_original: bool,
+    ) -> Result<MediaPage> {
         let mut cache = self.recovered.lock().await;
         if cache.as_ref().is_none_or(|(time, _, _)| time.elapsed() >= Duration::from_secs(1800)) {
             let mut groups: BTreeMap<String, Vec<MediaEntry>> = BTreeMap::new();
@@ -942,32 +1051,56 @@ impl MediaServer {
             let mut expected = None;
             let mut finished = false;
             for _ in 0..512 {
-                let xml = soap(&self.directory, "Search", &[
-                    ("ContainerID", "0"),
-                    ("SearchCriteria", r#"upnp:class derivedfrom "object.item.audioItem""#),
-                    ("Filter", "*"), ("StartingIndex", &cursor.to_string()),
-                    ("RequestedCount", "100"), ("SortCriteria", ""),
-                ]).await?;
-                let page = parse_media_page_at(&xml, self.address, cursor, Some(&self.directory.control))?;
-                ensure!(expected.is_none() || expected == Some(page.total), "Audio index changed during scan; retry");
+                let xml = soap(
+                    &self.directory,
+                    "Search",
+                    &[
+                        ("ContainerID", "0"),
+                        ("SearchCriteria", r#"upnp:class derivedfrom "object.item.audioItem""#),
+                        ("Filter", "*"),
+                        ("StartingIndex", &cursor.to_string()),
+                        ("RequestedCount", "100"),
+                        ("SortCriteria", ""),
+                    ],
+                )
+                .await?;
+                let page =
+                    parse_media_page_at(&xml, self.address, cursor, Some(&self.directory.control))?;
+                ensure!(
+                    expected.is_none() || expected == Some(page.total),
+                    "Audio index changed during scan; retry"
+                );
                 expected = Some(page.total);
                 ensure!(page.total <= 51200, "Audio index exceeds recovery limit");
                 for entry in page.entries {
-                    let Some(audio) = &entry.audio else { continue; };
-                    let Some(key) = recovered_key(&entry) else { continue; };
+                    let Some(audio) = &entry.audio else {
+                        continue;
+                    };
+                    let Some(key) = recovered_key(&entry) else {
+                        continue;
+                    };
                     // Duplicate UPnP references to the same physical resource are not extra tracks.
-                    let Some(path) = media_path(&audio.uri, false) else { continue; };
-                    if seen.insert(path) { groups.entry(key).or_default().push(entry); }
+                    let Some(path) = media_path(&audio.uri, false) else {
+                        continue;
+                    };
+                    if seen.insert(path) {
+                        groups.entry(key).or_default().push(entry);
+                    }
                 }
                 let next = cursor.checked_add(page.returned).context("Invalid audio page count")?;
-                if next >= page.total { finished = true; break; }
+                if next >= page.total {
+                    finished = true;
+                    break;
+                }
                 ensure!(next > cursor, "Audio search did not advance");
                 cursor = next;
             }
             ensure!(finished, "Audio recovery scan incomplete");
             for tracks in groups.values_mut() {
                 tracks.sort_by(|a, b| {
-                    let path = |e: &MediaEntry| e.audio.as_ref().and_then(|v| media_path(&v.uri, false)).unwrap_or_default();
+                    let path = |e: &MediaEntry| {
+                        e.audio.as_ref().and_then(|v| media_path(&v.uri, false)).unwrap_or_default()
+                    };
                     path(a).cmp(&path(b))
                 });
             }
@@ -975,16 +1108,29 @@ impl MediaServer {
         }
         let (_, groups, resolved) = cache.as_mut().context("Missing recovery index")?;
         let entries = if folder == RECOVERED_ROOT {
-            groups.keys().filter_map(|id| {
-                let path: Vec<String> = serde_json::from_str(id.strip_prefix(RECOVERED_PREFIX)?).ok()?;
-                let title = path.get(1..)?.join(" / ");
-                Some(MediaEntry { id: id.clone(), title, folder: true,
-                    class: "object.container.playlistContainer".into(), artist: String::new(),
-                    album: None, duration: None, artwork: None, audio: None })
-            }).collect()
+            groups
+                .keys()
+                .filter_map(|id| {
+                    let path: Vec<String> =
+                        serde_json::from_str(id.strip_prefix(RECOVERED_PREFIX)?).ok()?;
+                    let title = path.get(1..)?.join(" / ");
+                    Some(MediaEntry {
+                        id: id.clone(),
+                        title,
+                        folder: true,
+                        class: "object.container.playlistContainer".into(),
+                        artist: String::new(),
+                        album: None,
+                        duration: None,
+                        artwork: None,
+                        audio: None,
+                    })
+                })
+                .collect()
         } else {
             if resolve_original && !resolved.contains_key(folder) {
-                let tracks = groups.get(folder).context("Recovered directory is no longer available")?;
+                let tracks =
+                    groups.get(folder).context("Recovered directory is no longer available")?;
                 let original = self.original_m3u(tracks).await?;
                 let found = original.is_some();
                 if let Some(original) = original {
@@ -997,7 +1143,6 @@ impl MediaServer {
         Ok(recovered_page(entries, offset, count))
     }
 }
-
 
 fn fritz_audio_url(template: &Url, profile: &str, path: &[String]) -> Option<Url> {
     let mut parts = template.path_segments()?;
@@ -1016,15 +1161,24 @@ fn m3u_filenames(text: &str) -> Result<Vec<(String, Option<String>)>> {
     let mut entries = Vec::new();
     let mut title = None;
     for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
-        if line.is_empty() { continue; }
+        if line.is_empty() {
+            continue;
+        }
         if let Some(info) = line.strip_prefix("#EXTINF:") {
             title = info.split_once(',').map(|(_, title)| title.trim().to_owned());
             continue;
         }
-        if line.starts_with('#') { continue; }
+        if line.starts_with('#') {
+            continue;
+        }
         let name = line.strip_prefix("./").unwrap_or(line);
-        ensure!(!name.is_empty() && !name.contains(['/', '\\', ':', '\0']) &&
-            name != "." && name != "..", "Unsupported non-local M3U entry");
+        ensure!(
+            !name.is_empty()
+                && !name.contains(['/', '\\', ':', '\0'])
+                && name != "."
+                && name != "..",
+            "Unsupported non-local M3U entry"
+        );
         ensure!(entries.len() < 10000, "M3U exceeds track limit");
         entries.push((name.to_owned(), title.take()));
     }
@@ -1038,7 +1192,9 @@ impl MediaServer {
         let client = client()?;
         for attempt in 0..3 {
             let mut request = client.get(url.clone());
-            if audio { request = request.header(reqwest::header::RANGE, "bytes=0-4095"); }
+            if audio {
+                request = request.header(reqwest::header::RANGE, "bytes=0-4095");
+            }
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(error) if attempt == 2 => return Err(error.into()),
@@ -1047,14 +1203,26 @@ impl MediaServer {
                     continue;
                 }
             };
-            if response.status() == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
             ensure!(response.status().is_success(), "Media HTTP status {}", response.status());
-            let mime = response.headers().get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+            let mime = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             if audio {
-                ensure!(mime.starts_with("audio/") && !mime.contains("mpegurl"), "Not an audio resource");
+                ensure!(
+                    mime.starts_with("audio/") && !mime.contains("mpegurl"),
+                    "Not an audio resource"
+                );
             } else {
-                ensure!(mime.contains("mpegurl") || mime == "application/octet-stream", "Not an M3U resource");
+                ensure!(
+                    mime.contains("mpegurl") || mime == "application/octet-stream",
+                    "Not an M3U resource"
+                );
             }
             let limit = if audio { 4096 } else { 4 * 1024 * 1024 };
             let mut response = response;
@@ -1062,7 +1230,9 @@ impl MediaServer {
             while let Some(chunk) = response.chunk().await? {
                 if audio {
                     bytes.extend_from_slice(&chunk[..chunk.len().min(limit - bytes.len())]);
-                    if bytes.len() == limit { break; }
+                    if bytes.len() == limit {
+                        break;
+                    }
                 } else {
                     ensure!(chunk.len() <= limit - bytes.len(), "M3U exceeds size limit");
                     bytes.extend_from_slice(&chunk);
@@ -1075,26 +1245,39 @@ impl MediaServer {
     }
 
     async fn original_m3u(&self, tracks: &[MediaEntry]) -> Result<Option<Vec<MediaEntry>>> {
-        let Some(template) = tracks.first().and_then(|e| e.audio.as_ref()).map(|a| &a.uri) else { return Ok(None); };
-        let Some(mut directory) = media_path(template, false) else { return Ok(None); };
+        let Some(template) = tracks.first().and_then(|e| e.audio.as_ref()).map(|a| &a.uri) else {
+            return Ok(None);
+        };
+        let Some(mut directory) = media_path(template, false) else {
+            return Ok(None);
+        };
         directory.pop();
-        let Some(name) = directory.last().cloned() else { return Ok(None); };
+        let Some(name) = directory.last().cloned() else {
+            return Ok(None);
+        };
         let mut original = None;
         for extension in ["m3u", "m3u8"] {
             let mut path = directory.clone();
             path.push(format!("{name}.{extension}"));
-            let Some(url) = fritz_audio_url(template, "DLNA-1-0", &path) else { return Ok(None); };
+            let Some(url) = fritz_audio_url(template, "DLNA-1-0", &path) else {
+                return Ok(None);
+            };
             if let Some(bytes) = self.recovery_get(&url, false).await? {
                 original = Some(bytes);
                 break;
             }
         }
-        let Some(bytes) = original else { return Ok(None); };
+        let Some(bytes) = original else {
+            return Ok(None);
+        };
         let entries = m3u_filenames(std::str::from_utf8(&bytes).context("M3U is not UTF-8")?)?;
-        let mut by_name: BTreeMap<String, MediaEntry> = tracks.iter().filter_map(|entry| {
-            let name = media_path(&entry.audio.as_ref()?.uri, false)?.pop()?;
-            Some((name, entry.clone()))
-        }).collect();
+        let mut by_name: BTreeMap<String, MediaEntry> = tracks
+            .iter()
+            .filter_map(|entry| {
+                let name = media_path(&entry.audio.as_ref()?.uri, false)?.pop()?;
+                Some((name, entry.clone()))
+            })
+            .collect();
         let mut recovered = Vec::with_capacity(entries.len());
         for (name, title) in entries {
             if let Some(entry) = by_name.get(&name) {
@@ -1115,10 +1298,19 @@ impl MediaServer {
             let url = fritz_audio_url(template, profile, &path).context("Invalid audio path")?;
             ensure!(self.recovery_get(&url, true).await?.is_some(), "Missing M3U track: {name}");
             let entry = MediaEntry {
-                id: url.to_string(), title: title.filter(|v| !v.is_empty()).unwrap_or_else(|| name.clone()),
-                folder: false, class: "object.item.audioItem.musicTrack".into(),
-                artist: String::new(), album: None, duration: None, artwork: None,
-                audio: Some(DirectAudio { uri: url, protocol: format!("http-get:*:{mime}:*"), duration: None }),
+                id: url.to_string(),
+                title: title.filter(|v| !v.is_empty()).unwrap_or_else(|| name.clone()),
+                folder: false,
+                class: "object.item.audioItem.musicTrack".into(),
+                artist: String::new(),
+                album: None,
+                duration: None,
+                artwork: None,
+                audio: Some(DirectAudio {
+                    uri: url,
+                    protocol: format!("http-get:*:{mime}:*"),
+                    duration: None,
+                }),
             };
             by_name.insert(name, entry.clone());
             recovered.push(entry);
@@ -1137,21 +1329,30 @@ fn playlist_title(title: String, class: &str) -> String {
             return title[..title.len() - ext.len()].to_owned();
         }
         if let Some(pos) = lower.rfind(&format!("{ext} (")) {
-            if pos > 0 { return title[..pos].to_owned(); }
+            if pos > 0 {
+                return title[..pos].to_owned();
+            }
         }
     }
     title
 }
 
 fn artwork_extension(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\xff\xd8\xff") { Some("jpg") }
-    else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { Some("png") }
-    else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { Some("webp") }
-    else { None }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("jpg")
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("webp")
+    } else {
+        None
+    }
 }
 
 fn artwork_url(raw: &str, source: Ipv4Addr, base: Option<&Url>) -> Option<String> {
-    if raw.is_empty() || raw.len() > 4096 { return None; }
+    if raw.is_empty() || raw.len() > 4096 {
+        return None;
+    }
     let url = Url::parse(raw).ok().or_else(|| base.and_then(|base| base.join(raw).ok()))?;
     validate_url(&url, source).ok()?;
     Some(url.to_string())
@@ -1162,7 +1363,12 @@ fn parse_media_page(xml: &str, source: Ipv4Addr, offset: u32) -> Result<MediaPag
     parse_media_page_at(xml, source, offset, None)
 }
 
-fn parse_media_page_at(xml: &str, source: Ipv4Addr, offset: u32, base: Option<&Url>) -> Result<MediaPage> {
+fn parse_media_page_at(
+    xml: &str,
+    source: Ipv4Addr,
+    offset: u32,
+    base: Option<&Url>,
+) -> Result<MediaPage> {
     let response = Document::parse(xml)?;
     let returned: u32 = document_field(&response, "NumberReturned")
         .context("missing Browse result count")?
@@ -1225,27 +1431,50 @@ fn parse_media_page_at(xml: &str, source: Ipv4Addr, offset: u32, base: Option<&U
                 let album = value(node, "album");
                 let duration = audio.as_ref().and_then(|a| a.duration.clone());
                 let artwork = node.children().filter(|n| n.is_element()).find_map(|n| {
-                    let is_art = n.tag_name().name() == "albumArtURI" ||
-                        (n.tag_name().name() == "res" && n.attribute("protocolInfo")
-                            .is_some_and(|p| p.starts_with("http-get:") &&
-                                p.split(':').nth(2).is_some_and(|m| m.starts_with("image/"))));
-                    if !is_art { return None; }
+                    let is_art = n.tag_name().name() == "albumArtURI"
+                        || (n.tag_name().name() == "res"
+                            && n.attribute("protocolInfo").is_some_and(|p| {
+                                p.starts_with("http-get:")
+                                    && p.split(':').nth(2).is_some_and(|m| m.starts_with("image/"))
+                            }));
+                    if !is_art {
+                        return None;
+                    }
                     artwork_url(n.text()?.trim(), source, base)
                 });
                 entries.push(MediaEntry {
-                    id: id.to_owned(), title: playlist_title(title, &value(node, "class")), folder, class: value(node, "class"),
-                    artist, album: (!album.is_empty()).then_some(album), duration, artwork, audio,
+                    id: id.to_owned(),
+                    title: playlist_title(title, &value(node, "class")),
+                    folder,
+                    class: value(node, "class"),
+                    artist,
+                    album: (!album.is_empty()).then_some(album),
+                    duration,
+                    artwork,
+                    audio,
                 });
             }
         }
     }
-    let complete = entries.len() == returned as usize && next <= total
-        && (returned > 0 || offset == total);
-    Ok(MediaPage { entries, next_offset: (returned > 0 && next < total).then_some(next), complete, total, returned })
+    let complete =
+        entries.len() == returned as usize && next <= total && (returned > 0 || offset == total);
+    Ok(MediaPage {
+        entries,
+        next_offset: (returned > 0 && next < total).then_some(next),
+        complete,
+        total,
+        returned,
+    })
 }
 
-fn parse_playlist_search(xml: &str, source: Ipv4Addr, offset: u32, base: &Url,
-                         folder: &str, generic: bool) -> Result<MediaPage> {
+fn parse_playlist_search(
+    xml: &str,
+    source: Ipv4Addr,
+    offset: u32,
+    base: &Url,
+    folder: &str,
+    generic: bool,
+) -> Result<MediaPage> {
     let mut page = parse_media_page_at(xml, source, offset, Some(base))?;
     let response = Document::parse(xml)?;
     let result = document_field(&response, "Result").context("missing Search result")?;
@@ -1253,13 +1482,17 @@ fn parse_playlist_search(xml: &str, source: Ipv4Addr, offset: u32, base: &Url,
     if !result.is_empty() {
         let didl = Document::parse(&result)?;
         for node in didl.root_element().children().filter(|n| n.is_element()) {
-            if node.tag_name().name() != "container" { continue; }
+            if node.tag_name().name() != "container" {
+                continue;
+            }
             let class = value(node, "class").to_ascii_lowercase();
             let playlist = class == "object.container.playlistcontainer"
                 || class.starts_with("object.container.playlistcontainer.");
             if (!generic && playlist) || (generic && node.attribute("parentID") == Some(folder)) {
                 if let Some(id) = node.attribute("id") {
-                    if id != folder { allowed.insert(id.to_owned()); }
+                    if id != folder {
+                        allowed.insert(id.to_owned());
+                    }
                 }
             }
         }
@@ -1412,14 +1645,24 @@ mod tests {
 
     #[test]
     fn original_m3u_preserves_order_duplicates_and_rejects_external_paths() {
-        let parsed = m3u_filenames("\u{feff}#EXTM3U\n#EXTINF:12,Song B\n./B.mp3\nA.mp3\nB.mp3\n").unwrap();
-        assert_eq!(parsed.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), vec!["B.mp3", "A.mp3", "B.mp3"]);
+        let parsed =
+            m3u_filenames("\u{feff}#EXTM3U\n#EXTINF:12,Song B\n./B.mp3\nA.mp3\nB.mp3\n").unwrap();
+        assert_eq!(
+            parsed.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+            vec!["B.mp3", "A.mp3", "B.mp3"]
+        );
         assert_eq!(parsed[0].1.as_deref(), Some("Song B"));
         for bad in ["../other.mp3", "https://example.com/song.mp3", "/etc/passwd", "a\\b.mp3"] {
             assert!(m3u_filenames(bad).is_err());
         }
-        let template = Url::parse("http://192.168.42.1:49200/AUDIO/DLNA-1-0/USB/Band/a.mp3").unwrap();
-        let url = fritz_audio_url(&template, "DLNA-1-0", &["USB".into(), "HÖMMA!".into(), "a #?.mp3".into()]).unwrap();
+        let template =
+            Url::parse("http://192.168.42.1:49200/AUDIO/DLNA-1-0/USB/Band/a.mp3").unwrap();
+        let url = fritz_audio_url(
+            &template,
+            "DLNA-1-0",
+            &["USB".into(), "HÖMMA!".into(), "a #?.mp3".into()],
+        )
+        .unwrap();
         assert_eq!(media_path(&url, false).unwrap(), vec!["USB", "HÖMMA!", "a #?.mp3"]);
     }
 
@@ -1427,7 +1670,9 @@ mod tests {
     fn recovered_folder_keys_separate_directories_and_page_results() {
         let ip = Ipv4Addr::new(192, 168, 42, 1);
         let make = |path: &str| {
-            let didl = format!(r#"<DIDL-Lite><item id="a"><title>Same title</title><class>object.item.audioItem.musicTrack</class><res protocolInfo="http-get:*:audio/mpeg:*">http://192.168.42.1:49200/AUDIO/DLNA-1-0/{path}</res></item></DIDL-Lite>"#);
+            let didl = format!(
+                r#"<DIDL-Lite><item id="a"><title>Same title</title><class>object.item.audioItem.musicTrack</class><res protocolInfo="http-get:*:audio/mpeg:*">http://192.168.42.1:49200/AUDIO/DLNA-1-0/{path}</res></item></DIDL-Lite>"#
+            );
             let xml = format!("<BrowseResponse><Result>{}</Result><NumberReturned>1</NumberReturned><TotalMatches>1</TotalMatches></BrowseResponse>", escape(&didl));
             parse_media_page(&xml, ip, 0).unwrap().entries.remove(0)
         };
@@ -1443,7 +1688,6 @@ mod tests {
         assert!(page.complete);
     }
 
-
     #[test]
     fn indexed_artwork_matches_decoded_directory_not_track_title() {
         let ip = Ipv4Addr::new(192, 168, 42, 1);
@@ -1455,7 +1699,9 @@ mod tests {
         let mut index = ArtworkIndex::default();
         assert_eq!(index.add_page(&xml, ip).unwrap(), (2, 2));
         let track = |path: &str| {
-            let didl = format!(r#"<DIDL-Lite><item id="a"><title>Same title</title><class>object.item.audioItem.musicTrack</class><res protocolInfo="http-get:*:audio/mpeg:*">http://192.168.42.1:49200/AUDIO/DLNA-1-0/{path}/song.mp3</res></item></DIDL-Lite>"#);
+            let didl = format!(
+                r#"<DIDL-Lite><item id="a"><title>Same title</title><class>object.item.audioItem.musicTrack</class><res protocolInfo="http-get:*:audio/mpeg:*">http://192.168.42.1:49200/AUDIO/DLNA-1-0/{path}/song.mp3</res></item></DIDL-Lite>"#
+            );
             let xml = format!("<BrowseResponse><Result>{}</Result><NumberReturned>1</NumberReturned><TotalMatches>1</TotalMatches></BrowseResponse>", escape(&didl));
             parse_media_page(&xml, ip, 0).unwrap().entries.remove(0)
         };
@@ -1467,7 +1713,13 @@ mod tests {
     #[test]
     fn playlist_title_keeps_album_parentheses_and_ignores_non_playlists() {
         let class = "object.container.playlistContainer";
-        assert_eq!(playlist_title("Lungs (International Version).m3u (Lungs (International Version))".into(), class), "Lungs (International Version)");
+        assert_eq!(
+            playlist_title(
+                "Lungs (International Version).m3u (Lungs (International Version))".into(),
+                class
+            ),
+            "Lungs (International Version)"
+        );
         assert_eq!(playlist_title("Mix.m3u (Truncated folder".into(), class), "Mix");
         assert_eq!(playlist_title("Mix.m3u".into(), "object.container.storageFolder"), "Mix.m3u");
     }
@@ -1493,10 +1745,17 @@ mod tests {
     fn artwork_is_limited_to_the_media_server_and_raster_images() {
         let source = Ipv4Addr::new(192, 168, 42, 1);
         let base = Url::parse("http://192.168.42.1:49000/control").unwrap();
-        assert_eq!(artwork_url("/cover.jpg", source, Some(&base)).as_deref(),
-            Some("http://192.168.42.1:49000/cover.jpg"));
-        for url in ["http://192.168.42.2/cover.jpg", "https://example.com/cover.jpg",
-                    "file:///etc/passwd", "http://name@192.168.42.1/cover.jpg", ""] {
+        assert_eq!(
+            artwork_url("/cover.jpg", source, Some(&base)).as_deref(),
+            Some("http://192.168.42.1:49000/cover.jpg")
+        );
+        for url in [
+            "http://192.168.42.2/cover.jpg",
+            "https://example.com/cover.jpg",
+            "file:///etc/passwd",
+            "http://name@192.168.42.1/cover.jpg",
+            "",
+        ] {
             assert!(artwork_url(url, source, Some(&base)).is_none());
         }
         assert_eq!(artwork_extension(b"\xff\xd8\xff"), Some("jpg"));

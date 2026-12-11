@@ -5,7 +5,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io,
-    os::{fd::AsRawFd, unix::{fs::{DirBuilderExt, MetadataExt, OpenOptionsExt}, process::CommandExt}},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+            process::CommandExt,
+        },
+    },
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
@@ -99,11 +105,8 @@ pub(crate) fn status(root: &Path) -> Result<Option<Request>> {
 
 fn marker(root: &Path, name: &str, data: &[u8]) -> Result<()> {
     use std::io::Write;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(root.join(name))?;
+    let mut file =
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(root.join(name))?;
     file.write_all(data)?;
     Ok(())
 }
@@ -198,7 +201,9 @@ pub(crate) async fn launch(
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
     // Reap the child while the desktop is alive. Dropping this task does not kill the worker.
-    tokio::spawn(async move { let _ = child.wait().await; });
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
     result
 }
 
@@ -263,11 +268,14 @@ async fn play(root: &Path, request: &Request) -> Result<()> {
                 let uri = renderer.current_uri().await?;
                 let state = renderer.state().await?;
                 Ok::<_, anyhow::Error>((uri, state))
-            }).await {
+            })
+            .await
+            {
                 Ok(Ok((uri, state))) => {
                     let inactive = (!uri.is_empty() && uri != relay.url())
                         || matches!(state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT");
-                    inactive_samples = if inactive { inactive_samples.saturating_add(1) } else { 0 };
+                    inactive_samples =
+                        if inactive { inactive_samples.saturating_add(1) } else { 0 };
                     if inactive_samples >= 2 {
                         break;
                     }
@@ -276,7 +284,8 @@ async fn play(root: &Path, request: &Request) -> Result<()> {
             }
         }
         Ok(())
-    }.await;
+    }
+    .await;
     stop_owned(&renderer, relay.url()).await;
     relay.shutdown().await;
     result
@@ -293,7 +302,8 @@ pub(crate) async fn worker(root: PathBuf, id: String) -> Result<()> {
     let result = async {
         ensure!((1..=64).contains(&request.tracks), "Invalid track count");
         play(&root, &request).await
-    }.await;
+    }
+    .await;
     let _ = remove_file(root.join("audio.mp3"));
     let _ = remove_file(root.join("ready"));
     if let Err(error) = &result {

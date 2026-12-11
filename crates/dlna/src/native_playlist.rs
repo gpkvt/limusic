@@ -21,14 +21,21 @@ impl NativePlaylist {
         self.count
     }
 
-    pub fn titles(&self) -> &[String] { &self.titles }
+    pub fn titles(&self) -> &[String] {
+        &self.titles
+    }
 
-    pub fn entries(&self) -> &[MediaEntry] { &self.entries }
+    pub fn entries(&self) -> &[MediaEntry] {
+        &self.entries
+    }
 
     /// Only indices of validated server entries may be used, never a URL supplied by the UI.
     pub fn reordered(&self, server: &MediaServer, order: &[usize]) -> Result<Self> {
         let mut seen = std::collections::HashSet::new();
-        ensure!(order.len() == self.len() && order.iter().all(|i| *i < self.len() && seen.insert(*i)), "Playlist changed; refresh it before playing");
+        ensure!(
+            order.len() == self.len() && order.iter().all(|i| *i < self.len() && seen.insert(*i)),
+            "Playlist changed; refresh it before playing"
+        );
         let entries: Vec<_> = order.iter().map(|i| self.entries[*i].clone()).collect();
         Self::from_entries(server, &entries)
     }
@@ -41,9 +48,15 @@ impl NativePlaylist {
         ensure!((1..=MAX_TRACKS).contains(&entries.len()), "Expected 1–200 playlist tracks");
         let mut tracks = Vec::with_capacity(entries.len());
         for (index, entry) in entries.iter().enumerate() {
-            let audio = entry.audio.as_ref().context("Playlist contains a folder or non-audio item")?;
+            let audio =
+                entry.audio.as_ref().context("Playlist contains a folder or non-audio item")?;
             validate_url(&audio.uri, server.address)?;
-            let duration = audio.duration.as_deref().map(normalize_duration).transpose()?.unwrap_or_else(|| "0:00:00".into());
+            let duration = audio
+                .duration
+                .as_deref()
+                .map(normalize_duration)
+                .transpose()?
+                .unwrap_or_else(|| "0:00:00".into());
             let protocol = if audio.protocol.split(':').nth(2) == Some("audio/mpeg") {
                 MP3_PROTOCOL
             } else {
@@ -63,7 +76,10 @@ impl NativePlaylist {
             }));
         }
         let payload = serde_json::to_string(&json!({"TracksMetaData": tracks}))?;
-        ensure!(super::escape(&payload).len() <= MAX_XML / 2, "Native playlist metadata is too large");
+        ensure!(
+            super::escape(&payload).len() <= MAX_XML / 2,
+            "Native playlist metadata is too large"
+        );
         Ok(Self {
             payload,
             entries: entries.to_vec(),
@@ -91,11 +107,20 @@ impl MediaServer {
         let mut entries = Vec::new();
         for _ in 0..MAX_PAGES {
             let page = self.browse(folder, offset).await?;
-            ensure!(page.complete, "Server playlist contains unsupported items or an incomplete page");
-            ensure!(total.is_none() || total == Some(page.total), "Server playlist changed during browsing");
+            ensure!(
+                page.complete,
+                "Server playlist contains unsupported items or an incomplete page"
+            );
+            ensure!(
+                total.is_none() || total == Some(page.total),
+                "Server playlist changed during browsing"
+            );
             total = Some(page.total);
             ensure!(page.total as usize <= MAX_TRACKS, "Playlist exceeds 200 tracks");
-            ensure!(page.entries.iter().all(|e| !e.folder), "Open a playlist containing tracks, not subfolders");
+            ensure!(
+                page.entries.iter().all(|e| !e.folder),
+                "Open a playlist containing tracks, not subfolders"
+            );
             entries.extend(page.entries);
             match page.next_offset {
                 Some(next) if next > offset => offset = next,
@@ -121,23 +146,37 @@ impl Renderer {
 
     /// Check capacity before interrupting current playback.
     pub async fn check_native_playlist(&self, playlist: &NativePlaylist) -> Result<()> {
-        let max: usize = response_field(&self.qplay("GetMaxTracks", &[]).await?, "MaxTracks")?.parse()?;
-        ensure!(playlist.len() <= max, "Playlist has {} tracks; speaker supports only {max}", playlist.len());
+        let max: usize =
+            response_field(&self.qplay("GetMaxTracks", &[]).await?, "MaxTracks")?.parse()?;
+        ensure!(
+            playlist.len() <= max,
+            "Playlist has {} tracks; speaker supports only {max}",
+            playlist.len()
+        );
         Ok(())
     }
 
     /// Use the established HTTP QPlay sequence. Do not retry with a desktop queue.
     /// Caller explicitly requested replacement of playback on this renderer.
     pub async fn play_native_playlist(
-        &self, playlist: &NativePlaylist, still_requested: impl Fn() -> bool,
+        &self,
+        playlist: &NativePlaylist,
+        still_requested: impl Fn() -> bool,
     ) -> Result<String> {
         self.play_native_playlist_at(playlist, 0, still_requested).await
     }
 
     pub async fn play_native_playlist_at(
-        &self, playlist: &NativePlaylist, start: usize, still_requested: impl Fn() -> bool,
+        &self,
+        playlist: &NativePlaylist,
+        start: usize,
+        still_requested: impl Fn() -> bool,
     ) -> Result<String> {
-        let first = playlist.entries.get(start).and_then(|e| e.audio.as_ref()).context("Invalid playlist start")?;
+        let first = playlist
+            .entries
+            .get(start)
+            .and_then(|e| e.audio.as_ref())
+            .context("Invalid playlist start")?;
         let track_number = (start + 1).to_string();
         ensure!(still_requested(), "Playback superseded");
         ensure!(idle(&self.state().await?), "Stop current speaker playback first");
@@ -147,23 +186,44 @@ impl Renderer {
         let result = async {
             self.load(&uri).await?;
             ensure!(still_requested(), "Playback superseded");
-            let reply = self.qplay("SetTracksInfo", &[
-                ("QueueID", &id), ("StartingIndex", "-1"), ("NextIndex", "-1"),
-                ("TracksMetaData", &playlist.payload),
-            ]).await?;
+            let reply = self
+                .qplay(
+                    "SetTracksInfo",
+                    &[
+                        ("QueueID", &id),
+                        ("StartingIndex", "-1"),
+                        ("NextIndex", "-1"),
+                        ("TracksMetaData", &playlist.payload),
+                    ],
+                )
+                .await?;
             let inserted: usize = response_field(&reply, "NumberOfSuccess")?.parse()?;
-            let count: usize = response_field(&self.qplay("GetTracksCount", &[]).await?, "NrTracks")?.parse()?;
-            ensure!(inserted == playlist.len() && count == playlist.len(), "Speaker accepted only part of the playlist");
-            ensure!(still_requested() && self.current_uri().await? == uri, "Native queue ownership changed");
+            let count: usize =
+                response_field(&self.qplay("GetTracksCount", &[]).await?, "NrTracks")?.parse()?;
+            ensure!(
+                inserted == playlist.len() && count == playlist.len(),
+                "Speaker accepted only part of the playlist"
+            );
+            ensure!(
+                still_requested() && self.current_uri().await? == uri,
+                "Native queue ownership changed"
+            );
             self.transport("Seek", &[("Unit", "TRACK_NR"), ("Target", &track_number)]).await?;
             let pos = self.transport("GetPositionInfo", &[]).await?;
-            ensure!(response_field(&pos, "Track")? == track_number
-                && response_field(&pos, "TrackURI")? == first.uri.as_str(), "Speaker did not activate the requested playlist track");
-            ensure!(self.current_uri().await? == uri && still_requested(), "Native queue ownership changed");
+            ensure!(
+                response_field(&pos, "Track")? == track_number
+                    && response_field(&pos, "TrackURI")? == first.uri.as_str(),
+                "Speaker did not activate the requested playlist track"
+            );
+            ensure!(
+                self.current_uri().await? == uri && still_requested(),
+                "Native queue ownership changed"
+            );
             self.play().await?;
             ensure!(still_requested(), "Playback superseded");
             Ok::<(), anyhow::Error>(())
-        }.await;
+        }
+        .await;
         if result.is_err() && self.current_uri().await.ok().as_deref() == Some(uri.as_str()) {
             let _ = self.stop().await;
         }
@@ -171,7 +231,10 @@ impl Renderer {
     }
 
     /// Read native queue position only when its identity still matches the handoff.
-    pub async fn native_queue_position(&self, uri: &str) -> Result<(String, usize, Option<String>, Option<String>)> {
+    pub async fn native_queue_position(
+        &self,
+        uri: &str,
+    ) -> Result<(String, usize, Option<String>, Option<String>)> {
         ensure!(self.current_uri().await? == uri, "Speaker queue was replaced");
         let state = self.state().await?;
         let xml = self.transport("GetPositionInfo", &[]).await?;
@@ -193,7 +256,7 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parse_devices, parse_media_page, escape};
+    use crate::{escape, parse_devices, parse_media_page};
     use reqwest::Url;
 
     #[test]
@@ -202,8 +265,17 @@ mod tests {
         let ip = url.host_str().unwrap().parse().unwrap();
         let xml = r#"<root><device><deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType><friendlyName>FRITZ</friendlyName><UDN>uuid:fritz</UDN><serviceList><service><serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType><controlURL>/control</controlURL></service></serviceList></device></root>"#;
         let server = parse_devices(xml, &url, ip).unwrap().servers.remove(0);
-        let item = |id: &str, file: &str| format!(r#"<item id="{id}"><title>{id}</title><class>object.item.audioItem.musicTrack</class><res duration="0:02:13.123" protocolInfo="http-get:*:audio/mpeg:*">http://192.168.42.1/{file}.mp3</res></item>"#);
-        let didl = format!("<DIDL-Lite>{}{}{}</DIDL-Lite>", item("one", "a"), item("two", "b"), item("one", "a"));
+        let item = |id: &str, file: &str| {
+            format!(
+                r#"<item id="{id}"><title>{id}</title><class>object.item.audioItem.musicTrack</class><res duration="0:02:13.123" protocolInfo="http-get:*:audio/mpeg:*">http://192.168.42.1/{file}.mp3</res></item>"#
+            )
+        };
+        let didl = format!(
+            "<DIDL-Lite>{}{}{}</DIDL-Lite>",
+            item("one", "a"),
+            item("two", "b"),
+            item("one", "a")
+        );
         let response = format!("<BrowseResponse><Result>{}</Result><NumberReturned>3</NumberReturned><TotalMatches>3</TotalMatches></BrowseResponse>", escape(&didl));
         let page = parse_media_page(&response, ip, 0).unwrap();
         assert!(page.complete);
@@ -213,7 +285,10 @@ mod tests {
         assert_eq!(playlist.len(), 3);
         assert!(playlist.reordered(&server, &[0, 0, 2]).is_err());
         assert!(playlist.reordered(&server, &[0, 2]).is_err());
-        assert_eq!(playlist.reordered(&server, &[1, 2, 0]).unwrap().titles(), &["two", "one", "one"]);
+        assert_eq!(
+            playlist.reordered(&server, &[1, 2, 0]).unwrap().titles(),
+            &["two", "one", "one"]
+        );
         assert_eq!(tracks[0]["trackURIs"][0], "http://192.168.42.1/a.mp3");
         assert_eq!(tracks[1]["trackURIs"][0], "http://192.168.42.1/b.mp3");
         assert_eq!(tracks[2]["trackURIs"][0], "http://192.168.42.1/a.mp3");
@@ -236,6 +311,11 @@ mod tests {
         let ip = url.host_str().unwrap().parse().unwrap();
         let xml = r#"<root><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType><friendlyName>Group</friendlyName><UDN>uuid:group</UDN><serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/transport</controlURL></service><service><serviceType>urn:schemas-tencent-com:service:QPlay:1</serviceType><controlURL>/queue</controlURL></service></serviceList></device></root>"#;
         assert!(parse_devices(xml, &url, ip).unwrap().renderers[0].qplay_supported);
-        assert!(!parse_devices(&xml.replace("/queue", "http://192.168.42.3/queue"), &url, ip).unwrap().renderers[0].qplay_supported);
+        assert!(
+            !parse_devices(&xml.replace("/queue", "http://192.168.42.3/queue"), &url, ip)
+                .unwrap()
+                .renderers[0]
+                .qplay_supported
+        );
     }
 }

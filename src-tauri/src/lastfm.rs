@@ -296,8 +296,18 @@ impl Edit {
 
 enum Msg {
     Track(Box<Track>),
-    NativeTrack { generation: u64, index: usize, track: Box<Track>, duration: f64 },
-    NativeProgress { generation: u64, index: usize, heard: f64, duration: f64 },
+    NativeTrack {
+        generation: u64,
+        index: usize,
+        track: Box<Track>,
+        duration: f64,
+    },
+    NativeProgress {
+        generation: u64,
+        index: usize,
+        heard: f64,
+        duration: f64,
+    },
     NativeEnd(u64),
     /// The playing track's album, learned after it started. Unlike `Track`, keeps the clock.
     /// Keyed by video id: nothing serializes a stale `start_current`'s `Track` against the
@@ -359,9 +369,18 @@ impl LastfmHandle {
         let _ = self.tx.send(Msg::Track(Box::new(Track::from(item))));
     }
 
-    pub(crate) fn set_native_track(&self, generation: u64, index: usize, item: &SongItem, duration: f64) {
+    pub(crate) fn set_native_track(
+        &self,
+        generation: u64,
+        index: usize,
+        item: &SongItem,
+        duration: f64,
+    ) {
         let _ = self.tx.send(Msg::NativeTrack {
-            generation, index, track: Box::new(Track::from(item)), duration,
+            generation,
+            index,
+            track: Box::new(Track::from(item)),
+            duration,
         });
     }
 
@@ -529,10 +548,15 @@ impl Scrobbler {
                 self.now_playing().await;
             }
             Msg::Duration(secs) => {
-                if self.native.is_none() { self.duration = secs; }
+                if self.native.is_none() {
+                    self.duration = secs;
+                }
             }
             Msg::Position(pos) => {
-                if self.native.is_none() && !self.scrobbled && crosses_threshold(pos, self.duration, &self.cfg) {
+                if self.native.is_none()
+                    && !self.scrobbled
+                    && crosses_threshold(pos, self.duration, &self.cfg)
+                {
                     self.scrobbled = true; // latch even on failure — never re-fire per tick
                     self.scrobble().await;
                 }

@@ -4,7 +4,7 @@
 use std::sync::Mutex;
 
 use md5::{Digest, Md5};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 /// Clearing the lyrics cache spares songs whose source was picked by hand in the lyrics footer (or
 /// their timing nudged): those are the user's choices, not a cache.
@@ -492,17 +492,26 @@ impl Db {
     // --- settings ---------------------------------------------------------------------------
 
     pub fn get_setting(&self, key: &str) -> Option<String> {
-        let conn = self.0.lock().unwrap();
-        conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).ok()
+        self.try_get_setting(key).ok().flatten()
     }
 
     pub fn set_setting(&self, key: &str, value: &str) {
+        let _ = self.try_set_setting(key, value);
+    }
+
+    pub fn try_get_setting(&self, key: &str) -> rusqlite::Result<Option<String>> {
         let conn = self.0.lock().unwrap();
-        let _ = conn.execute(
+        conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()
+    }
+
+    pub fn try_set_setting(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        let conn = self.0.lock().unwrap();
+        conn.execute(
             "INSERT INTO settings(key, value) VALUES(?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [key, value],
-        );
+        )?;
+        Ok(())
     }
 
     /// Every setting whose key starts with `prefix`, as `(key, value)`.
@@ -772,6 +781,7 @@ impl Db {
 
     /// A read-only look at the connection, for `backup`, which queries the tables it knows about
     /// itself rather than growing a method here for each one.
+    #[cfg(test)]
     pub fn with_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
@@ -780,8 +790,7 @@ impl Db {
         f(&conn)
     }
 
-    /// The same, inside one transaction: every statement lands or none does. `backup`'s restore is
-    /// the only caller, and a half-applied backup is the one outcome worth ruling out.
+    /// Use one SQLite transaction for a consistent export or an all-or-nothing restore.
     pub fn in_transaction<T>(
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
@@ -1373,8 +1382,13 @@ impl Db {
     /// Atomically create or update an imported playlist. Never modify a manually created
     /// playlist, even if its title happens to match. An unchanged source is a no-op.
     pub fn sync_m3u_playlist(
-        &self, source: &str, title: &str, songs: &[(String, String)],
-        cover: Option<&str>, complete: bool, now: i64,
+        &self,
+        source: &str,
+        title: &str,
+        songs: &[(String, String)],
+        cover: Option<&str>,
+        complete: bool,
+        now: i64,
     ) -> rusqlite::Result<()> {
         let snapshot = serde_json::to_string(&(title, songs, cover))
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
@@ -1383,7 +1397,7 @@ impl Db {
         let existing = {
             let mut stmt = tx.prepare(
                 "SELECT s.playlist_id, s.snapshot FROM local_m3u_sources s
-                 JOIN local_playlists p ON p.id = s.playlist_id WHERE s.source = ?1"
+                 JOIN local_playlists p ON p.id = s.playlist_id WHERE s.source = ?1",
             )?;
             let mut rows = stmt.query([source])?;
             if let Some(row) = rows.next()? {
@@ -1395,27 +1409,35 @@ impl Db {
         let id = match existing {
             Some((_, old)) if !complete || old == snapshot => return Ok(()),
             Some((id, _)) => {
-                tx.execute("UPDATE local_playlists SET title = ?1, updated_at = ?2 WHERE id = ?3",
-                    rusqlite::params![title, now, id])?;
+                tx.execute(
+                    "UPDATE local_playlists SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                    rusqlite::params![title, now, id],
+                )?;
                 id
             }
             None => {
-                tx.execute("INSERT INTO local_playlists(title, created_at, updated_at) VALUES(?1, ?2, ?2)",
-                    rusqlite::params![title, now])?;
+                tx.execute(
+                    "INSERT INTO local_playlists(title, created_at, updated_at) VALUES(?1, ?2, ?2)",
+                    rusqlite::params![title, now],
+                )?;
                 tx.last_insert_rowid()
             }
         };
         // Preserve the row handles and added_at for retained tracks.
         let previous = {
-            let mut stmt = tx.prepare("SELECT video_id FROM local_playlist_tracks WHERE playlist_id = ?1")?;
+            let mut stmt =
+                tx.prepare("SELECT video_id FROM local_playlist_tracks WHERE playlist_id = ?1")?;
             let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let desired: std::collections::HashSet<&str> = songs.iter().map(|(vid, _)| vid.as_str()).collect();
+        let desired: std::collections::HashSet<&str> =
+            songs.iter().map(|(vid, _)| vid.as_str()).collect();
         for vid in previous {
             if !desired.contains(vid.as_str()) {
-                tx.execute("DELETE FROM local_playlist_tracks WHERE playlist_id = ?1 AND video_id = ?2",
-                    rusqlite::params![id, vid])?;
+                tx.execute(
+                    "DELETE FROM local_playlist_tracks WHERE playlist_id = ?1 AND video_id = ?2",
+                    rusqlite::params![id, vid],
+                )?;
             }
         }
         for (pos, (vid, json)) in songs.iter().enumerate() {
@@ -1437,9 +1459,11 @@ impl Db {
 
     pub fn m3u_cover(&self, id: i64) -> Option<String> {
         let conn = self.0.lock().unwrap();
-        let path: String = conn.query_row(
-            "SELECT cover FROM local_m3u_sources WHERE playlist_id = ?1", [id], |r| r.get(0)
-        ).ok()?;
+        let path: String = conn
+            .query_row("SELECT cover FROM local_m3u_sources WHERE playlist_id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .ok()?;
         std::path::Path::new(&path).is_file().then_some(path)
     }
 

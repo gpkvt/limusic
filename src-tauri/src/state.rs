@@ -2188,10 +2188,15 @@ impl AppState {
     /// is loaded, so it can't be issued after this returns.
     pub async fn play_index_at(self: &std::sync::Arc<Self>, index: usize, start: Option<f64>) {
         if self.native_active() {
-            let Some(number) = u32::try_from(index).ok().and_then(|i| i.checked_add(1)) else { return };
+            let Some(number) = u32::try_from(index).ok().and_then(|i| i.checked_add(1)) else {
+                return;
+            };
             if let Some(result) = self.native_control("track", Some(number)).await {
-                if let Err(e) = result { self.emit_notice(&e); }
-                else if let Some(pos) = start { let _ = self.user_seek(pos).await; }
+                if let Err(e) = result {
+                    self.emit_notice(&e);
+                } else if let Some(pos) = start {
+                    let _ = self.user_seek(pos).await;
+                }
             }
             return;
         }
@@ -3731,7 +3736,9 @@ impl AppState {
     /// player (a second webview, created long after the track started) and the main window on a
     /// cold start both have to ask once instead of guessing.
     pub async fn playback_snapshot(&self) -> serde_json::Value {
-        if let Some(snapshot) = self.native_playback_snapshot().await { return snapshot; }
+        if let Some(snapshot) = self.native_playback_snapshot().await {
+            return snapshot;
+        }
         let (speed, semitones, reverb) = self.player.playback_params();
         if let Some(v) = self.link.remote_view().filter(|_| self.showing_remote()) {
             return serde_json::json!({
@@ -4144,7 +4151,10 @@ impl AppState {
         // those can interrupt a remote speaker or cancel a remote track load.
         let in_room = self.lt.in_room().await;
         if !local_auto_pause_allowed(
-            self.dlna_active(), self.native_active(), self.showing_remote(), in_room,
+            self.dlna_active(),
+            self.native_active(),
+            self.showing_remote(),
+            in_room,
         ) {
             self.auto_paused.store(false, Ordering::Relaxed);
             return;
@@ -4193,7 +4203,9 @@ impl AppState {
 
     /// Latest mpv position (secs) — for OS scrubber updates + relative media-key seeks.
     pub fn current_position(&self) -> f64 {
-        if self.native_active() { return self.native_position(); }
+        if self.native_active() {
+            return self.native_position();
+        }
         f64::from_bits(self.latest_position.load(Ordering::SeqCst))
     }
 
@@ -4201,7 +4213,10 @@ impl AppState {
     /// itself no-ops for guests.
     pub async fn next_in_queue(self: &std::sync::Arc<Self>) {
         if let Some(result) = self.native_control("next", None).await {
-            if let Err(e) = result { self.emit_notice(&e); } return;
+            if let Err(e) = result {
+                self.emit_notice(&e);
+            }
+            return;
         }
         if self.link_route(|_| Some(RemoteAction::Next)) {
             return;
@@ -4244,7 +4259,10 @@ impl AppState {
     /// which is where they get the host-only hint.
     pub async fn prev_in_queue(self: &std::sync::Arc<Self>) {
         if let Some(result) = self.native_control("previous", None).await {
-            if let Err(e) = result { self.emit_notice(&e); } return;
+            if let Err(e) = result {
+                self.emit_notice(&e);
+            }
+            return;
         }
         if self.link_route(|_| Some(RemoteAction::Previous)) {
             return;
@@ -4275,7 +4293,9 @@ impl AppState {
     /// Also the queue panel's "Back to …" line (`prev_track_title`), which is why this is public:
     /// that button isn't Previous, so it works however long the new track has been playing.
     pub async fn restore_prev_context(self: &std::sync::Arc<Self>) -> bool {
-        if self.native_active() { return false; }
+        if self.native_active() {
+            return false;
+        }
         if self.lt.is_guest().await {
             return false; // host-driven; the fall-through hits `play_index`, which says so
         }
@@ -4312,7 +4332,10 @@ impl AppState {
     /// all, so when the track list is unchanged this sends a few hundred bytes instead. The UI
     /// keeps the array it already holds (`player.svelte.ts`, `onQueueIndex`).
     async fn emit_queue(&self) {
-        if let Some(snapshot) = self.native_queue_snapshot().await { self.emit_own("queue-changed", snapshot); return; }
+        if let Some(snapshot) = self.native_queue_snapshot().await {
+            self.emit_own("queue-changed", snapshot);
+            return;
+        }
         let q = self.queue.lock().await;
         let fingerprint = queue_fingerprint(&q.items);
         let unchanged =
@@ -4408,7 +4431,9 @@ impl AppState {
     }
 
     pub async fn queue_snapshot(&self) -> serde_json::Value {
-        if let Some(snapshot) = self.native_queue_snapshot().await { return snapshot; }
+        if let Some(snapshot) = self.native_queue_snapshot().await {
+            return snapshot;
+        }
         if let Some(v) = self.link.remote_view().filter(|_| self.showing_remote()) {
             return remote_queue_json(&v);
         }
@@ -6003,7 +6028,10 @@ impl AppState {
     /// editing outside a session). The currently playing index can't be removed; a guest's
     /// removal goes to the host when the room lets guests control it, and is dropped otherwise.
     pub async fn remove_from_queue(self: &std::sync::Arc<Self>, index: usize) {
-        if self.native_active() { self.emit_notice("The native speaker queue cannot be edited."); return; }
+        if self.native_active() {
+            self.emit_notice("The native speaker queue cannot be edited.");
+            return;
+        }
         if self.link_route(|v| {
             remote_row(v, index).map(|(index, id)| RemoteAction::Remove { index, id })
         }) {
@@ -6120,7 +6148,10 @@ impl AppState {
     /// a playlist track, so Clear queue leaves it. Adopt-the-block-you-land-in only if that reads
     /// wrong in practice.
     pub async fn move_in_queue(self: &std::sync::Arc<Self>, from: usize, to: usize) {
-        if self.native_active() { self.emit_notice("The native speaker queue cannot be edited."); return; }
+        if self.native_active() {
+            self.emit_notice("The native speaker queue cannot be edited.");
+            return;
+        }
         if self.link_route(|v| {
             let offset = v.status.as_ref()?.offset;
             Some(RemoteAction::Move { from: offset + from, to: offset + to })
@@ -6174,7 +6205,10 @@ impl AppState {
     /// Remove every upcoming track the user queued by hand, both "Play next" and "Add to queue"
     /// (the panel's Clear queue). Played/playing items and the playlist context stay.
     pub async fn clear_queued(self: &std::sync::Arc<Self>) {
-        if self.native_active() { self.emit_notice("The native speaker queue cannot be edited."); return; }
+        if self.native_active() {
+            self.emit_notice("The native speaker queue cannot be edited.");
+            return;
+        }
         if self.link_route(|_| Some(RemoteAction::ClearQueued)) {
             return;
         }
@@ -7738,7 +7772,10 @@ mod tests {
         for flags in 0u8..16 {
             assert_eq!(
                 super::local_auto_pause_allowed(
-                    flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, flags & 8 != 0,
+                    flags & 1 != 0,
+                    flags & 2 != 0,
+                    flags & 4 != 0,
+                    flags & 8 != 0,
                 ),
                 flags == 0,
                 "output flags {flags:04b}",

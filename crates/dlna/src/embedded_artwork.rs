@@ -11,7 +11,9 @@ fn be32(bytes: &[u8]) -> Option<usize> {
 
 fn syncsafe(bytes: &[u8]) -> Option<usize> {
     let bytes = bytes.get(..4)?;
-    if bytes.iter().any(|b| b & 0x80 != 0) { return None; }
+    if bytes.iter().any(|b| b & 0x80 != 0) {
+        return None;
+    }
     Some(bytes.iter().fold(0usize, |n, b| (n << 7) | usize::from(*b)))
 }
 
@@ -29,7 +31,9 @@ fn apic(frame: &[u8]) -> Option<&[u8]> {
     let encoding = *frame.first()?;
     let mime_end = frame.get(1..)?.iter().position(|b| *b == 0)? + 1;
     let kind = *frame.get(mime_end + 1)?;
-    if kind != 3 && kind != 0 { return None; } // front cover or other
+    if kind != 3 && kind != 0 {
+        return None;
+    } // front cover or other
     let description = frame.get(mime_end + 2..)?;
     let skip = match encoding {
         0 | 3 => description.iter().position(|b| *b == 0)? + 1,
@@ -43,13 +47,17 @@ fn id3_picture(bytes: &[u8]) -> Option<&[u8]> {
     let header = bytes.get(..10)?;
     let version = header[3];
     // Skip tag-level unsynchronisation/extended headers, which require decoding.
-    if !matches!(version, 3 | 4) || header[5] & 0xc0 != 0 { return None; }
+    if !matches!(version, 3 | 4) || header[5] & 0xc0 != 0 {
+        return None;
+    }
     let size = syncsafe(&header[6..10])?;
     // A picture frame can be complete even when subsequent tag padding is not.
     let mut frames = bytes.get(10..10 + size.min(bytes.len() - 10))?;
     while frames.len() >= 10 {
         let header = take(&mut frames, 10)?;
-        if header[0] == 0 { break; }
+        if header[0] == 0 {
+            break;
+        }
         let size = if version == 4 { syncsafe(&header[4..8])? } else { be32(&header[4..8])? };
         let frame = take(&mut frames, size)?;
         if &header[..4] == b"APIC" && header[9] == 0 {
@@ -66,7 +74,8 @@ fn flac_picture(bytes: &[u8]) -> Option<&[u8]> {
     while blocks.len() >= 4 {
         let header = take(&mut blocks, 4)?;
         let last = header[0] & 0x80 != 0;
-        let size = (usize::from(header[1]) << 16) | (usize::from(header[2]) << 8) | usize::from(header[3]);
+        let size =
+            (usize::from(header[1]) << 16) | (usize::from(header[2]) << 8) | usize::from(header[3]);
         let mut block = take(&mut blocks, size)?;
         if header[0] & 0x7f == 6 {
             let kind = take_be32(&mut block)?;
@@ -77,18 +86,26 @@ fn flac_picture(bytes: &[u8]) -> Option<&[u8]> {
             take(&mut block, 16)?; // width, height, depth and palette size
             let length = take_be32(&mut block)?;
             let image = take(&mut block, length)?;
-            if matches!(kind, 0 | 3) && artwork_extension(image).is_some() { return Some(image); }
+            if matches!(kind, 0 | 3) && artwork_extension(image).is_some() {
+                return Some(image);
+            }
         }
-        if last { break; }
+        if last {
+            break;
+        }
     }
     None
 }
 
 pub(super) fn extract(bytes: &[u8]) -> Option<(Vec<u8>, &'static str)> {
     let bytes = &bytes[..bytes.len().min(MAX_PREFIX)];
-    let image = if bytes.starts_with(b"ID3") { id3_picture(bytes)? }
-        else if bytes.starts_with(b"fLaC") { flac_picture(bytes)? }
-        else { return None };
+    let image = if bytes.starts_with(b"ID3") {
+        id3_picture(bytes)?
+    } else if bytes.starts_with(b"fLaC") {
+        flac_picture(bytes)?
+    } else {
+        return None;
+    };
     Some((image.to_vec(), artwork_extension(image)?))
 }
 

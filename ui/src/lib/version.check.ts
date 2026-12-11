@@ -24,4 +24,6 @@ ok(isPrerelease('1.1.0-rc.1') && !isPrerelease('1.1.0'), 'isPrerelease');
 ok(isForkBuild('1.6.2-pr.29') && !isForkBuild('1.6.2-rc.29'), 'fork build recognition');
 ok(displayVersion('1.6.2-pr.29') === '1.6.2-pr#29', 'fork display version');
 ok(displayVersion('1.6.2-rc.2') === '1.6.2-rc.2', 'ordinary versions unchanged');
+ok(isForkBuild('1.6.0-rc.3-pr.42'), 'fork release candidate recognition');
+ok(displayVersion('1.6.0-rc.3-pr.42') === '1.6.0-rc.3-pr#42', 'fork release candidate display');
 console.log('ok');

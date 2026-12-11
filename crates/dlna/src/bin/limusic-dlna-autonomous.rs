@@ -12,9 +12,12 @@ const MAX_TRACKS: usize = 64;
 fn http_url(value: &str) -> Result<Url> {
     let url = Url::parse(value).context("invalid HTTP audio URL")?;
     ensure!(
-        url.scheme() == "http" && url.host_str().is_some()
-            && url.username().is_empty() && url.password().is_none()
-            && url.query().is_none() && url.fragment().is_none(),
+        url.scheme() == "http"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
         "use an HTTP audio URL without credentials, query parameters or fragments"
     );
     Ok(url)
@@ -36,10 +39,7 @@ fn concat_filter(count: usize) -> String {
 
 /// Encode once, before touching the speaker. Cap output memory and conversion time.
 async fn prepare(files: &[PathBuf]) -> Result<Bytes> {
-    ensure!(
-        !files.is_empty() && files.len() <= MAX_TRACKS,
-        "expected 1 to 64 local audio files"
-    );
+    ensure!(!files.is_empty() && files.len() <= MAX_TRACKS, "expected 1 to 64 local audio files");
     let mut command = Command::new("ffmpeg");
     command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-xerror"]);
     for file in files {
@@ -51,9 +51,27 @@ async fn prepare(files: &[PathBuf]) -> Result<Bytes> {
         .arg("-filter_complex")
         .arg(concat_filter(files.len()))
         .args([
-            "-map", "[out]", "-map_metadata", "-1", "-map_chapters", "-1",
-            "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-            "-id3v2_version", "0", "-write_xing", "0", "-f", "mp3", "pipe:1",
+            "-map",
+            "[out]",
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-id3v2_version",
+            "0",
+            "-write_xing",
+            "0",
+            "-f",
+            "mp3",
+            "pipe:1",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -143,8 +161,13 @@ async fn main() -> Result<()> {
             let signal = tokio::spawn(shutdown_signal());
             let result = match start(&renderer, relay.url()).await {
                 Ok(()) => {
-                    println!("Playing on {}. No track-advance commands will be sent.", renderer.name);
-                    println!("Relay host must stay online; Ctrl+C or SIGTERM stops the owned stream.");
+                    println!(
+                        "Playing on {}. No track-advance commands will be sent.",
+                        renderer.name
+                    );
+                    println!(
+                        "Relay host must stay online; Ctrl+C or SIGTERM stops the owned stream."
+                    );
                     match signal.await {
                         Ok(result) => result,
                         Err(error) => Err(error.into()),

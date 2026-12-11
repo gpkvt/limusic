@@ -20,7 +20,12 @@ pub(super) struct Output {
     native_generation: AtomicU64,
     native_position: AtomicU64,
     artwork_slots: tokio::sync::Semaphore,
-    artwork_indexes: Mutex<std::collections::HashMap<(String, Ipv4Addr), (std::time::Instant, std::sync::Arc<limusic_dlna::ArtworkIndex>)>>,
+    artwork_indexes: Mutex<
+        std::collections::HashMap<
+            (String, Ipv4Addr),
+            (std::time::Instant, std::sync::Arc<limusic_dlna::ArtworkIndex>),
+        >,
+    >,
     artwork_hints: Mutex<std::collections::HashMap<(String, String), String>>,
 }
 
@@ -86,8 +91,13 @@ struct NativeListenClock {
 }
 
 impl NativeListenClock {
-    fn observe(&mut self, index: usize, playing: bool, pos: Option<f64>,
-               now: std::time::Instant) -> bool {
+    fn observe(
+        &mut self,
+        index: usize,
+        playing: bool,
+        pos: Option<f64>,
+        now: std::time::Instant,
+    ) -> bool {
         if self.index != Some(index) {
             *self = Self { index: Some(index), ..Self::default() };
         }
@@ -136,7 +146,12 @@ fn playlist_parts(id: &str) -> Result<(String, String, String), String> {
     let raw = id.strip_prefix(DLNA_PLAYLIST_PREFIX).ok_or("Not a DLNA playlist")?;
     let (server, folder, name): (String, String, String) =
         serde_json::from_str(raw).map_err(|_| "Invalid DLNA playlist ID")?;
-    if server.is_empty() || folder.is_empty() || server.len() > 4096 || folder.len() > 4096 || name.len() > 4096 {
+    if server.is_empty()
+        || folder.is_empty()
+        || server.len() > 4096
+        || folder.len() > 4096
+        || name.len() > 4096
+    {
         return Err("Invalid DLNA playlist ID".into());
     }
     Ok((server, folder, name))
@@ -157,19 +172,36 @@ fn cached_artwork(dir: &std::path::Path, key: &str) -> Option<String> {
     })
 }
 
-fn native_rows(id: &str, server: &MediaServer, dir: &std::path::Path, entries: &[limusic_dlna::MediaEntry]) -> Vec<SongItem> {
-    entries.iter().enumerate().map(|(index, entry)| SongItem {
-        video_id: format!("{DLNA_TRACK_PREFIX}{}", serde_json::json!([id, index, entry.id])),
-        title: entry.title.clone(), artists: entry.artist.clone(),
-        thumbnail: entry.artwork.as_ref().and_then(|url| cached_artwork(dir, &artwork_key("image", server, url)))
-            .or_else(|| cached_artwork(dir, &artwork_key("embedded", server, &entry.id))),
-        album: entry.album.clone(), duration: entry.duration.as_deref().and_then(seconds).map(|s| {
-            let s = s as u64;
-            if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) }
-            else { format!("{}:{:02}", s / 60, s % 60) }
-        }),
-        ..Default::default()
-    }).collect()
+fn native_rows(
+    id: &str,
+    server: &MediaServer,
+    dir: &std::path::Path,
+    entries: &[limusic_dlna::MediaEntry],
+) -> Vec<SongItem> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| SongItem {
+            video_id: format!("{DLNA_TRACK_PREFIX}{}", serde_json::json!([id, index, entry.id])),
+            title: entry.title.clone(),
+            artists: entry.artist.clone(),
+            thumbnail: entry
+                .artwork
+                .as_ref()
+                .and_then(|url| cached_artwork(dir, &artwork_key("image", server, url)))
+                .or_else(|| cached_artwork(dir, &artwork_key("embedded", server, &entry.id))),
+            album: entry.album.clone(),
+            duration: entry.duration.as_deref().and_then(seconds).map(|s| {
+                let s = s as u64;
+                if s >= 3600 {
+                    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+                } else {
+                    format!("{}:{:02}", s / 60, s % 60)
+                }
+            }),
+            ..Default::default()
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -309,11 +341,18 @@ impl AppState {
     }
 
     #[cfg(target_os = "linux")]
-    async fn autonomous_handoff(self: &Arc<Self>, udn: &str, count: usize) -> anyhow::Result<usize> {
+    async fn autonomous_handoff(
+        self: &Arc<Self>,
+        udn: &str,
+        count: usize,
+    ) -> anyhow::Result<usize> {
         use crate::dlna_autonomous as autonomous;
         anyhow::ensure!((1..=64).contains(&count), "Choose between 1 and 64 tracks");
         let _switch = self.dlna.switch.lock().await;
-        anyhow::ensure!(!self.showing_remote() && !self.lt.in_room().await, "Leave shared listening first");
+        anyhow::ensure!(
+            !self.showing_remote() && !self.lt.in_room().await,
+            "Leave shared listening first"
+        );
         let (speed, semitones, reverb) = self.player.playback_params();
         anyhow::ensure!(
             speed == 1.0 && semitones == 0 && !reverb.enabled && !self.karaoke_active(),
@@ -322,8 +361,15 @@ impl AppState {
         let root = self.autonomous_root()?;
         let _lease = autonomous::prepare_lease(&root)?;
         autonomous::reset(&root)?;
-        let candidate = self.dlna.devices.lock().await.iter().find(|r| r.udn == udn)
-            .cloned().ok_or_else(|| anyhow::anyhow!("Speaker not found; refresh devices"))?;
+        let candidate = self
+            .dlna
+            .devices
+            .lock()
+            .await
+            .iter()
+            .find(|r| r.udn == udn)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Speaker not found; refresh devices"))?;
         let renderer = limusic_dlna::renderer_at(candidate.description_url()).await?;
         anyhow::ensure!(renderer.udn == candidate.udn, "Speaker identity changed; refresh devices");
         let relay_port = port("LIMUSIC_DLNA_RELAY_PORT", 8765).map_err(|e| anyhow::anyhow!(e))?;
@@ -360,16 +406,26 @@ impl AppState {
         let mut bytes = 0u64;
         for (index, item) in items.iter().enumerate() {
             anyhow::ensure!(self.generation.load(Ordering::SeqCst) == gen, "Playback superseded");
-            let _ = self.app.emit("dlna-autonomous-progress", serde_json::json!({
-                "current": index + 1, "total": items.len(),
-            }));
-            let data = self.resolve(&item.video_id, item.is_upload,
-                parse_duration_ms(item.duration.as_deref()) / 1000).await?;
+            let _ = self.app.emit(
+                "dlna-autonomous-progress",
+                serde_json::json!({
+                    "current": index + 1, "total": items.len(),
+                }),
+            );
+            let data = self
+                .resolve(
+                    &item.video_id,
+                    item.is_upload,
+                    parse_duration_ms(item.duration.as_deref()) / 1000,
+                )
+                .await?;
             let (dir, _) = self.prepare_mp3(&data, gen).await?;
             let mut file = std::fs::File::open(dir.path().join("track.mp3"))?;
             let size = file.metadata()?.len();
-            anyhow::ensure!(size > 0 && size <= MAX_MP3 - bytes,
-                "Autonomous playlist exceeds 128 MiB; choose fewer tracks");
+            anyhow::ensure!(
+                size > 0 && size <= MAX_MP3 - bytes,
+                "Autonomous playlist exceeds 128 MiB; choose fewer tracks"
+            );
             bytes += std::io::copy(&mut file, prepared.as_file_mut())?;
             anyhow::ensure!(bytes <= MAX_MP3, "Autonomous playlist exceeds 128 MiB");
         }
@@ -384,7 +440,9 @@ impl AppState {
             port: relay_port,
             tracks: items.len(),
         };
-        let result = autonomous::launch(&root, &request, || self.generation.load(Ordering::SeqCst) == gen).await;
+        let result =
+            autonomous::launch(&root, &request, || self.generation.load(Ordering::SeqCst) == gen)
+                .await;
         if let Err(error) = result {
             // The worker closes its own relay on cancellation. If it never started,
             // do not leave prepared audio behind. A late worker is cancelled by the marker.
@@ -396,7 +454,8 @@ impl AppState {
         if self.generation.load(Ordering::SeqCst) != gen {
             // A newer desktop play request won the race after the worker became ready.
             drop(session);
-            let _ = std::fs::OpenOptions::new().write(true).create_new(true).open(root.join("stop"));
+            let _ =
+                std::fs::OpenOptions::new().write(true).create_new(true).open(root.join("stop"));
             anyhow::bail!("Playback superseded");
         }
         session.renderer = None;
@@ -436,7 +495,9 @@ impl AppState {
 
     pub(crate) async fn set_output_volume(&self, volume: i64) -> Result<(), String> {
         let volume = volume.clamp(0, 100);
-        if let Some(result) = self.native_control("volume", Some(volume as u32)).await { return result; }
+        if let Some(result) = self.native_control("volume", Some(volume as u32)).await {
+            return result;
+        }
         let session = self.dlna.session.lock().await;
         if let Some(renderer) = &session.renderer {
             renderer.set_volume(volume as u8).await.map_err(|e| e.to_string())?;
@@ -549,14 +610,21 @@ impl AppState {
     }
 
     pub(crate) async fn dlna_search_playlists(
-        &self, server_id: &str, folder: &str, offset: u32, generic: bool,
+        &self,
+        server_id: &str,
+        folder: &str,
+        offset: u32,
+        generic: bool,
     ) -> Result<MediaPage, String> {
         let server = self.native_server(server_id).await?;
-        let page = server.search_playlists(folder, offset, generic).await.map_err(|e| e.to_string())?;
+        let page =
+            server.search_playlists(folder, offset, generic).await.map_err(|e| e.to_string())?;
         let mut hints = self.dlna.artwork_hints.lock().await;
         for entry in &page.entries {
             if let Some(url) = &entry.artwork {
-                if hints.len() >= 4096 { hints.clear(); }
+                if hints.len() >= 4096 {
+                    hints.clear();
+                }
                 hints.insert((server.udn.clone(), entry.id.clone()), url.clone());
             }
         }
@@ -579,15 +647,19 @@ impl AppState {
             .find(|s| s.udn == server_id)
             .cloned()
             .ok_or("Media server is no longer available. Refresh devices.")?;
-        let page = server.browse_library(folder, offset, requested_count.unwrap_or(32))
-            .await.map_err(|error| error.to_string())?;
+        let page = server
+            .browse_library(folder, offset, requested_count.unwrap_or(32))
+            .await
+            .map_err(|error| error.to_string())?;
         // Some servers expose art in BrowseDirectChildren but omit it from
         // BrowseMetadata. Remember these validated URLs without fetching images.
         let mut hints = self.dlna.artwork_hints.lock().await;
         for entry in page.entries.iter().filter(|e| e.folder) {
             let key = (server.udn.clone(), entry.id.clone());
             if let Some(url) = &entry.artwork {
-                if hints.len() >= 4096 { hints.clear(); }
+                if hints.len() >= 4096 {
+                    hints.clear();
+                }
                 hints.insert(key, url.clone());
             } else {
                 hints.remove(&key);
@@ -605,7 +677,11 @@ impl AppState {
     }
 
     async fn native_remote(&self) -> Option<NativeQueueRemote> {
-        self.dlna.native_queue.lock().await.clone()
+        self.dlna
+            .native_queue
+            .lock()
+            .await
+            .clone()
             .filter(|q| q.generation == self.generation.load(Ordering::SeqCst))
     }
 
@@ -614,16 +690,26 @@ impl AppState {
     }
 
     pub(super) async fn native_playback_snapshot(&self) -> Option<serde_json::Value> {
-        self.native_remote().await.map(|q| q.playback_json(self.output_volume(), self.player.playback_params().2))
+        self.native_remote()
+            .await
+            .map(|q| q.playback_json(self.output_volume(), self.player.playback_params().2))
     }
 
     async fn native_server(&self, server_id: &str) -> Result<MediaServer, String> {
-        if let Some(server) = self.dlna.servers.lock().await.iter().find(|s| s.udn == server_id).cloned() {
+        if let Some(server) =
+            self.dlna.servers.lock().await.iter().find(|s| s.udn == server_id).cloned()
+        {
             return Ok(server);
         }
         let _ = self.dlna_discover().await?;
-        self.dlna.servers.lock().await.iter().find(|s| s.udn == server_id)
-            .cloned().ok_or("Media server is no longer available. Refresh DLNA library.".into())
+        self.dlna
+            .servers
+            .lock()
+            .await
+            .iter()
+            .find(|s| s.udn == server_id)
+            .cloned()
+            .ok_or("Media server is no longer available. Refresh DLNA library.".into())
     }
 
     fn expose_dlna_artwork(&self, path: String) -> Option<String> {
@@ -636,11 +722,20 @@ impl AppState {
         Some(path)
     }
 
-    async fn cache_dlna_artwork(&self, server: &MediaServer, url: &str, key: &str) -> Option<String> {
+    async fn cache_dlna_artwork(
+        &self,
+        server: &MediaServer,
+        url: &str,
+        key: &str,
+    ) -> Option<String> {
         let dir = crate::local::covers_dir(&self.app);
-        if let Some(path) = cached_artwork(&dir, key) { return self.expose_dlna_artwork(path); }
+        if let Some(path) = cached_artwork(&dir, key) {
+            return self.expose_dlna_artwork(path);
+        }
         let _slot = self.dlna.artwork_slots.acquire().await.ok()?;
-        if let Some(path) = cached_artwork(&dir, key) { return self.expose_dlna_artwork(path); }
+        if let Some(path) = cached_artwork(&dir, key) {
+            return self.expose_dlna_artwork(path);
+        }
         let (bytes, ext) = server.download_artwork(url).await.ok()?;
         self.store_dlna_artwork(key, &bytes, ext)
     }
@@ -657,16 +752,25 @@ impl AppState {
         cached_artwork(&dir, key).and_then(|path| self.expose_dlna_artwork(path))
     }
 
-
-    async fn dlna_artwork_index(&self, server: &MediaServer) -> Option<std::sync::Arc<limusic_dlna::ArtworkIndex>> {
+    async fn dlna_artwork_index(
+        &self,
+        server: &MediaServer,
+    ) -> Option<std::sync::Arc<limusic_dlna::ArtworkIndex>> {
         let key = (server.udn.clone(), server.address);
         let mut indexes = self.dlna.artwork_indexes.lock().await;
         if let Some((created, index)) = indexes.get(&key) {
-            if created.elapsed() < Duration::from_secs(300) { return Some(index.clone()); }
+            if created.elapsed() < Duration::from_secs(300) {
+                return Some(index.clone());
+            }
         }
-        let index = tokio::time::timeout(Duration::from_secs(8), server.indexed_artwork()).await.ok()?.ok()?;
+        let index = tokio::time::timeout(Duration::from_secs(8), server.indexed_artwork())
+            .await
+            .ok()?
+            .ok()?;
         let index = std::sync::Arc::new(index);
-        if indexes.len() >= 32 { indexes.clear(); }
+        if indexes.len() >= 32 {
+            indexes.clear();
+        }
         indexes.insert(key, (std::time::Instant::now(), index.clone()));
         Some(index)
     }
@@ -676,9 +780,16 @@ impl AppState {
         let server = self.native_server(&server_id).await?;
         let dir = crate::local::covers_dir(&self.app);
         let key = artwork_key("folder", &server, &folder);
-        if let Some(path) = cached_artwork(&dir, &key) { return Ok(self.expose_dlna_artwork(path)); }
-        let hint = self.dlna.artwork_hints.lock().await
-            .get(&(server.udn.clone(), folder.clone())).cloned();
+        if let Some(path) = cached_artwork(&dir, &key) {
+            return Ok(self.expose_dlna_artwork(path));
+        }
+        let hint = self
+            .dlna
+            .artwork_hints
+            .lock()
+            .await
+            .get(&(server.udn.clone(), folder.clone()))
+            .cloned();
         if let Some(url) = hint {
             if let Some(path) = self.cache_dlna_artwork(&server, &url, &key).await {
                 return Ok(Some(path));
@@ -708,9 +819,14 @@ impl AppState {
         for entry in samples {
             let track_key = artwork_key("embedded", &server, &entry.id);
             let _slot = self.dlna.artwork_slots.acquire().await.map_err(|e| e.to_string())?;
-            if let Some(path) = cached_artwork(&dir, &key) { return Ok(self.expose_dlna_artwork(path)); }
+            if let Some(path) = cached_artwork(&dir, &key) {
+                return Ok(self.expose_dlna_artwork(path));
+            }
             if let Some(path) = cached_artwork(&dir, &track_key) {
-                if let (Ok(bytes), Some(ext)) = (std::fs::read(&path), std::path::Path::new(&path).extension().and_then(|v| v.to_str())) {
+                if let (Ok(bytes), Some(ext)) = (
+                    std::fs::read(&path),
+                    std::path::Path::new(&path).extension().and_then(|v| v.to_str()),
+                ) {
                     if let Some(path) = self.store_dlna_artwork(&key, &bytes, ext) {
                         return Ok(Some(path));
                     }
@@ -745,7 +861,10 @@ impl AppState {
         }
     }
 
-    pub(crate) async fn native_playlist_page(&self, id: &str) -> Result<innertube::PlaylistPage, String> {
+    pub(crate) async fn native_playlist_page(
+        &self,
+        id: &str,
+    ) -> Result<innertube::PlaylistPage, String> {
         let (server_id, folder, title) = playlist_parts(id)?;
         let server = self.native_server(&server_id).await?;
         // Recovered folders may exceed the renderer's native queue capacity.
@@ -761,11 +880,14 @@ impl AppState {
         if entries.iter().any(|entry| entry.artwork.is_none()) {
             if let Some(index) = self.dlna_artwork_index(&server).await {
                 for entry in &mut entries {
-                    if entry.artwork.is_none() { entry.artwork = index.cover(entry); }
+                    if entry.artwork.is_none() {
+                        entry.artwork = index.cover(entry);
+                    }
                 }
             }
         }
-        let urls: Vec<String> = entries.iter()
+        let urls: Vec<String> = entries
+            .iter()
             .filter_map(|entry| entry.artwork.clone())
             .filter(|url| seen.insert(url.clone()))
             .collect();
@@ -774,7 +896,8 @@ impl AppState {
         let artwork = self.cache_track_artworks(&server, &urls);
         let _ = tokio::time::timeout(Duration::from_secs(6), async {
             tokio::join!(artwork, self.dlna_playlist_cover(id))
-        }).await;
+        })
+        .await;
         let items = native_rows(id, &server, &dir, &entries);
         let thumbnail = cached_artwork(&dir, &artwork_key("folder", &server, &folder))
             .and_then(|path| self.expose_dlna_artwork(path))
@@ -786,22 +909,41 @@ impl AppState {
             None => "",
         };
         Ok(innertube::PlaylistPage {
-            title: Some(title), subtitle: Some(format!("{} • {} tracks{source}", server.name, items.len())),
-            thumbnail, description: None, privacy: None, cover: None, items,
-            continuation: None, owned: false, collaborative: false, contributor: false,
-            sort_menu: None, suggestions: None,
+            title: Some(title),
+            subtitle: Some(format!("{} • {} tracks{source}", server.name, items.len())),
+            thumbnail,
+            description: None,
+            privacy: None,
+            cover: None,
+            items,
+            continuation: None,
+            owned: false,
+            collaborative: false,
+            contributor: false,
+            sort_menu: None,
+            suggestions: None,
         })
     }
 
     pub(crate) async fn dlna_play_server_playlist(
-        &self, server_id: &str, folder: &str, speaker_id: &str,
+        &self,
+        server_id: &str,
+        folder: &str,
+        speaker_id: &str,
     ) -> Result<usize, String> {
-        let id = format!("{DLNA_PLAYLIST_PREFIX}{}", serde_json::json!([server_id, folder, "DLNA playlist"]));
+        let id = format!(
+            "{DLNA_PLAYLIST_PREFIX}{}",
+            serde_json::json!([server_id, folder, "DLNA playlist"])
+        );
         self.play_native(&id, None, None, false, Some(speaker_id)).await
     }
 
     pub(crate) async fn play_native(
-        &self, id: &str, requested: Option<&[SongItem]>, start: Option<usize>, shuffle: bool,
+        &self,
+        id: &str,
+        requested: Option<&[SongItem]>,
+        start: Option<usize>,
+        shuffle: bool,
         speaker_id: Option<&str>,
     ) -> Result<usize, String> {
         let requested_gen = self.generation.load(Ordering::SeqCst);
@@ -809,20 +951,31 @@ impl AppState {
         let server = self.native_server(&server_id).await?;
         let playlist = server.native_playlist(&folder).await.map_err(|e| e.to_string())?;
         // No artwork I/O on the handoff path: reuse files fetched while browsing.
-        let rows = native_rows(id, &server, &crate::local::covers_dir(&self.app), playlist.entries());
+        let rows =
+            native_rows(id, &server, &crate::local::covers_dir(&self.app), playlist.entries());
         crate::local::allow_covers(&self.app, &rows);
         let mut order: Vec<usize> = (0..rows.len()).collect();
         if let Some(requested) = requested {
-            order = requested.iter().map(|row| rows.iter().position(|r| r.video_id == row.video_id)
-                .ok_or("Playlist changed; refresh it before playing")).collect::<Result<Vec<_>, _>>()?;
+            order = requested
+                .iter()
+                .map(|row| {
+                    rows.iter()
+                        .position(|r| r.video_id == row.video_id)
+                        .ok_or("Playlist changed; refresh it before playing")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
         }
         let start = start.unwrap_or(0);
-        if start >= order.len() { return Err("Invalid playlist start".into()); }
+        if start >= order.len() {
+            return Err("Invalid playlist start".into());
+        }
         let start = if shuffle {
             use rand::seq::SliceRandom;
             order.shuffle(&mut rand::thread_rng());
             0
-        } else { start };
+        } else {
+            start
+        };
         let playlist = playlist.reordered(&server, &order).map_err(|e| e.to_string())?;
         let items: Vec<_> = order.iter().map(|i| rows[*i].clone()).collect();
         let _switch = self.dlna.switch.lock().await;
@@ -835,13 +988,21 @@ impl AppState {
         }
         let _load = self.reload_mutex.lock().await;
         let mut session = self.dlna.session.lock().await;
-        let selected = session.renderer.as_ref().filter(|r| speaker_id.is_none_or(|id| id == r.udn))
+        let selected = session
+            .renderer
+            .as_ref()
+            .filter(|r| speaker_id.is_none_or(|id| id == r.udn))
             .ok_or("Select a DLNA speaker first.")?;
-        let renderer = limusic_dlna::renderer_at(selected.description_url()).await.map_err(|e| e.to_string())?;
-        if renderer.udn != selected.udn { return Err("Speaker identity changed. Refresh devices.".into()); }
+        let renderer = limusic_dlna::renderer_at(selected.description_url())
+            .await
+            .map_err(|e| e.to_string())?;
+        if renderer.udn != selected.udn {
+            return Err("Speaker identity changed. Refresh devices.".into());
+        }
         renderer.check_native_playlist(&playlist).await.map_err(|e| e.to_string())?;
         let gen = requested_gen + 1;
-        self.generation.compare_exchange(requested_gen, gen, Ordering::SeqCst, Ordering::SeqCst)
+        self.generation
+            .compare_exchange(requested_gen, gen, Ordering::SeqCst, Ordering::SeqCst)
             .map_err(|_| "Playback changed while opening the playlist.")?;
         self.dlna.native_generation.store(u64::MAX, Ordering::SeqCst);
         if let Some(old) = self.dlna.native_queue.lock().await.take() {
@@ -851,27 +1012,46 @@ impl AppState {
         self.dlna_play_state(false);
         result.map_err(|e| e.to_string())?;
         let result = async {
-            if !self.dlna_wants_playback(gen) { return Err("Playback superseded".into()); }
+            if !self.dlna_wants_playback(gen) {
+                return Err("Playback superseded".into());
+            }
             let state = renderer.state().await.map_err(|e| e.to_string())?;
-            if !self.dlna_wants_playback(gen) { return Err("Playback superseded".into()); }
+            if !self.dlna_wants_playback(gen) {
+                return Err("Playback superseded".into());
+            }
             if !matches!(state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") {
                 renderer.stop().await.map_err(|e| e.to_string())?;
             }
-            renderer.play_native_playlist_at(&playlist, start, || self.dlna_wants_playback(gen))
-                .await.map_err(|e| e.to_string())
-        }.await;
+            renderer
+                .play_native_playlist_at(&playlist, start, || self.dlna_wants_playback(gen))
+                .await
+                .map_err(|e| e.to_string())
+        }
+        .await;
         drop(session);
         let uri = match result {
             Ok(uri) => uri,
             Err(error) => {
-                if self.generation.load(Ordering::SeqCst) == gen { self.emit_own_playback().await; }
+                if self.generation.load(Ordering::SeqCst) == gen {
+                    self.emit_own_playback().await;
+                }
                 return Err(error);
             }
         };
         let queue = NativeQueueRemote {
-            renderer, uri, generation: gen, source_id: id.into(), source_name: title,
-            items, index: start, playing: true, position: 0.0, duration: 0.0, shuffle,
-            unavailable: false, listen: NativeListenClock::default(),
+            renderer,
+            uri,
+            generation: gen,
+            source_id: id.into(),
+            source_name: title,
+            items,
+            index: start,
+            playing: true,
+            position: 0.0,
+            duration: 0.0,
+            shuffle,
+            unavailable: false,
+            listen: NativeListenClock::default(),
         };
         self.dlna.native_position.store(0, Ordering::Relaxed);
         *self.dlna.native_queue.lock().await = Some(queue.clone());
@@ -881,7 +1061,9 @@ impl AppState {
     }
 
     fn publish_native(&self, queue: &NativeQueueRemote, changed: bool) {
-        if self.generation.load(Ordering::SeqCst) != queue.generation { return; }
+        if self.generation.load(Ordering::SeqCst) != queue.generation {
+            return;
+        }
         self.dlna.native_position.store(queue.position.to_bits(), Ordering::Relaxed);
         if changed {
             self.emit_own("queue-changed", queue.queue_json());
@@ -896,7 +1078,9 @@ impl AppState {
         self.emit_own("playback-state", if queue.playing { "playing" } else { "paused" });
         self.media_set_playing(queue.playing);
         crate::tray::set_playing(&self.app, queue.playing);
-        if let Some(m) = &self.media { m.set_duration(queue.duration, 1.0); }
+        if let Some(m) = &self.media {
+            m.set_duration(queue.duration, 1.0);
+        }
     }
 
     async fn poll_native(&self) {
@@ -906,7 +1090,8 @@ impl AppState {
             let position = queue.renderer.native_queue_position(&queue.uri).await?;
             let volume = queue.renderer.volume().await.ok();
             Ok::<_, anyhow::Error>((position, volume))
-        }).await;
+        })
+        .await;
         let old_index = queue.index;
         let mut observation = None;
         match sample {
@@ -917,10 +1102,17 @@ impl AppState {
                     observation = Some(position);
                 }
                 queue.position = position.unwrap_or(0.0);
-                queue.duration = duration.as_deref().and_then(seconds).filter(|d| *d > 0.0)
-                    .unwrap_or_else(|| queue.items.get(queue.index)
-                        .map(|item| parse_duration_ms(item.duration.as_deref()) as f64 / 1000.0)
-                        .unwrap_or(0.0));
+                queue.duration = duration
+                    .as_deref()
+                    .and_then(seconds)
+                    .filter(|d| *d > 0.0)
+                    .unwrap_or_else(|| {
+                        queue
+                            .items
+                            .get(queue.index)
+                            .map(|item| parse_duration_ms(item.duration.as_deref()) as f64 / 1000.0)
+                            .unwrap_or(0.0)
+                    });
                 queue.playing = state == "PLAYING";
                 queue.unavailable = false;
                 if let Some(volume) = volume {
@@ -930,25 +1122,44 @@ impl AppState {
                 }
             }
             _ => {
-                if !queue.unavailable { self.emit_notice("Native speaker queue unavailable; playback controls will verify ownership before sending commands."); }
+                if !queue.unavailable {
+                    self.emit_notice("Native speaker queue unavailable; playback controls will verify ownership before sending commands.");
+                }
                 queue.unavailable = true;
                 queue.playing = false;
             }
         }
         let mut slot = self.dlna.native_queue.lock().await;
-        if self.generation.load(Ordering::SeqCst) != queue.generation { return; }
+        if self.generation.load(Ordering::SeqCst) != queue.generation {
+            return;
+        }
         if let Some(position) = observation {
             if queue.listen.index.is_some() && queue.listen.index != Some(queue.index) {
                 self.lastfm.end_native(queue.generation);
             }
-            let announce = queue.listen.observe(queue.index, queue.playing, position, std::time::Instant::now());
+            let announce = queue.listen.observe(
+                queue.index,
+                queue.playing,
+                position,
+                std::time::Instant::now(),
+            );
             if announce {
                 if let Some(item) = queue.items.get(queue.index) {
-                    self.lastfm.set_native_track(queue.generation, queue.index, item, queue.duration);
+                    self.lastfm.set_native_track(
+                        queue.generation,
+                        queue.index,
+                        item,
+                        queue.duration,
+                    );
                 }
             }
             if queue.playing && position.is_some() {
-                self.lastfm.native_progress(queue.generation, queue.index, queue.listen.heard, queue.duration);
+                self.lastfm.native_progress(
+                    queue.generation,
+                    queue.index,
+                    queue.listen.heard,
+                    queue.duration,
+                );
             }
         } else {
             queue.listen.interrupt();
@@ -966,44 +1177,81 @@ impl AppState {
         })).unwrap_or(serde_json::Value::Null))
     }
 
-    pub(super) async fn native_control(&self, action: &str, value: Option<u32>) -> Option<Result<(), String>> {
+    pub(super) async fn native_control(
+        &self,
+        action: &str,
+        value: Option<u32>,
+    ) -> Option<Result<(), String>> {
         let q = self.native_remote().await?;
         Some(self.dlna_native_queue_control(&q.uri, action, value).await)
     }
 
     pub(crate) async fn dlna_native_queue_control(
-        &self, uri: &str, action: &str, value: Option<u32>,
+        &self,
+        uri: &str,
+        action: &str,
+        value: Option<u32>,
     ) -> Result<(), String> {
         let _switch = self.dlna.switch.lock().await;
-        let queue = self.native_remote().await.filter(|q| q.uri == uri)
+        let queue = self
+            .native_remote()
+            .await
+            .filter(|q| q.uri == uri)
             .ok_or("Native queue is no longer selected")?;
-        if self.showing_remote() || self.lt.in_room().await { return Err("Leave shared listening first".into()); }
-        let selected = self.dlna_selected().await.ok_or("Select the native queue's speaker first")?;
-        if selected.udn != queue.renderer.udn { return Err("Select the native queue's speaker first".into()); }
+        if self.showing_remote() || self.lt.in_room().await {
+            return Err("Leave shared listening first".into());
+        }
+        let selected =
+            self.dlna_selected().await.ok_or("Select the native queue's speaker first")?;
+        if selected.udn != queue.renderer.udn {
+            return Err("Select the native queue's speaker first".into());
+        }
         let r = &queue.renderer;
-        let (state, track, position, _) = r.native_queue_position(uri).await.map_err(|e| e.to_string())?;
-        if !self.native_active() { return Err("Playback superseded".into()); }
-        if track == 0 || track > queue.items.len() { return Err("Speaker did not report a valid queue position".into()); }
+        let (state, track, position, _) =
+            r.native_queue_position(uri).await.map_err(|e| e.to_string())?;
+        if !self.native_active() {
+            return Err("Playback superseded".into());
+        }
+        if track == 0 || track > queue.items.len() {
+            return Err("Speaker did not report a valid queue position".into());
+        }
         // A transport request can move the clock even if the SOAP response is lost.
         if action != "volume" {
-            if let Some(current) = self.dlna.native_queue.lock().await.as_mut()
-                .filter(|q| q.generation == queue.generation && q.uri == queue.uri) {
+            if let Some(current) = self
+                .dlna
+                .native_queue
+                .lock()
+                .await
+                .as_mut()
+                .filter(|q| q.generation == queue.generation && q.uri == queue.uri)
+            {
                 current.listen.interrupt();
             }
         }
         let result = match action {
-            "previous" if position.as_deref().and_then(seconds).unwrap_or(0.0) > PREV_REWIND_SECS => r.seek(0).await,
+            "previous"
+                if position.as_deref().and_then(seconds).unwrap_or(0.0) > PREV_REWIND_SECS =>
+            {
+                r.seek(0).await
+            }
             "previous" if track > 1 => r.native_queue_seek_track(track - 1).await,
             "previous" => r.seek(0).await,
             "next" if track < queue.items.len() => r.native_queue_seek_track(track + 1).await,
             "next" => return Ok(()),
             "track" => {
                 let target = value.ok_or("Missing track number")? as usize;
-                if target == 0 || target > queue.items.len() { return Err("Track outside native queue".into()); }
+                if target == 0 || target > queue.items.len() {
+                    return Err("Track outside native queue".into());
+                }
                 r.native_queue_seek_track(target).await.map_err(|e| e.to_string())?;
-                if state != "PLAYING" && self.native_active() && r.current_uri().await.ok().as_deref() == Some(uri) {
+                if state != "PLAYING"
+                    && self.native_active()
+                    && r.current_uri().await.ok().as_deref() == Some(uri)
+                {
                     r.play().await
-                } else { Ok(()) }
+                } else {
+                    Ok(())
+                }
             }
             "toggle" if state == "PLAYING" => r.pause().await,
             "toggle" if state == "PAUSED_PLAYBACK" || state == "STOPPED" => r.play().await,
@@ -1200,7 +1448,9 @@ impl AppState {
         }
         drop(guard);
         drop(_switch);
-        if was_native { self.emit_own_playback().await; }
+        if was_native {
+            self.emit_own_playback().await;
+        }
         if resume && was_playing && self.generation.load(Ordering::SeqCst) == gen {
             if self.start_current(gen).await {
                 self.prime_lookahead(gen).await;
@@ -1695,7 +1945,9 @@ impl AppState {
 
     pub(crate) async fn dlna_toggle(self: &Arc<Self>) {
         if let Some(result) = self.native_control("toggle", None).await {
-            if let Err(e) = result { self.emit_notice(&e); }
+            if let Err(e) = result {
+                self.emit_notice(&e);
+            }
             return;
         }
         if self.current_loading() {
@@ -1745,7 +1997,9 @@ impl AppState {
 
     pub(crate) async fn pause_output(&self) {
         if let Some(result) = self.native_control("pause", None).await {
-            if let Err(e) = result { self.emit_notice(&e); }
+            if let Err(e) = result {
+                self.emit_notice(&e);
+            }
             return;
         }
         if !self.dlna_active() {
@@ -1783,7 +2037,9 @@ impl AppState {
         if !position.is_finite() {
             return Err("Invalid seek position".into());
         }
-        if let Some(result) = self.native_control("seek", Some(position.max(0.0) as u32)).await { return result; }
+        if let Some(result) = self.native_control("seek", Some(position.max(0.0) as u32)).await {
+            return result;
+        }
         if self.current_loading() {
             return Err("Wait for the speaker to load the track".into());
         }
