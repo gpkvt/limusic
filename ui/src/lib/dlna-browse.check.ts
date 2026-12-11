@@ -1,4 +1,4 @@
-import { advanceBrowse, fullListingAddsEntries } from './dlna-browse.ts';
+import { advanceBrowse, fullListingAddsEntries, initialBrowse } from './dlna-browse.ts';
 
 function runChecks(advance: typeof advanceBrowse) {
   const ok = (condition: boolean, name: string) => { if (!condition) throw new Error(`FAIL: ${name}`); };
@@ -62,3 +62,23 @@ for (const count of [25, 13, 0]) {
 }
 if (loaded.length !== 63 || progress.next !== null || !loaded.some(e => e.id === '62'))
 	throw new Error('Batched search did not reach the final playlist');
+
+async function checkInitialBrowse() {
+	const counts: number[] = [];
+	const capped = await initialBrowse(async count => {
+		counts.push(count);
+		return { returned: 25, total: 25, entries: known };
+	});
+	if (counts.join(',') !== '0' || advanceBrowse(0, capped, null, new Set()).next !== 25)
+		throw new Error('Capped full-list response must start continuation at offset 25');
+	counts.length = 0;
+	const fallback = await initialBrowse(async count => {
+		counts.push(count);
+		if (count === 0) throw new Error('response too large');
+		if (count === 100) return { returned: 0, total: 0, entries: [] };
+		return { returned: 25, total: 25, entries: known };
+	});
+	if (counts.join(',') !== '0,100,25' || fallback.returned !== 25)
+		throw new Error('Initial request fallback did not reach bounded browse');
+}
+await checkInitialBrowse();
