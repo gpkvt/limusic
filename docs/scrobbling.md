@@ -17,6 +17,23 @@ play counts as).
   it's live. The card shows the track, artist, album art, and a progress bar, and
   it disappears when you pause.
 
+## DLNA playback
+
+Ordinary DLNA output already uses the normal scrobbling feed. Native server
+playlists also submit now-playing and scrobbles to connected Last.fm and
+ListenBrainz accounts, with the existing scrobbling preferences and metadata
+rules. The speaker's confirmed playing position supplies observed listening
+time; seeking, pausing, a lost connection or starting at a nonzero position
+does not credit unobserved time. Duplicate tracks in a queue count as separate
+plays when actually heard. LAN identifiers are not sent as YouTube URLs.
+
+The desktop must remain running, connected to the selected native speaker and
+able to observe its playback to scrobble it. Closing Limusic, suspending or
+shutting down the computer does not stop the native queue, but scrobbling stops
+until playback can be observed again. The native queue is not reconstructed
+after restart, and missed tracks are not retroactively submitted. The older
+independent MP3 relay snapshot is not a per-track scrobbling source.
+
 Last.fm needs your own API credentials, and they are not in the repo. Get a key at
 [last.fm/api/account/create](https://www.last.fm/api/account/create). Limusic looks for the
 pair in three places and takes the first that has both:

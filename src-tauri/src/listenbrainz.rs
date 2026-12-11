@@ -70,7 +70,10 @@ pub(crate) fn track_metadata(r: &Resolved, video_id: &str, duration: f64) -> ser
     if duration > 0.0 {
         info.insert("duration_ms".into(), serde_json::json!((duration * 1000.0) as i64));
     }
-    if !crate::local::is_local_song(video_id) && !video_id.is_empty() {
+    if !crate::local::is_local_song(video_id)
+        && !video_id.starts_with(crate::state::DLNA_TRACK_PREFIX)
+        && !video_id.is_empty()
+    {
         info.insert("music_service".into(), serde_json::Value::String("music.youtube.com".into()));
         info.insert(
             "origin_url".into(),
@@ -294,6 +297,10 @@ mod tests {
         // Local files carry no URL.
         let m = track_metadata(&r, "LOCAL:/music/song.mp3", 10.0);
         assert!(m["additional_info"].get("origin_url").is_none());
+        let m = track_metadata(&r, "DLNATRACK:private-server-object-id", 120.0);
+        assert!(m["additional_info"].get("origin_url").is_none());
+        assert!(m["additional_info"].get("music_service").is_none());
+        assert!(!m.to_string().contains("private-server-object-id"));
     }
 
     /// One-shot stand-in server: answers `body` to the first request and returns that request's
