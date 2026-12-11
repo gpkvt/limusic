@@ -1768,6 +1768,8 @@ pub fn run() {
             commands::link_continue_here,
             commands::link_play_on,
             commands::dlna_discover,
+            commands::dlna_group_volumes,
+            commands::dlna_set_member_volume,
             commands::dlna_browse_server,
             commands::dlna_search_playlists,
             commands::dlna_playlist_cover,

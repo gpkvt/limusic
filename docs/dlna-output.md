@@ -20,6 +20,14 @@ The feature is off by default. It subscribes to audio-server events only while a
 
 Standalone speakers and their advertised groups use the same selected renderer's RenderingControl service. No playback commands, polling of remote volume, keyboard grabs or changes to local audio routing are introduced. Switching to This computer or disabling the setting stops forwarding. Detached autonomous playback is not controlled by this feature.
 
+## Individual Libratone group volumes (experimental)
+
+Select a Libratone group (advertised as `LINK …`) and open the device picker → **Individual speaker volumes**. The mixer reads the physical group leader's name and volume using the local Libratone UDP protocol. For group members that do not advertise DLNA, enter their LAN IPv4 address using **Add**. Only add actual group members; the firmware does not expose a documented on-demand membership query, so Limusic cannot automatically verify the membership of manually added speakers. The mixer remembers the confirmed devices for the currently selected group during this app session. Refresh reads their actual volume; no background volume polling is introduced.
+
+Volume writes use the physical device's serial-number identity and revalidate the advertised group and selected LAN interface before sending only the vendor volume command. They read back the reported volume rather than optimistically claiming success. No transport, mute, grouping, or ungrouping commands are sent. The existing main volume slider continues to control the selected DLNA output as before. If the speaker doesn't respond, its individual control is unavailable; the group playback path is unaffected.
+
+The protocol framing, name, serial number and volume commands are documented by the independent [python_libratone_zipp project](https://github.com/Chouffy/python_libratone_zipp). No external library or daemon is needed. The mixer needs LAN UDP access to port 7777 on the physical speakers and replies to local UDP 7778; it does not change firewall rules. Actual individual-volume behavior on grouped Zipp hardware requires validation.
+
 ## Playback and group discovery diagnostics
 
 After an accepted relay Play, Limusic never automatically reloads or replays the current track in response to a transport interruption. Transient STOPPED/PAUSED samples are ignored during the first eight seconds, unless consecutive stop samples confirm genuine EOF; later interruptions require consecutive samples and can be resumed manually. Initial load failures can still use the existing bounded retry. This does not change native FRITZ!Box playback. With `LIMUSIC_DLNA_VERBOSE=1`, relay logs include validated HTTP byte ranges and response sizes (not the secret URL), while relay load and Play logs identify the playback generation. This helps distinguish a renderer's own HTTP reconnection from a second desktop command.

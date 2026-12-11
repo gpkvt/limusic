@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicI64;
 
 pub(super) struct Output {
     active: AtomicBool,
+    group_mixer: Mutex<Option<limusic_dlna::libratone_volume::Mixer>>,
     #[cfg(target_os = "linux")]
     volume_selection: AtomicU64,
     paused_generation: AtomicU64,
@@ -35,6 +36,7 @@ impl Default for Output {
     fn default() -> Self {
         Self {
             active: AtomicBool::new(false),
+            group_mixer: Mutex::new(None),
             #[cfg(target_os = "linux")]
             volume_selection: AtomicU64::new(0),
             paused_generation: AtomicU64::new(u64::MAX),
@@ -549,6 +551,56 @@ impl AppState {
         self.emit_own("volume", volume);
         self.media_set_volume(volume);
         Ok(())
+    }
+
+    async fn mixer_renderer(&self, udn: &str) -> Result<Renderer, String> {
+        let renderer = self.dlna_selected().await.ok_or("No speaker selected")?;
+        if renderer.udn != udn || self.showing_remote() || self.lt.in_room().await {
+            return Err("Select the DLNA group first".into());
+        }
+        Ok(renderer)
+    }
+
+    pub(crate) async fn dlna_group_volumes(
+        &self,
+        udn: &str,
+        add: Option<&str>,
+    ) -> Result<Vec<limusic_dlna::libratone_volume::MemberVolume>, String> {
+        let mut slot = self.dlna.group_mixer.lock().await;
+        let renderer = self.mixer_renderer(udn).await?;
+        if slot.as_ref().is_none_or(|m| !m.matches(&renderer)) {
+            *slot = Some(
+                limusic_dlna::libratone_volume::Mixer::new(&renderer).map_err(|e| e.to_string())?,
+            );
+        }
+        let mixer = slot.as_mut().expect("mixer initialized");
+        mixer.validate_group(&renderer).await.map_err(|e| e.to_string())?;
+        if let Some(address) = add {
+            mixer
+                .add(address.parse::<Ipv4Addr>().map_err(|_| "Enter a LAN IPv4 address")?)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let rows = mixer.refresh().await.map_err(|e| e.to_string())?;
+        let current = self.mixer_renderer(udn).await?;
+        if !mixer.matches(&current) {
+            return Err("Speaker selection changed".into());
+        }
+        Ok(rows)
+    }
+
+    pub(crate) async fn dlna_set_member_volume(
+        &self,
+        udn: &str,
+        member_id: &str,
+        volume: u8,
+    ) -> Result<u8, String> {
+        let mut slot = self.dlna.group_mixer.lock().await;
+        let _switch = self.dlna.switch.lock().await;
+        let renderer = self.mixer_renderer(udn).await?;
+        let mixer = slot.as_mut().ok_or("Open the group mixer first")?;
+        mixer.validate_group(&renderer).await.map_err(|e| e.to_string())?;
+        mixer.set(member_id, volume).await.map_err(|e| e.to_string())
     }
 
     pub(crate) async fn set_output_volume(&self, volume: i64) -> Result<(), String> {

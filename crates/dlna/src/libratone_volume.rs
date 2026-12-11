@@ -1,0 +1,241 @@
+//! Explicit physical-speaker volume control for Libratone Zipp groups.
+//! Protocol reference: https://github.com/Chouffy/python_libratone_zipp
+//! Only name/serial/volume reads and volume writes are implemented.
+use super::{lan_address, renderer_at, Renderer};
+use anyhow::{anyhow, ensure, Context, Result};
+use serde::Serialize;
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
+use tokio::net::UdpSocket;
+use tokio::time::{timeout, timeout_at, Instant};
+
+const CONTROL_PORT: u16 = 7777;
+const REPLY_PORT: u16 = 7778;
+const VOLUME: u16 = 64;
+const NAME: u16 = 90;
+const SERIAL: u16 = 769;
+const LIMIT: usize = 8;
+const WAIT: Duration = Duration::from_secs(2);
+
+fn packet(command: u16, write: bool, value: &[u8], nonce: u16) -> Vec<u8> {
+    let mut bytes = vec![0xaa, 0xaa, if write { 2 } else { 1 }];
+    bytes.extend(command.to_be_bytes());
+    bytes.push(0);
+    bytes.extend(nonce.to_be_bytes());
+    bytes.extend((value.len() as u16).to_be_bytes());
+    bytes.extend(value);
+    bytes
+}
+
+fn reply(data: &[u8], command: u16) -> Option<&str> {
+    if data.len() < 10 || u16::from_be_bytes([data[3], data[4]]) != command || data[5] != 0 {
+        return None;
+    }
+    let size = u16::from_be_bytes([data[8], data[9]]) as usize;
+    if size == 0 || size > 256 || data.len() != 10 + size {
+        return None;
+    }
+    let value = std::str::from_utf8(&data[10..]).ok()?.trim();
+    (!value.is_empty() && !value.chars().any(char::is_control)).then_some(value)
+}
+
+fn parse_volume(value: &str) -> Option<u8> {
+    value.parse::<u8>().ok().filter(|v| *v <= 100)
+}
+
+fn local_for(ip: Ipv4Addr) -> Result<Ipv4Addr> {
+    ensure!(lan_address(ip), "Expected a private/link-local speaker IPv4 address");
+    let route = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    route.connect((ip, CONTROL_PORT))?;
+    let IpAddr::V4(local) = route.local_addr()?.ip() else {
+        return Err(anyhow!("No LAN route to speaker"));
+    };
+    ensure!(lan_address(local) && local != ip, "Expected a physical LAN speaker");
+    Ok(local)
+}
+
+struct Client {
+    ip: Ipv4Addr,
+    socket: UdpSocket,
+}
+
+impl Client {
+    async fn open(ip: Ipv4Addr, local: Ipv4Addr) -> Result<Self> {
+        ensure!(local_for(ip)? == local, "Speaker uses a different network interface");
+        let socket = UdpSocket::bind((local, REPLY_PORT))
+            .await
+            .context("Cannot bind Libratone reply port 7778; close other speaker controllers")?;
+        Ok(Self { ip, socket })
+    }
+
+    async fn send(&self, command: u16, write: bool, value: &[u8]) -> Result<()> {
+        let nonce = rand::random::<u16>().max(1);
+        let bytes = packet(command, write, value, nonce);
+        self.socket.send_to(&bytes, (self.ip, CONTROL_PORT)).await?;
+        Ok(())
+    }
+
+    async fn get(&self, command: u16) -> Result<String> {
+        self.send(command, false, &[]).await?;
+        let end = Instant::now() + WAIT;
+        let mut bytes = [0; 1024];
+        loop {
+            let (len, peer) = timeout_at(end, self.socket.recv_from(&mut bytes))
+                .await
+                .context("Libratone did not answer")??;
+            if peer.ip() == IpAddr::V4(self.ip) {
+                if let Some(value) = reply(&bytes[..len], command) {
+                    return Ok(value.to_string());
+                }
+            }
+        }
+    }
+
+    async fn volume(&self) -> Result<u8> {
+        parse_volume(&self.get(VOLUME).await?).context("Invalid speaker volume")
+    }
+
+    async fn identify(&self) -> Result<(String, String)> {
+        let serial = self.get(SERIAL).await?;
+        let name = self.get(NAME).await?;
+        Ok((serial, name))
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub struct MemberVolume {
+    pub id: String,
+    pub name: String,
+    pub address: Ipv4Addr,
+    pub volume: Option<u8>,
+}
+
+struct Member {
+    row: MemberVolume,
+    serial: String,
+}
+
+pub struct Mixer {
+    udn: String,
+    name: String,
+    leader: Ipv4Addr,
+    local: Ipv4Addr,
+    members: Vec<Member>,
+}
+
+fn is_group(renderer: &Renderer) -> bool {
+    renderer.manufacturer.to_ascii_lowercase().contains("libratone")
+        && renderer.name.to_ascii_uppercase().starts_with("LINK ")
+}
+
+impl Mixer {
+    pub fn new(renderer: &Renderer) -> Result<Self> {
+        ensure!(is_group(renderer), "Select a Libratone LINK group");
+        Ok(Self {
+            udn: renderer.udn.clone(),
+            name: renderer.name.clone(),
+            leader: renderer.address,
+            local: local_for(renderer.address)?,
+            members: Vec::new(),
+        })
+    }
+
+    pub fn matches(&self, renderer: &Renderer) -> bool {
+        is_group(renderer)
+            && self.udn == renderer.udn
+            && self.name == renderer.name
+            && self.leader == renderer.address
+    }
+
+    pub async fn validate_group(&self, renderer: &Renderer) -> Result<()> {
+        ensure!(self.matches(renderer), "Group changed; reopen the mixer");
+        let fresh = timeout(Duration::from_secs(3), renderer_at(renderer.description_url()))
+            .await
+            .context("Group description timed out")??;
+        ensure!(self.matches(&fresh), "Group changed; refresh the device picker");
+        ensure!(local_for(self.leader)? == self.local, "LAN interface changed; reopen the mixer");
+        Ok(())
+    }
+
+    pub async fn add(&mut self, ip: Ipv4Addr) -> Result<()> {
+        if self.members.iter().any(|m| m.row.address == ip) {
+            return Ok(());
+        }
+        ensure!(self.members.len() < LIMIT, "Maximum eight physical speakers");
+        let client = Client::open(ip, self.local).await?;
+        let (serial, name) = client.identify().await?;
+        ensure!(
+            !self.members.iter().any(|m| m.serial == serial),
+            "This speaker is already in the mixer"
+        );
+        let volume = client.volume().await?;
+        self.members.push(Member {
+            row: MemberVolume { id: ip.to_string(), name, address: ip, volume: Some(volume) },
+            serial,
+        });
+        Ok(())
+    }
+
+    pub async fn refresh(&mut self) -> Result<Vec<MemberVolume>> {
+        if !self.members.iter().any(|m| m.row.address == self.leader) {
+            self.add(self.leader).await?;
+        }
+        for member in &mut self.members {
+            let result = async {
+                let client = Client::open(member.row.address, self.local).await?;
+                ensure!(client.get(SERIAL).await? == member.serial, "Speaker identity changed");
+                client.volume().await
+            }
+            .await;
+            member.row.volume = result.ok();
+        }
+        Ok(self.members.iter().map(|m| m.row.clone()).collect())
+    }
+
+    pub async fn set(&mut self, id: &str, volume: u8) -> Result<u8> {
+        ensure!(volume <= 100, "Volume must be between 0 and 100");
+        let member = self.members.iter_mut().find(|m| m.row.id == id).context("Unknown speaker")?;
+        let client = Client::open(member.row.address, self.local).await?;
+        ensure!(client.get(SERIAL).await? == member.serial, "Speaker identity changed");
+        // No transport commands: only a physical-device volume write.
+        client.send(VOLUME, true, volume.to_string().as_bytes()).await?;
+        // Drop the reply socket so an immediate write acknowledgment cannot masquerade
+        // as the subsequent read. Some firmware needs a short time to apply a volume.
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let client = Client::open(member.row.address, self.local).await?;
+        let actual = client.volume().await?;
+        member.row.volume = Some(actual);
+        Ok(actual)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_format_is_bounded_and_big_endian() {
+        assert_eq!(packet(VOLUME, false, &[], 0x1234), [0xaa, 0xaa, 1, 0, 64, 0, 0x12, 0x34, 0, 0]);
+        assert_eq!(
+            packet(VOLUME, true, b"25", 0x1234),
+            [0xaa, 0xaa, 2, 0, 64, 0, 0x12, 0x34, 0, 2, b'2', b'5']
+        );
+    }
+
+    #[test]
+    fn reject_unrelated_or_malformed_volume_replies() {
+        let valid = packet(VOLUME, true, b"42", 1);
+        assert_eq!(reply(&valid, VOLUME).and_then(parse_volume), Some(42));
+        assert_eq!(reply(&valid, SERIAL), None);
+        assert_eq!(reply(&valid[..11], VOLUME), None);
+        assert_eq!(reply(&packet(VOLUME, true, b"", 1), VOLUME), None);
+        assert_eq!(reply(&packet(VOLUME, true, b"101", 1), VOLUME).and_then(parse_volume), None);
+        assert_eq!(parse_volume("-1"), None);
+        assert_eq!(parse_volume("100"), Some(100));
+        assert_eq!(parse_volume("0"), Some(0));
+        let mut failed = valid;
+        failed[5] = 1;
+        assert_eq!(reply(&failed, VOLUME), None);
+    }
+}
