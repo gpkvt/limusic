@@ -74,6 +74,18 @@ already-deployed AppDir without rerunning Rust compilation or disabling permissi
 The repair normalizes read/execute permissions on generated directories and singly-linked regular
 files; symlinks and hard-linked files are not changed. Other packaging failures still abort.
 
+Local Makefile builds run on the packaging host, so the repair keeps that host’s TLS library
+layout instead of requiring the Ubuntu release runner’s Nettle 3 fallback libraries. A partially
+repaired AppDir can be recovered without recompiling. The cross-distribution release path retains
+its strict fallback checks.
+
+New local builds derive a valid version such as `1.6.2-pr.29` from the most recent merged
+fork PR in Git’s first-parent history (override with `make PR_NUMBER=29`). Settings displays
+`1.6.2-pr#29`. PR-suffixed builds are updated via `make update`, not by installing upstream
+release binaries. Repair-only and bundle-only modes preserve recorded build versions and do
+not claim that an existing binary contains the latest PR; old unrecorded builds retain their
+base version. The upstream version in the source files is unchanged.
+
 For a failed final appimagetool permission check, use `make repair` or
 `scripts/update-and-replace.sh` (default recovery mode). It reuses the already deployed
 `target/release/bundle/appimage/limusic.AppDir`, runs the existing AppDir repair and repacker,

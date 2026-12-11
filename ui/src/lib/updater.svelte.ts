@@ -8,7 +8,7 @@ import { toast } from './player.svelte';
 import { t } from './i18n.svelte';
 import { friendlyNetError } from './neterr';
 import { canSelfUpdate, checkBetaUpdate, getSettings, openExternal, releaseNotes } from './api';
-import { isNewer, isPrerelease } from './version';
+import { isForkBuild, isNewer, isPrerelease } from './version';
 import { getVersion } from '@tauri-apps/api/app';
 
 const RELEASES_URL = 'https://github.com/SimoHypers/limusic/releases/latest';
@@ -30,8 +30,14 @@ let pending: Update | null = null;
 
 async function look(): Promise<boolean> {
 	let u: Update | null;
-	const beta = (await getSettings()).update_channel === 'beta';
 	const current = await getVersion();
+	// Upstream release artifacts must not overwrite a locally built fork.
+	if (isForkBuild(current)) {
+		pending = null;
+		updateState.available = null;
+		return false;
+	}
+	const beta = (await getSettings()).update_channel === 'beta';
 	try {
 		if (beta) {
 			// The beta pointer, through the same plugin: see `check_beta_update` in commands.rs.
@@ -133,6 +139,7 @@ export async function recheckForUpdates() {
 export async function checkForUpdatesInteractive(): Promise<{ message: string; error: boolean }> {
 	updateState.checking = true;
 	try {
+		if (isForkBuild(await getVersion())) return { message: 'Local fork build: use make update to install updates.', error: false };
 		if (await look()) return { message: availableMessage(updateState.available!), error: false };
 		return { message: t('settings.about.up_to_date'), error: false };
 	} catch (e) {
