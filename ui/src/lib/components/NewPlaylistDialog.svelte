@@ -51,7 +51,7 @@
 
 	async function create() {
 		const name = title.trim();
-		if (!name || creating) return;
+		if (!name || creating || (songs.length && ui.addPending)) return;
 		creating = true;
 		// Taken now: closing the dialog below clears `ui.newPlaylist`, and the songs with it.
 		const batch = songs;
@@ -136,7 +136,7 @@
 			{/if}
 			<Dialog.Footer>
 				<Button type="button" variant="outline" onclick={close}>{t('common.cancel')}</Button>
-				<Button type="submit" disabled={creating || !title.trim()}>
+				<Button type="submit" disabled={creating || !title.trim() || (!!songs.length && ui.addPending)}>
 					{creating ? t('common.loading') : t('common.create')}
 				</Button>
 			</Dialog.Footer>

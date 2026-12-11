@@ -95,6 +95,7 @@
 - Browse FRITZ!Box and other UPnP media servers and send tracks directly to a selected DLNA speaker.
 - Experimental native QPlay playlist handoff, which requires compatible speakers and independently reachable media URLs.
 - Experimental independent desktop relay for finite playback snapshots.
+- **Save queue as playlist** in the queue panel creates a new local or YouTube Music playlist using the current queue order, including earlier tracks and loaded autoplay suggestions. Existing playlist duplicate rules apply. Local files require a device playlist; queues containing unsupported DLNA media-server tracks cannot be saved. Playback continues unchanged.
 
 See [DLNA speaker output](dlna-output.md) for limitations and hardware-validation status.
 

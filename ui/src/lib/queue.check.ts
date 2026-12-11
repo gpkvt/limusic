@@ -11,6 +11,7 @@ import {
 	formatLeft,
 	moveTarget,
 	queueLeft,
+	queuePlaylistSongs,
 	queueView,
 	removableFromPlaylist
 } from './queue.ts';
@@ -85,6 +86,20 @@ ok(
 
 v = queueView(q([], 0));
 ok(v.rows.length === 0 && v.autoplay.length === 0 && v.queued === 0, 'empty queue');
+
+// --- saving the complete queue ----------------------------------------------------------------
+const unsupported = (id: string) => id.startsWith('DLNA:');
+const source = q([song('before'), song('now'), song('next'), auto('radio'), song('next')], 1);
+const saved = queuePlaylistSongs(source, unsupported);
+ok(saved?.map((s) => s.video_id).join() === 'before,now,next,radio,next', 'save full play order');
+source.items.reverse();
+source.items[0].title = 'changed';
+ok(saved?.map((s) => s.video_id).join() === 'before,now,next,radio,next', 'snapshot survives queue reorder');
+ok(saved?.[2].title === 'next' && saved?.[4].title === 'next', 'snapshot rows are independent');
+ok(queuePlaylistSongs(q([], 0), unsupported) === null, 'empty queue cannot be saved');
+ok(queuePlaylistSongs(q([song('now'), song('DLNA:track')], 0), unsupported) === null, 'do not omit unsupported tracks');
+ok(queuePlaylistSongs(q([song('')], 0), unsupported) === null, 'missing track identity is unsupported');
+ok(queuePlaylistSongs(q([song('LOCAL:file')], 0), unsupported)?.length === 1, 'local files can be saved on device');
 
 // --- what is left ------------------------------------------------------------------------------
 ok(clockSecs('3:45') === 225 && clockSecs('1:02:03') === 3723, 'clock strings');

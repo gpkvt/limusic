@@ -304,6 +304,8 @@
 		"songs_left_one": "1 song left",
 		"queue_ends": "The queue ends after this song.",
 		"clear_queue": "Clear Queue",
+		"save_queue_as_playlist": "Save queue as playlist",
+		"save_queue_unsupported": "This queue contains tracks that cannot be saved to a playlist.",
 		"empty_queue": "Queue is empty",
 		"play_next": "Play next",
 		"add_to_queue": "Add to queue",

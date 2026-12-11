@@ -50,6 +50,19 @@ export function queueView(q: QueueState): QueueView {
 	return { rows, autoplay, queued };
 }
 
+/** Snapshot the complete visible queue in playback order, including loaded autoplay and history.
+ * Refuse unsupported tracks instead of silently saving an incomplete playlist. The existing
+ * playlist writer handles duplicates and strips transient queue context. */
+export function queuePlaylistSongs(
+	q: QueueState,
+	unsupported: (id: string) => boolean
+): SongItem[] | null {
+	if (!q.items.length || q.items.some((song) => !song.video_id || unsupported(song.video_id))) {
+		return null;
+	}
+	return q.items.map((song) => ({ ...song }));
+}
+
 /** What is left to play before autoplay takes over: tracks after the playing one, and their total
  *  length in seconds (rows with no readable duration count as zero). */
 export function queueLeft(view: QueueView, currentIndex: number): { count: number; secs: number } {
