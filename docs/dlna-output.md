@@ -159,3 +159,7 @@ When a native playlist listing ends at the observed 25-entry cap, Limusic automa
 For FRITZ-style media URLs, opening a recovered directory tries its original same-name M3U/M3U8 via the observed HTTP audio service. Relative local filenames are resolved in that directory only. Original order and repeated entries are preserved. Previously unindexed MP3/M4A resources are validated with bounded HTTP requests before being exposed. Redirects, external paths, traversal, unsupported formats and oversized playlists are rejected. A confirmed missing M3U falls back to the indexed directory and is explicitly labelled as such; transient failures are not treated as missing files. Card artwork does not trigger M3U downloads. Unindexed formats or differently named playlist files may require other discovery mechanisms.
 
 The library can display large playlists, but native speaker handoff still enforces the existing queue and payload limits. No SMB mount or write access is needed. The measured FRITZ!Box collection yielded 237 directory candidates and 237 of 238 byte-verified original playlist files after retry; this is a hardware observation, not a guarantee for other servers.
+
+### Local media activity
+
+The **Pause when other apps play media** setting applies only to playback on this computer. Local MPRIS/SMTC media activity never pauses, resumes, stops, or cancels a DLNA relay or native speaker session. Explicit playback controls remain available.
