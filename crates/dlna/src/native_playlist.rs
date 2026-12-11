@@ -13,12 +13,15 @@ pub struct NativePlaylist {
     payload: String,
     first_uri: String,
     count: usize,
+    titles: Vec<String>,
 }
 
 impl NativePlaylist {
     pub fn len(&self) -> usize {
         self.count
     }
+
+    pub fn titles(&self) -> &[String] { &self.titles }
 
     pub fn is_empty(&self) -> bool {
         self.count == 0
@@ -55,6 +58,7 @@ impl NativePlaylist {
             payload,
             first_uri: entries[0].audio.as_ref().context("Missing first track")?.uri.to_string(),
             count: entries.len(),
+            titles: entries.iter().map(|entry| entry.title.clone()).collect(),
         })
     }
 }
@@ -116,7 +120,7 @@ impl Renderer {
     /// Caller explicitly requested replacement of playback on this renderer.
     pub async fn play_native_playlist(
         &self, playlist: &NativePlaylist, still_requested: impl Fn() -> bool,
-    ) -> Result<()> {
+    ) -> Result<String> {
         ensure!(still_requested(), "Playback superseded");
         ensure!(idle(&self.state().await?), "Stop current speaker playback first");
         ensure!(still_requested(), "Playback superseded");
@@ -145,7 +149,26 @@ impl Renderer {
         if result.is_err() && self.current_uri().await.ok().as_deref() == Some(uri.as_str()) {
             let _ = self.stop().await;
         }
-        result
+        result.map(|()| uri)
+    }
+
+    /// Read native queue position only when its identity still matches the handoff.
+    pub async fn native_queue_position(&self, uri: &str) -> Result<(String, usize, Option<String>, Option<String>)> {
+        ensure!(self.current_uri().await? == uri, "Speaker queue was replaced");
+        let state = self.state().await?;
+        let xml = self.transport("GetPositionInfo", &[]).await?;
+        let doc = roxmltree::Document::parse(&xml)?;
+        let track = super::document_field(&doc, "Track").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let position = super::document_field(&doc, "RelTime");
+        let duration = super::document_field(&doc, "TrackDuration");
+        ensure!(self.current_uri().await? == uri, "Speaker queue was replaced");
+        Ok((state, track, position, duration))
+    }
+
+    pub async fn native_queue_seek_track(&self, track: usize) -> Result<()> {
+        ensure!(track > 0, "Invalid track number");
+        self.transport("Seek", &[("Unit", "TRACK_NR"), ("Target", &track.to_string())]).await?;
+        Ok(())
     }
 }
 

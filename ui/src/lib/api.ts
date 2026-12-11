@@ -1927,6 +1927,19 @@ export const dlnaBrowseServer = (serverId: string, folder: string, offset: numbe
 	invoke<DlnaMediaPage>('dlna_browse_server', { serverId, folder, offset });
 export const dlnaPlayServerPlaylist = (serverId: string, folder: string, speakerId: string) =>
 	invoke<number>('dlna_play_server_playlist', { serverId, folder, speakerId });
+export interface DlnaNativeQueue {
+	uri: string;
+	speaker: string;
+	titles: string[];
+	state: string;
+	track: number;
+	position: number | null;
+	duration: number | null;
+	volume: number | null;
+}
+export const dlnaNativeQueueStatus = () => invoke<DlnaNativeQueue | null>('dlna_native_queue_status');
+export const dlnaNativeQueueControl = (uri: string, action: string, value?: number) =>
+	invoke<void>('dlna_native_queue_control', { uri, action, value: value ?? null });
 export const dlnaPlayServerTrack = (serverId: string, folder: string, offset: number, trackId: string, speakerId: string) =>
 	invoke<boolean | null>('dlna_play_server_track', { serverId, folder, offset, trackId, speakerId });
 export const dlnaAddRenderer = (location: string) => invoke<DlnaRenderer>('dlna_add_renderer', { location });

@@ -70,3 +70,8 @@ Select a speaker or native group advertising QPlay, browse the FRITZ!Box media s
 ## Browsing large media libraries
 
 The media browser automatically appends up to 32 server pages per batch (normally 1,024 entries). It reports the scanned and supported entry counts separately, so filtered entries and incomplete results are visible. Use **Load more entries** for larger folders, and **Refresh folder** if the server changes its listing. Search matches titles across all loaded pages in the current folder, including playlist folders; it is not a recursive search of the entire server. Individual track handoff retains the original server page offset. The native QPlay playlist handoff, track order, duplicate handling and queue capacity checks are unchanged. Raw M3U/PLS resources are still not supported.
+
+
+## Remote control of the autonomous speaker queue
+
+After a successful native playlist handoff, the device picker shows the current track, queue position, elapsed/total time, volume and the handed-off playlist. Controls send explicit AVTransport requests to that same queue (play/pause, previous/next, track selection, time seek, volume); support for each command depends on the renderer. The UI polls only while the picker is open. It does not enqueue tracks, relay media, advance the queue or stop it on exit. Queue identity is checked before control; if another controller replaces it, controls report an error rather than intentionally taking over. This initial remote view is session-local: it does not reconnect to the native queue after restarting Limusic, and it does not yet replace the main desktop player or media keys. Actual renderer control support remains to be tested.

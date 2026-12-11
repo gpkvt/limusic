@@ -1763,6 +1763,8 @@ pub fn run() {
             commands::dlna_browse_server,
             commands::dlna_play_server_track,
             commands::dlna_play_server_playlist,
+            commands::dlna_native_queue_status,
+            commands::dlna_native_queue_control,
             commands::dlna_add_renderer,
             commands::dlna_select,
             commands::dlna_autonomous_status,
