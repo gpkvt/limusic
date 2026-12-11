@@ -128,8 +128,14 @@ same local files. Only same-server JPEG, PNG and WebP resources up to 2 MiB are
 accepted, with no redirects or proxy. If the server provides no usable image,
 Limusic samples the first three MP3/FLAC tracks using bounded HTTP Range requests
 (up to 1 MiB per track, even if Range is ignored) and caches the first embedded
-ID3v2.3/v2.4 APIC or FLAC picture it can read. Unsupported tag layouts, missing
-or oversized pictures use the normal placeholder. Artwork is loaded lazily;
+ID3v2.3/v2.4 APIC or FLAC picture it can read. Artwork advertised by a parent folder listing is also considered. If no real
+image can be retrieved or displayed, the playlist card and header use a
+deterministic generated illustration rather than a blank tile. The playlist
+header's artwork edit button opens the normal cover picker in artwork-only
+mode. Custom JPEG/PNG covers take precedence, are stored locally by server and
+folder ID, and are never uploaded to YouTube or written to the media server.
+Unsupported tag layouts or oversized pictures can still require a custom cover.
+Artwork is loaded lazily;
 no full playlist audio download or external artwork lookup is performed.
 Handoff does not fetch artwork or change the native queue payload. The same device picker is available
 in the DLNA library and network playlist header, with the selected speaker

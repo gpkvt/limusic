@@ -54,6 +54,7 @@
 	import { canDropAt, reorder, successorId } from '$lib/reorder';
 	import { getCached, putCached, invalidateCachedPrefix } from '$lib/pagecache';
 	import { thumb } from '$lib/thumb';
+	import { generatedDlnaCover } from '$lib/dlna-cover';
 	import { appearance } from '$lib/theme.svelte';
 	import { anchorMenu, fitMenu, NO_ANCHOR } from '$lib/menu';
 	import { rowWindow } from '$lib/rows';
@@ -217,7 +218,11 @@
 	// (and re-measure on resize) only if the button starts showing up under one-liners.
 	const longDescription = $derived((pl?.description?.length ?? 0) > 120);
 	// The artwork on the page: whatever the user picked on this machine, else YouTube's own.
-	const art = $derived(thumb(pl?.cover ?? pl?.thumbnail, 400));
+	let artFailed = $state(false);
+	const realArt = $derived(thumb(pl?.cover ?? pl?.thumbnail, 400));
+	$effect(() => { realArt; artFailed = false; });
+	const art = $derived(api.isDlnaPlaylist(id) && (!realArt || artFailed)
+		? generatedDlnaCover(id, pl?.title ?? 'Playlist') : realArt);
 
 	// Header filter box: matches title / artist / album over the rows loaded so far.
 	//
@@ -1092,7 +1097,7 @@
 		// with it the dialog this patch came from.
 		pl = { ...pl, ...patch, ...(editable ? { owned: true } : {}) };
 		cacheCurrent();
-		if ('title' in patch || 'cover' in patch || 'thumbnail' in patch) {
+		if (!isDlnaList && ('title' in patch || 'cover' in patch || 'thumbnail' in patch)) {
 			// A row has to keep a name: a page whose header never gave us a title would otherwise
 			// blank the sidebar entry on a cover change.
 			patchLibraryPlaylist(id, {
@@ -1269,7 +1274,7 @@
 						<HugeiconsIcon icon={ListRestartIcon} class="h-20 w-20" />
 					</div>
 				{:else if art}
-					<img src={art} alt="" class="relative h-40 w-40 rounded-xl object-cover shadow-lg" />
+					<img src={art} alt="" class="relative h-40 w-40 rounded-xl object-cover shadow-lg" onerror={() => { if (api.isDlnaPlaylist(id)) artFailed = true; }} />
 				{:else}
 					<div class="relative h-40 w-40 rounded-xl bg-muted"></div>
 				{/if}
@@ -1326,7 +1331,12 @@
 					{/if}
 					<div class="mt-4 flex flex-wrap items-center justify-between gap-2">
 						<div class="flex flex-wrap items-center gap-2">
-							{#if isDlnaList}<DevicePicker library />{/if}
+							{#if isDlnaList}
+								<DevicePicker library />
+								<Button variant="ghost" size="icon" aria-label="Change playlist artwork" title="Change playlist artwork" onclick={() => (editing = true)}>
+									<HugeiconsIcon icon={PencilEdit02Icon} class="h-5 w-5" />
+								</Button>
+							{/if}
 							<Button
 								class="gap-2"
 								onclick={() => playAll(null)}
@@ -1678,7 +1688,7 @@
 	</div>
 {/if}
 
-{#if editable}
+{#if editable || isDlnaList}
 	<EditPlaylistDialog
 		bind:open={editing}
 		{id}

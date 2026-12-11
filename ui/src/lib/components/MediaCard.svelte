@@ -3,7 +3,8 @@
 	import { PlayIcon, ListRestartIcon } from '@hugeicons/core-free-icons';
 	import LogoMark from './LogoMark.svelte';
 	import LimusicLoader from './LimusicLoader.svelte';
-	import { ON_REPEAT_ID } from '$lib/api';
+	import { ON_REPEAT_ID, isDlnaPlaylist } from '$lib/api';
+	import { generatedDlnaCover } from '$lib/dlna-cover';
 	import type { BrowseItem } from '$lib/api';
 	import { thumb } from '$lib/thumb';
 	import { setDragItem } from '$lib/dnd';
@@ -41,6 +42,8 @@
 		attempt === 0 && small && sized && small !== sized ? `${small} 1x, ${sized} 2x` : undefined
 	);
 	const src = $derived(attempt === 0 ? sized : item.thumbnail);
+	const generated = $derived(isDlnaPlaylist(item.id) && (!item.thumbnail || attempt >= 2)
+		? generatedDlnaCover(item.id, item.title) : undefined);
 	// Skip the retry when `thumb` left the URL untouched — it would refetch the same dead URL.
 	const imgFailed = () => (attempt = attempt === 0 && sized !== item.thumbnail ? 1 : 2);
 
@@ -125,6 +128,8 @@
 							draggable="false"
 							onerror={imgFailed}
 						/>
+					{:else if generated}
+						<img src={generated} alt="" title="Generated playlist artwork" class="relative h-full w-full object-cover" loading="lazy" draggable="false" />
 					{/if}
 				{/if}
 				{#if item.live}
