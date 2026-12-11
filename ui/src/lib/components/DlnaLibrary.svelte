@@ -185,13 +185,54 @@
 		} finally { searchingServer = false; }
 	}
 
+	// A capped playlist container is not an exhaustive listing. Recover
+	// physical-directory candidates automatically, without a second UI workflow.
+	const needsRecovery = () => current?.id !== 'limusic-recovered-root' &&
+		!!current && next === null &&
+		entries.filter(e => e.folder).length === 25 &&
+		(!!current.playlists || entries.some(playlistFolder));
+
+	async function recoverServer(device: api.DlnaMediaServer): Promise<boolean> {
+		searchAttempted = true;
+		searchingServer = true;
+		browseNote = 'Discovering audio directories and original playlist candidates…';
+		try {
+			const page = await api.dlnaBrowseServer(device.udn, 'limusic-recovered-root', 0, 0);
+			if (disposed) return false;
+			if (page.total <= 25 || page.entries.length !== page.total) {
+				browseNote = 'Audio discovery did not provide a larger complete listing.';
+				return false;
+			}
+			const recovered = page.entries.filter(e => e.folder && playlistFolder(e));
+			const names = new Map<string, number>();
+			for (const entry of recovered) {
+				const name = entry.title.split(' / ').at(-1)?.toLocaleLowerCase() ?? '';
+				names.set(name, (names.get(name) ?? 0) + 1);
+			}
+			// A unique matching basename is replaced by the original-file
+			// candidate. Keep unmatched/ambiguous native containers.
+			entries = [
+				...entries.filter(e => !e.id.startsWith('limusic-recovered:') &&
+					(!playlistFolder(e) && !current?.playlists ||
+						names.get(e.title.toLocaleLowerCase()) !== 1)),
+				...recovered,
+			];
+			browseNote = `Discovered ${recovered.length} playlist directories. Original M3U contents are loaded when opened, where available.`;
+			persist();
+			return true;
+		} catch (e) {
+			browseNote = `Playlist recovery failed: ${String(e)}`;
+			return false;
+		} finally { searchingServer = false; }
+	}
+
 	async function tryServerSearch() {
 		if (busy || !server || !current || !reachable || next !== null || disposed) return;
 		const device = server;
 		const folder = current.id;
 		const generic = !!current.playlists;
 		busy = true;
-		try { await searchServer(device, folder, generic); }
+		try { if (!needsRecovery() || !await recoverServer(device)) await searchServer(device, folder, generic); }
 		finally { busy = false; }
 	}
 
@@ -224,9 +265,8 @@
 				cacheAll = false;
 				// The observed FRITZ!Box Browse cap is 25. Try Search once
 				// at the end of a fresh scan, not on every keystroke.
-				if (!searchAttempted && entries.filter(e => e.folder).length === 25 &&
-					(current?.playlists || entries.some(playlistFolder))) {
-					await searchServer(device, folder, !!current?.playlists);
+				if (!searchAttempted && needsRecovery()) {
+					if (!await recoverServer(device)) await searchServer(device, folder, !!current?.playlists);
 				}
 			}
 		} catch (e) {
@@ -280,6 +320,10 @@
 			restore(old);
 			// Finish any incomplete cached folder automatically.
 			if (next === null) cacheAll = false;
+			if (needsRecovery() && online.includes(device.udn)) {
+				busy = true;
+				try { await recoverServer(device); } finally { busy = false; }
+			}
 			return;
 		}
 		if (old && refresh) refreshBackup = old;
@@ -299,6 +343,10 @@
 		}
 		catch (e) { online = []; error = String(e); }
 		finally { busy = false; }
+		if (!disposed && server && reachable && needsRecovery() && !searchAttempted) {
+			busy = true;
+			try { await recoverServer(server); } finally { busy = false; }
+		}
 		if (!disposed && !server && servers.length === 1) {
 			await openFolder(servers[0], [{ id: '0', title: servers[0].name }]);
 		}
@@ -348,7 +396,7 @@
 			{#if current.id !== 'limusic-recovered-root'}
 				<Button variant="secondary" size="sm" disabled={busy || !reachable} onclick={() => server && openFolder(server, [{ id: '0', title: server.name }, { id: 'limusic-recovered-root', title: 'Recovered playlists', playlists: true }], true)}>Recovered playlists</Button>
 			{:else}
-				<p class="text-xs text-muted-foreground">Reconstructed from audio directories; original M3U order and membership may differ.</p>
+				<p class="text-xs text-muted-foreground">Original M3U contents are loaded on opening when available; directory fallback may differ.</p>
 			{/if}
 			{#if next !== null && reachable}
 				<Button variant="outline" size="sm" onclick={() => { cacheAll = !cacheAll; if (cacheAll) { error = ''; void loadMore(); } }}>{cacheAll ? 'Pause caching' : 'Cache all playlists'}</Button>
