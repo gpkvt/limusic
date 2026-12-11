@@ -27,6 +27,69 @@
 	let manualLocation = $state('');
 	let switching = $state(false);
 	const selected = $derived(playback.dlna);
+	const canMix = $derived(
+		!!selected && !link.remote && selected.manufacturer.toLowerCase().includes('libratone')
+			&& /^LINK\s/i.test(selected.name)
+	);
+	const mixerTarget = $derived(open && canMix && selected ? selected.udn + ':' + selected.name + ':' + selected.address : '');
+	let mixerOpen = $state(false);
+	let members = $state<api.DlnaMemberVolume[]>([]);
+	let memberAddress = $state('');
+	let mixBusy = $state(false);
+	let mixError = $state('');
+	let mixerEpoch = 0;
+
+	$effect(() => {
+		// Invalidate outstanding requests on closing or changing the selected output.
+		mixerTarget;
+		mixerEpoch++;
+		mixerOpen = false;
+		members = [];
+		memberAddress = '';
+		mixBusy = false;
+		mixError = '';
+	});
+
+	async function refreshGroupVolumes(add?: string) {
+		const udn = selected?.udn;
+		if (!udn || !mixerTarget || mixBusy) return;
+		const epoch = ++mixerEpoch;
+		mixBusy = true;
+		mixError = '';
+		try {
+			const rows = await api.dlnaGroupVolumes(udn, add);
+			if (epoch !== mixerEpoch) return;
+			members = rows;
+			if (add) memberAddress = '';
+		} catch (e) {
+			if (epoch === mixerEpoch) mixError = String(e);
+		} finally {
+			if (epoch === mixerEpoch) mixBusy = false;
+		}
+	}
+
+	function toggleMixer() {
+		mixerOpen = !mixerOpen;
+		if (mixerOpen) void refreshGroupVolumes();
+	}
+
+	async function setMemberVolume(member: api.DlnaMemberVolume, value: number) {
+		const udn = selected?.udn;
+		if (!udn || !mixerTarget || mixBusy || member.volume === null) return;
+		const epoch = ++mixerEpoch;
+		mixBusy = true;
+		mixError = '';
+		try {
+			const confirmed = await api.dlnaSetMemberVolume(udn, member.id, value);
+			if (epoch === mixerEpoch) {
+				members = members.map((m) => m.id === member.id ? { ...m, volume: confirmed } : m);
+			}
+		} catch (e) {
+			if (epoch === mixerEpoch) mixError = String(e);
+		} finally {
+			if (epoch === mixerEpoch) mixBusy = false;
+		}
+	}
 
 	const here = $derived(!link.remote && !selected);
 	const remotePlayer = $derived(link.remote ? link.player : null);
@@ -216,6 +279,45 @@
 			{/each}
 			{#if selected && !renderers.some((d) => d.udn === selected.udn)}
 				{@render row(VolumeHighIcon, selected.name, 'Selected DLNA output', true, true, () => {})}
+			{/if}
+			{#if canMix}
+				<div class="mx-1.5 my-1 rounded-lg border p-2.5">
+					<Button variant="ghost" size="sm" class="w-full justify-start" onclick={toggleMixer}>
+						<HugeiconsIcon icon={VolumeHighIcon} class="size-4" />
+						Individual speaker volumes
+					</Button>
+					{#if mixerOpen}
+						<p class="mb-2 text-xs text-muted-foreground">Adjust physical speakers separately. Add only speakers that are members of this group.</p>
+						{#each members as member (member.id)}
+							<div class="mb-2">
+								<div class="flex items-center justify-between gap-2 text-xs">
+									<span class="truncate" title={member.address}>{member.name}</span>
+									<span>{member.volume === null ? 'Unavailable' : member.volume + '%'}</span>
+								</div>
+								<input type="range" min="0" max="100" step="1"
+									class="w-full accent-primary"
+									aria-label={'Volume of ' + member.name}
+									value={member.volume ?? 0}
+									disabled={mixBusy || member.volume === null}
+									onchange={(e) => {
+										const value = Number(e.currentTarget.value);
+										e.currentTarget.value = String(member.volume ?? 0);
+										void setMemberVolume(member, value);
+									}} />
+							</div>
+						{/each}
+						{#if mixError}<p class="mb-2 break-words text-xs text-destructive">{mixError}</p>{/if}
+						<form class="flex gap-1" onsubmit={(e) => { e.preventDefault(); void refreshGroupVolumes(memberAddress.trim()); }}>
+							<input class="min-w-0 flex-1 rounded border bg-background px-2 text-xs"
+								aria-label="Group member IPv4 address" placeholder="Speaker IP address"
+								bind:value={memberAddress} disabled={mixBusy} />
+							<Button size="sm" variant="outline" type="submit" disabled={mixBusy || !memberAddress.trim()}>Add</Button>
+						</form>
+						<Button variant="ghost" size="sm" disabled={mixBusy} onclick={() => refreshGroupVolumes()}>
+							{mixBusy ? 'Working…' : 'Refresh volumes'}
+						</Button>
+					{/if}
+				</div>
 			{/if}
 			{#if !scanning && renderers.length === 0}<p class="px-2.5 text-xs text-muted-foreground">No speakers found. Wake the speaker or check its DLNA service; discovery retries while this menu is open.</p>{/if}
 			{#if scanError}<p class="break-words px-2.5 text-xs text-destructive">{scanError}</p>{/if}

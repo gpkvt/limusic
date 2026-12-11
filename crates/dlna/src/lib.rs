@@ -18,6 +18,7 @@ use tokio::{
 };
 
 mod embedded_artwork;
+pub mod libratone_volume;
 mod native_playlist;
 mod relay;
 pub use native_playlist::NativePlaylist;

@@ -3085,6 +3085,25 @@ pub async fn dlna_discover(state: St<'_>) -> Result<limusic_dlna::Discovery, Str
 }
 
 #[tauri::command]
+pub async fn dlna_group_volumes(
+    state: St<'_>,
+    udn: String,
+    add: Option<String>,
+) -> Result<Vec<limusic_dlna::libratone_volume::MemberVolume>, String> {
+    state.dlna_group_volumes(&udn, add.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn dlna_set_member_volume(
+    state: St<'_>,
+    udn: String,
+    member_id: String,
+    volume: u8,
+) -> Result<u8, String> {
+    state.dlna_set_member_volume(&udn, &member_id, volume).await
+}
+
+#[tauri::command]
 pub async fn dlna_browse_server(
     state: St<'_>,
     server_id: String,

@@ -1958,6 +1958,16 @@ export const dlnaPlayServerTrack = (serverId: string, folder: string, offset: nu
 	invoke<boolean | null>('dlna_play_server_track', { serverId, folder, offset, trackId, speakerId });
 export const dlnaAddRenderer = (location: string) => invoke<DlnaRenderer>('dlna_add_renderer', { location });
 export const dlnaSelect = (udn: string) => invoke<void>('dlna_select', { udn });
+export interface DlnaMemberVolume {
+	id: string;
+	name: string;
+	address: string;
+	volume: number | null;
+}
+export const dlnaGroupVolumes = (udn: string, add?: string) =>
+	invoke<DlnaMemberVolume[]>('dlna_group_volumes', { udn, add: add ?? null });
+export const dlnaSetMemberVolume = (udn: string, memberId: string, volume: number) =>
+	invoke<number>('dlna_set_member_volume', { udn, memberId, volume });
 export interface DlnaAutonomousStatus {
 	supported: boolean;
 	name: string | null;
