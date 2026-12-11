@@ -70,20 +70,23 @@ Select a speaker or native group advertising QPlay, browse the FRITZ!Box media s
 ## Network playlists in the library
 
 Open **Library → DLNA**, choose a media server, and browse its playlist folders.
-The server browser requests up to 100 entries per page, loading up to 32 pages per
-batch; larger folders offer Load more above and below the results. At a 25-folder
-cutoff it also tries Browse with RequestedCount=0 (all entries). The Request full
-listing button is available even after the reported end. A larger response must
-contain all previously observed folder IDs; smaller or inconsistent responses do
-not replace the listing. The same bounded SOAP response size applies, so a very
-large full-list response may be refused. Browse diagnostics show requested
-offset/count, returned/total counts, supported folders/tracks and filtered
-entries without exposing titles or private object IDs. It advances by NumberReturned rather than assuming
-TotalMatches is the true end, probes after short pages and stops on a confirmed
+The server browser requests batches of 25 entries. Each batch appears immediately;
+scroll near the bottom or use Load more to request another. Search filters all
+loaded entries immediately and automatically continues sequential paging until the
+selected folder is exhausted. Clearing the search stops search-driven loading
+after the outstanding request; normal scroll loading remains available. The UI
+marks incomplete searches and stops automatic loading on errors, with explicit
+retry. Search is not recursive across folders.
+Request full listing (RequestedCount=0) remains an optional fallback, not an
+automatic unbounded request. A larger response must contain all previously
+observed folder IDs; inconsistent responses keep the existing listing.
+Browse diagnostics show requested offset/count, returned/total counts, supported
+folders/tracks and filtered entries. Paging advances by NumberReturned rather
+than trusting TotalMatches, probes after short pages and stops on a confirmed
 empty page. Repeated pages and premature empty pages are reported instead of
-silently truncating the listing; retry and refresh remain available.
-This tolerance is confined to browsing, not native playback validation.
-Search filters the loaded entries in the current folder. Containers advertised
+silently truncating the listing. This tolerance is confined to browsing, not
+native playback validation.
+Containers advertised
 as playlists, or inside a Playlists/Wiedergabelisten folder, use the standard
 playlist cards. Other folders remain navigable; a folder containing tracks can
 be opened as a playlist. Raw M3U/PLS resources are not supported.
