@@ -2219,9 +2219,7 @@ impl AppState {
                 if track.playing {
                     track.playing = false;
                     self.dlna_play_state(false);
-                    self.emit_notice(
-                        "DLNA speaker paused; press Play to resume",
-                    );
+                    self.emit_notice("DLNA speaker paused; press Play to resume");
                 }
                 return;
             }
