@@ -1,4 +1,4 @@
-import { advanceBrowse, fullListingAddsEntries, initialBrowse, collectPlaylistSearch } from './dlna-browse.ts';
+import { advanceBrowse, fullListingAddsEntries, initialBrowse, collectPlaylistSearch, mergeRecovered } from './dlna-browse.ts';
 
 function runChecks(advance: typeof advanceBrowse) {
   const ok = (condition: boolean, name: string) => { if (!condition) throw new Error(`FAIL: ${name}`); };
@@ -99,3 +99,19 @@ try {
         () => {}, () => false);
 } catch { searchFailed = true; }
 if (!searchFailed) throw new Error('Search accepted a repeated page');
+
+// Reproduce the measured listing sizes (25 native / 237 directory candidates).
+const folderEntry = (id: string, title: string) => ({ id, title, folder: true, class: 'object.container.playlistContainer' });
+const native = Array.from({length: 25}, (_, i) => folderEntry('native-' + i, 'Album ' + i));
+const recovered = Array.from({length: 237}, (_, i) => folderEntry('limusic-recovered:' + i, 'Artist / Album ' + i));
+const merged = mergeRecovered(native, recovered, true);
+if (merged.length !== 237 || merged.some(e => e.id.startsWith('native-')))
+    throw new Error('25-entry listing did not expand to 237 without duplicates');
+if (mergeRecovered(merged, recovered, true).length !== 237)
+    throw new Error('Recovery is not idempotent');
+const ambiguous = mergeRecovered([folderEntry('native-mix', 'Mix')], [
+    folderEntry('limusic-recovered:a', 'One / Mix'),
+    folderEntry('limusic-recovered:b', 'Two / Mix')
+], true);
+if (ambiguous.length !== 3)
+    throw new Error('Ambiguous native playlist was incorrectly discarded');
