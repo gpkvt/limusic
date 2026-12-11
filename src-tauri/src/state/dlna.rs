@@ -78,6 +78,7 @@ struct NativeQueueRemote {
     shuffle: bool,
     unavailable: bool,
     listen: NativeListenClock,
+    started: std::time::Instant,
 }
 
 /// One observed native play. Never credit an initial position, a seek, a pause,
@@ -254,6 +255,11 @@ const MANUAL: &str = "dlna_manual_locations";
 const KNOWN: &str = "dlna_known_renderers";
 const MAX_KNOWN: usize = 16;
 const MAX_MP3: u64 = 128 * 1024 * 1024;
+const STARTUP_QUIET: Duration = Duration::from_secs(3);
+
+fn startup_quiet(elapsed: Duration) -> bool {
+    elapsed < STARTUP_QUIET
+}
 
 fn port(name: &str, default: u16) -> Result<u16, String> {
     match std::env::var(name) {
@@ -1052,6 +1058,7 @@ impl AppState {
             shuffle,
             unavailable: false,
             listen: NativeListenClock::default(),
+            started: std::time::Instant::now(),
         };
         self.dlna.native_position.store(0, Ordering::Relaxed);
         *self.dlna.native_queue.lock().await = Some(queue.clone());
@@ -1086,9 +1093,19 @@ impl AppState {
     async fn poll_native(&self) {
         let Ok(_switch) = self.dlna.switch.try_lock() else { return };
         let Some(mut queue) = self.native_remote().await else { return };
+        if startup_quiet(queue.started.elapsed()) {
+            return;
+        }
         let sample = tokio::time::timeout(Duration::from_secs(5), async {
             let position = queue.renderer.native_queue_position(&queue.uri).await?;
-            let volume = queue.renderer.volume().await.ok();
+            // Avoid extra RenderingControl traffic while the decoder starts a track.
+            let volume = if position.1 == queue.index + 1
+                && position.2.as_deref().and_then(seconds).is_some_and(|p| p >= 3.0)
+            {
+                queue.renderer.volume().await.ok()
+            } else {
+                None
+            };
             Ok::<_, anyhow::Error>((position, volume))
         })
         .await;
@@ -2089,6 +2106,10 @@ impl AppState {
         if self.generation.load(Ordering::SeqCst) != gen {
             return;
         }
+        // Give the renderer time to initialize before background SOAP traffic or recovery.
+        if startup_quiet(track.started.elapsed()) {
+            return;
+        }
         // Bound time holding the session lock: a slow speaker should not block Skip
         // behind three sequential 12-second SOAP timeouts. Position is optional.
         let result = match tokio::time::timeout(Duration::from_secs(4), async {
@@ -2298,6 +2319,14 @@ mod tests {
         assert!(clock.observe(2, true, Some(0.0), at(25)));
         assert!(clock.observe(0, true, None, at(26))); // replay
         assert_eq!(clock.heard, 0.0);
+    }
+
+    #[test]
+    fn startup_polling_is_deferred_only_briefly() {
+        assert!(startup_quiet(Duration::ZERO));
+        assert!(startup_quiet(Duration::from_millis(2999)));
+        assert!(!startup_quiet(Duration::from_secs(3)));
+        assert!(!startup_quiet(Duration::from_secs(10)));
     }
 
     #[test]
