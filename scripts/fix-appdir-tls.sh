@@ -99,19 +99,24 @@
 #   - It must not be a plugin directory. Host gio modules are built against the host's GLib; that
 #     half of v0.2.11 is what produced the gvfs errors, and defect 4 is the last of it.
 #
-# Usage:  scripts/fix-appdir-tls.sh [bundle-dir]     (default: target/release/bundle/appimage)
+# Usage:  scripts/fix-appdir-tls.sh [bundle-dir] [output-AppImage]
+# Defaults: target/release/bundle/appimage, first existing limusic_*.AppImage.
 # Runs from CI (.github/workflows/linux-release.yml) and by hand after a local
 # `cargo tauri build --bundles appimage` when you want to test the repaired AppDir.
 set -euo pipefail
+# Public bundle contents must be readable even if the developer uses umask 077.
+umask 022
 cd "$(dirname "$0")/.."
 
 BUNDLE="${1:-target/release/bundle/appimage}"
 APPDIR="$(readlink -f "$BUNDLE/limusic.AppDir" 2>/dev/null || true)"
 [ -n "$APPDIR" ] && [ -d "$APPDIR" ] || {
   echo "no AppDir at $BUNDLE/limusic.AppDir — run \`cargo tauri build --bundles appimage\` first"; exit 1; }
-APPIMAGE="$(ls "$BUNDLE"/limusic_*.AppImage 2>/dev/null | head -1 || true)"
+APPIMAGE="${2:-$(ls "$BUNDLE"/limusic_*.AppImage 2>/dev/null | head -1 || true)}"
 [ -n "$APPIMAGE" ] || { echo "no limusic_*.AppImage in $BUNDLE"; exit 1; }
 APPIMAGE="$(readlink -f "$APPIMAGE")"
+[ "$(dirname "$APPIMAGE")" = "$(dirname "$APPDIR")" ] || {
+  echo "AppImage output must be beside the generated AppDir"; exit 1; }
 
 # Libraries that must come from the HOST, never from us. Bundling one of these shadows the host's
 # own copy for everything the app dlopens later, which is how v0.2.14 shipped an AppImage that could
@@ -451,6 +456,11 @@ if grep -q 'GDK_BACKEND' "$HOOK"; then
   exit 1
 fi
 
+# Normalize only generated bundle files. Do not follow symlinks or modify hard-linked
+# files, which could share an inode with a source file outside the bundle.
+echo "==> Normalizing AppDir read/execute permissions…"
+find -P "$APPDIR" -type d -exec chmod a+rx {} +
+find -P "$APPDIR" -type f -links 1 -exec chmod a+rX {} +
 # 3. Repack with the packer Tauri already downloaded for the original bundle.
 # Globbed, not hardcoded: the exact filename is Tauri's business and CI runs a different CLI version.
 PACKER="$(ls "$HOME"/.cache/tauri/linuxdeploy-plugin-appimage*.AppImage 2>/dev/null | head -1 || true)"
@@ -460,7 +470,7 @@ echo "==> Repacking $(basename "$APPIMAGE")…"
 rm -f "$APPIMAGE"
 # NO_STRIP: linuxdeploy ships an ancient `strip` that chokes on modern ELF sections (DT_RELR).
 # APPIMAGE_EXTRACT_AND_RUN: the packer is itself an AppImage and CI runners have no FUSE.
-ARCH=x86_64 NO_STRIP=true OUTPUT="$APPIMAGE" APPIMAGE_EXTRACT_AND_RUN=1 \
+ARCH=x86_64 NO_STRIP=true OUTPUT="$APPIMAGE" LDAI_OUTPUT="$APPIMAGE" APPIMAGE_EXTRACT_AND_RUN=1 \
   "$PACKER" --appdir "$APPDIR"
 [ -f "$APPIMAGE" ] || { echo "packer produced no $APPIMAGE"; exit 1; }
 chmod +x "$APPIMAGE"

@@ -181,6 +181,29 @@ def run(*args, cwd=ROOT, env=None):
     subprocess.run(args, cwd=cwd, env=env, check=True)
 
 
+def run_packaging(cli, action, override, env):
+    """Stream diagnostics; recover only from the final AppDir permissions check."""
+    command = [*cli, action, "--verbose", "--bundles", "appimage", "--config", override]
+    permission_error = False
+    rejected_appdir = False
+    with subprocess.Popen(command, cwd=ROOT, env=env, umask=0o022,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace", bufsize=1) as process:
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            if "Problem: this file has mode" in line or "Problem: this program/script has mode" in line:
+                permission_error = True
+            if "appimagetool: found " in line and "ERROR(S) in the AppDir" in line:
+                rejected_appdir = True
+        status = process.wait()
+    if status == 0:
+        return True
+    if permission_error and rejected_appdir:
+        print("AppDir permission check failed; repairing and repacking without recompiling.", flush=True)
+        return False
+    raise subprocess.CalledProcessError(status, command)
+
+
 def validate_image(path):
     if not path.is_file() or path.stat().st_size <= 11:
         raise RuntimeError(f"No valid AppImage produced: {path}")
@@ -271,15 +294,14 @@ def main():
         })
         # Tauri hides linuxdeploy stderr in its default mode. Always show the underlying diagnostics.
         action = "bundle" if args.bundle_only else "build"
-        run(*cli, action, "--verbose", "--bundles", "appimage", "--config", override, env=env)
-        validate_image(artifact)
-        # The existing repair script selects the first version in a directory. Give it only the
-        # newly built artifact and AppDir, even when the shared Cargo cache holds older versions.
-        with tempfile.TemporaryDirectory(prefix="limusic-repair-") as directory:
-            stage = Path(directory)
-            (stage / artifact.name).symlink_to(artifact)
-            (stage / "limusic.AppDir").symlink_to(bundle / "limusic.AppDir", target_is_directory=True)
-            run("bash", str(ROOT / "scripts/fix-appdir-tls.sh"), str(stage), env=env)
+        packaged = run_packaging(cli, action, override, env)
+        if packaged:
+            validate_image(artifact)
+        elif not (bundle / "limusic.AppDir").is_dir():
+            raise RuntimeError("Packaging failed before producing an AppDir; cannot repair")
+        # Give the repair script the exact output path, including when appimagetool
+        # rejected permissions and did not produce an AppImage at all.
+        run("bash", str(ROOT / "scripts/fix-appdir-tls.sh"), str(bundle), str(artifact), env=env)
         validate_image(artifact)
         print(f"Built: {artifact}", flush=True)
         if not args.bundle_only and build_fingerprint(env, version) == fingerprint:
