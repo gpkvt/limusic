@@ -228,6 +228,7 @@ struct Track {
     seen_playing: bool,
     failures: u8,
     stopped_samples: u8,
+    paused_samples: u8,
     foreign_samples: u8,
     started: std::time::Instant,
 }
@@ -256,9 +257,16 @@ const KNOWN: &str = "dlna_known_renderers";
 const MAX_KNOWN: usize = 16;
 const MAX_MP3: u64 = 128 * 1024 * 1024;
 const STARTUP_QUIET: Duration = Duration::from_secs(3);
+const STARTUP_SETTLE: Duration = Duration::from_secs(8);
 
 fn startup_quiet(elapsed: Duration) -> bool {
     elapsed < STARTUP_QUIET
+}
+
+// A renderer can briefly report STOPPED or PAUSED while its decoder starts. Never
+// interpret such a sample as a playback command or retry after Play was accepted.
+fn interruption_confirmed(elapsed: Duration, consecutive: bool, finished: bool) -> bool {
+    consecutive && (finished || elapsed >= STARTUP_SETTLE)
 }
 
 fn port(name: &str, default: u16) -> Result<u16, String> {
@@ -1846,7 +1854,7 @@ impl AppState {
         drop(dir);
         // Use the previously hardware-tested empty metadata first. On an explicit UPnP
         // rejection try standard DIDL-Lite once, not on a network timeout.
-        tracing::info!(speaker = %renderer.name, "DLNA: loading relay");
+        tracing::info!(speaker = %renderer.name, generation = gen, "DLNA: loading relay");
         if let Err(error) = renderer.load(relay.url()).await {
             if !error.to_string().contains("HTTP 500") {
                 relay.shutdown().await;
@@ -1889,7 +1897,7 @@ impl AppState {
                 return Err(error);
             }
         }
-        tracing::info!(speaker = %renderer.name, "DLNA: Play accepted");
+        tracing::info!(speaker = %renderer.name, generation = gen, "DLNA: Play accepted");
         let mut position = 0.0;
         if let Some(offset) = seek.filter(|p| p.is_finite() && *p >= 1.0 && *p < duration) {
             // Play acceptance does not mean the renderer can seek yet. Give the group time to
@@ -1950,6 +1958,7 @@ impl AppState {
             seen_playing: false,
             failures: 0,
             stopped_samples: 0,
+            paused_samples: 0,
             foreign_samples: 0,
             started: std::time::Instant::now(),
         });
@@ -2145,6 +2154,7 @@ impl AppState {
                 tracing::warn!(speaker = %renderer.name, address = %renderer.address, %error, "DLNA status request failed");
                 track.failures = track.failures.saturating_add(1);
                 track.stopped_samples = 0;
+                track.paused_samples = 0;
                 track.foreign_samples = 0;
                 // Control requests may fail while the renderer still reads the HTTP audio.
                 // Keep the bounded relay alive; only positive ownership/stop evidence or
@@ -2169,19 +2179,15 @@ impl AppState {
         if foreign {
             // A transient group transition must not dispose of a live relay.
             track.stopped_samples = 0;
+            track.paused_samples = 0;
             return;
         }
         let stopped_confirmed = confirmed(&mut track.stopped_samples, stopped);
         let unexpected_pause = status == "PAUSED_PLAYBACK"
             && self.dlna_wants_playback(gen)
             && uri == track.relay.url();
+        let pause_confirmed = confirmed(&mut track.paused_samples, unexpected_pause);
         if stopped || unexpected_pause {
-            if stopped
-                && (!stopped_confirmed
-                    || (!track.seen_playing && track.started.elapsed() < Duration::from_secs(8)))
-            {
-                return;
-            }
             let previous = track.position.max(pos.unwrap_or(0.0));
             let duration =
                 track.duration.min(track.renderer_duration.or(duration).unwrap_or(track.duration));
@@ -2190,30 +2196,31 @@ impl AppState {
                 previous,
                 duration,
             );
-            if !finished && self.dlna_claim_retry(gen) {
-                if let Some(item) = self.current_item().await {
-                    if self.dlna_wants_playback(gen) {
-                        *self.pending_seek.lock().unwrap() = Some((item.video_id, previous));
-                        tracing::info!(speaker = %renderer.name, %status, position = previous, "DLNA: restarting current track after an interruption");
-                        if stopped {
-                            if let Some(track) = session.track.take() {
-                                track.relay.shutdown().await;
-                            }
-                        }
-                        drop(session);
-                        if self.dlna_wants_playback(gen) {
-                            self.start_current(gen).await;
-                        }
-                        return;
-                    }
-                }
+            if !interruption_confirmed(
+                track.started.elapsed(),
+                if stopped { stopped_confirmed } else { pause_confirmed },
+                finished,
+            ) {
+                return;
+            }
+            // Play already succeeded. An unexpected transport sample must never reload this
+            // track, restart its HTTP relay, or issue another Play. Preserve explicit controls
+            // and genuine EOF advancement; recovery after an accepted Play is manual.
+            if !finished && track.playing {
+                tracing::info!(
+                    speaker = %renderer.name,
+                    generation = gen,
+                    %status,
+                    position = previous,
+                    "DLNA: confirmed interruption; no automatic replay"
+                );
             }
             if unexpected_pause {
                 if track.playing {
                     track.playing = false;
                     self.dlna_play_state(false);
                     self.emit_notice(
-                        "DLNA playback paused again after recovery; press Play to resume",
+                        "DLNA speaker paused; press Play to resume",
                     );
                 }
                 return;
@@ -2244,7 +2251,7 @@ impl AppState {
                     *self.pending_seek.lock().unwrap() = Some((item.video_id, previous));
                     if self.dlna_wants_playback(gen) {
                         self.emit_notice(
-                            "DLNA playback stopped after recovery; press Play to retry",
+                            "DLNA speaker stopped before the end; press Play to retry",
                         );
                     }
                 }
@@ -2327,6 +2334,17 @@ mod tests {
         assert!(startup_quiet(Duration::from_millis(2999)));
         assert!(!startup_quiet(Duration::from_secs(3)));
         assert!(!startup_quiet(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn transient_startup_states_do_not_trigger_interruption_handling() {
+        assert!(!interruption_confirmed(Duration::from_secs(3), true, false));
+        assert!(!interruption_confirmed(Duration::from_secs(7), true, false));
+        assert!(!interruption_confirmed(Duration::from_secs(30), false, false));
+        assert!(interruption_confirmed(Duration::from_secs(8), true, false));
+        // A short track can genuinely finish before the startup grace interval ends.
+        assert!(interruption_confirmed(Duration::from_secs(4), true, true));
+        assert!(!interruption_confirmed(Duration::from_secs(4), false, true));
     }
 
     #[test]
