@@ -515,7 +515,15 @@ impl AppState {
         );
         devices.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         output.servers.sort_by_key(|server| server.name.to_lowercase());
-        *self.dlna.servers.lock().await = output.servers.clone();
+        {
+            let mut previous = self.dlna.servers.lock().await;
+            for server in &mut output.servers {
+                if let Some(old) = previous.iter().find(|old| old.udn == server.udn) {
+                    server.reuse_recovery_index(old);
+                }
+            }
+            *previous = output.servers.clone();
+        }
         *self.dlna.devices.lock().await = devices.clone();
         if devices.is_empty() {
             if let Some(e) = scan_error {
