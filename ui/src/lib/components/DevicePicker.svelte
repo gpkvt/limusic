@@ -1,8 +1,7 @@
 <script lang="ts">
 	// Where the music plays, Spotify Connect style: this desktop or a linked device. Picking one
 	// moves what plays there, where it is (src-tauri/src/devicelink.rs).
-	import { untrack } from 'svelte';
-	import { listen } from '@tauri-apps/api/event';
+	import { onMount, untrack } from 'svelte';
 	import { HugeiconsIcon } from '@hugeicons/svelte';
 	import {
 		ComputerIcon,
@@ -27,49 +26,6 @@
 	let scanError = $state('');
 	let manualLocation = $state('');
 	let switching = $state(false);
-	let autonomous = $state<api.DlnaAutonomousStatus>({ supported: false, name: null, tracks: 0 });
-	let autonomousCount = $state(10);
-	let handingOff = $state(false);
-	let progress = $state('');
-	let autonomousError = $state('');
-
-	async function refreshAutonomous() {
-		try {
-			autonomous = await api.dlnaAutonomousStatus();
-			autonomousError = '';
-		} catch (e) { autonomousError = String(e); }
-	}
-
-	$effect(() => {
-		const subscription = listen<{ current: number; total: number }>('dlna-autonomous-progress', (e) => {
-			progress = `Preparing ${e.payload.current}/${e.payload.total}…`;
-		});
-		return () => { void subscription.then((unlisten) => unlisten()).catch(() => {}); };
-	});
-
-	async function startAutonomous(udn: string) {
-		if (switching || autonomous.name || !Number.isInteger(autonomousCount) || autonomousCount < 1 || autonomousCount > 64) return;
-		switching = true;
-		handingOff = true;
-		progress = 'Preparing queue…';
-		try {
-			await api.dlnaAutonomousStart(udn, autonomousCount);
-		} catch (e) { toast.error(String(e)); }
-		finally {
-			handingOff = false;
-			switching = false;
-			progress = '';
-			await refreshAutonomous();
-		}
-	}
-
-	async function stopAutonomous() {
-		if (switching) return;
-		switching = true;
-		try { await api.dlnaAutonomousStop(); }
-		catch (e) { toast.error(String(e)); }
-		finally { switching = false; await refreshAutonomous(); }
-	}
 	const selected = $derived(playback.dlna);
 
 	const here = $derived(!link.remote && !selected);
@@ -96,13 +52,15 @@
 		finally { scanning = false; }
 	}
 
+	// Discover speakers as soon as the picker mounts, without opening the menu.
+	onMount(() => { void refreshRenderers(); });
+
 	$effect(() => {
 		if (!open) return;
-		untrack(() => { void refreshRenderers(); void refreshAutonomous(); });
+		untrack(() => { void refreshRenderers(); });
 		// Speakers can wake or rejoin a native group while the picker is open.
 		const timer = setInterval(() => {
 			if (!manualLocation.trim()) void refreshRenderers();
-			void refreshAutonomous();
 		}, 15000);
 		return () => clearInterval(timer);
 	});
@@ -253,30 +211,8 @@
 				<span>DLNA speakers</span>
 				<Button variant="ghost" size="sm" disabled={scanning} onclick={refreshRenderers}>{scanning ? 'Searching…' : 'Refresh'}</Button>
 			</div>
-			{#if autonomous.supported}
-				{#if autonomous.name}
-					<div class="mx-2 rounded-md border p-2 text-xs">
-						<p class="font-medium">Autonomous playback · {autonomous.name}</p>
-						<p class="text-muted-foreground">{autonomous.tracks} tracks · independent relay on this computer</p>
-						<Button variant="outline" size="sm" disabled={switching} onclick={stopAutonomous}>Stop autonomous playback</Button>
-					</div>
-				{:else}
-					<label class="flex items-center justify-between gap-2 px-2.5 text-xs">
-						<span>Autonomous queue size (1–64)</span>
-						<input type="number" min="1" max="64" step="1" class="w-16 rounded border bg-background px-1" bind:value={autonomousCount} disabled={switching} />
-					</label>
-					<p class="px-2.5 text-xs text-muted-foreground">Prepare the current and upcoming tracks from the beginning. Playback survives closing Limusic, but this computer must stay online.</p>
-				{/if}
-				{#if handingOff}<p role="status" class="px-2.5 text-xs">{progress}</p>{/if}
-			{/if}
-			{#if autonomousError}<p class="px-2.5 text-xs text-destructive">{autonomousError}</p>{/if}
 			{#each renderers as d (d.udn)}
 				{@render row(VolumeHighIcon, d.name, d.manufacturer || d.address, selected?.udn === d.udn, !!remotePlayer || switching, () => selected?.udn === d.udn ? (open = false) : selectRenderer(d.udn))}
-				{#if autonomous.supported && !autonomous.name}
-					<div class="px-2.5">
-						<Button variant="outline" size="sm" class="w-full" disabled={!!remotePlayer || switching || !Number.isInteger(autonomousCount) || autonomousCount < 1 || autonomousCount > 64} onclick={() => startAutonomous(d.udn)}>Play autonomously on {d.name}</Button>
-					</div>
-				{/if}
 			{/each}
 			{#if selected && !renderers.some((d) => d.udn === selected.udn)}
 				{@render row(VolumeHighIcon, selected.name, 'Selected DLNA output', true, true, () => {})}
