@@ -70,7 +70,12 @@ Select a speaker or native group advertising QPlay, browse the FRITZ!Box media s
 ## Network playlists in the library
 
 Open **Library → DLNA**, choose a media server, and browse its playlist folders.
-The server browser loads up to 32 pages per batch; larger folders offer Load more.
+The server browser loads up to 32 pages per batch; larger folders offer Load more
+above and below the results. It advances by NumberReturned rather than assuming
+TotalMatches is the true end, probes after short pages and stops on a confirmed
+empty page. Repeated pages and premature empty pages are reported instead of
+silently truncating the listing; retry and refresh remain available.
+This tolerance is confined to browsing, not native playback validation.
 Search filters the loaded entries in the current folder. Containers advertised
 as playlists, or inside a Playlists/Wiedergabelisten folder, use the standard
 playlist cards. Other folders remain navigable; a folder containing tracks can

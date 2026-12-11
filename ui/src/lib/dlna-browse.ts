@@ -1,0 +1,25 @@
+// Read-only ContentDirectory navigation. Native playback uses its own strict completeness checks.
+type BrowsePage = { returned: number; total: number; entries: { id: string; folder: boolean }[] };
+
+export function advanceBrowse(offset: number, page: BrowsePage, previousTotal: number | null, seen: Set<string>): { scanned: number; total: number; next: number | null } {
+  const { returned, total, entries } = page;
+  if (![offset, returned, total].every(n => Number.isSafeInteger(n) && n >= 0 && n <= 0xffffffff) ||
+      offset + returned > 0xffffffff || entries.length > returned) {
+    throw new Error('Invalid DLNA page counts.');
+  }
+  const scanned = offset + returned;
+  const reported = Math.max(previousTotal ?? 0, total, scanned);
+  if (!returned) {
+    if (offset < reported) throw new Error('Server ended before its reported total; retry or refresh the folder.');
+    return { scanned, total: reported, next: null };
+  }
+  // Playlist folders have stable IDs. Do not treat repeated audio tracks as a duplicate page.
+  if (entries.some(e => e.folder)) {
+    const signature = JSON.stringify(entries.map(e => [e.folder, e.id]));
+    if (seen.has(signature)) throw new Error('Server repeated a folder page instead of advancing. Refresh the folder.');
+    seen.add(signature);
+  }
+  // TotalMatches is advisory here: some servers cap it at the size of one response.
+  // A nonempty response always warrants another request, including a short page.
+  return { scanned, total: reported, next: scanned };
+}

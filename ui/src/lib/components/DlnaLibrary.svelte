@@ -3,6 +3,7 @@
 	import { goto } from '$app/navigation';
 	import * as api from '$lib/api';
 	import { playback } from '$lib/player.svelte';
+	import { advanceBrowse } from '$lib/dlna-browse';
 	import { Button } from '$lib/components/ui/button';
 	import TrackFilter from './TrackFilter.svelte';
 	import MediaCard from './MediaCard.svelte';
@@ -17,6 +18,7 @@
 	let next = $state<number | null>(null);
 	let scanned = $state(0);
 	let total = $state<number | null>(null);
+	let seenPages = new Set<string>();
 	let busy = $state(false);
 	let error = $state('');
 	let query = $state('');
@@ -38,13 +40,18 @@
 			for (let batch = 0; batch < 32 && next !== null; batch++) {
 				const offset: number = next;
 				const page = await api.dlnaBrowseServer(server.udn, current.id, offset);
-				if (total !== null && total !== page.total) throw new Error('Folder changed; refresh it.');
-				if (page.next_offset !== null && page.next_offset <= offset) throw new Error('Server did not advance pagination.');
-				scanned = offset + page.returned;
-				if (page.next_offset === null && scanned < page.total) throw new Error('Incomplete folder listing; refresh it.');
-				total = page.total;
-				entries = [...entries, ...page.entries];
-				next = page.next_offset;
+				const progress = advanceBrowse(offset, page, total, seenPages);
+				// Folder IDs are stable; avoid duplicated playlist cards if adjacent pages overlap.
+				const known = new Set(entries.filter(e => e.folder).map(e => e.id));
+				entries = [...entries, ...page.entries.filter(e => {
+					if (!e.folder) return true;
+					if (known.has(e.id)) return false;
+					known.add(e.id);
+					return true;
+				})];
+				scanned = progress.scanned;
+				total = progress.total;
+				next = progress.next;
 			}
 		} catch (e) { error = String(e); }
 		finally { busy = false; }
@@ -52,6 +59,7 @@
 	async function openFolder(device: api.DlnaMediaServer, parts: Folder[]) {
 		if (busy) return;
 		server = device; path = parts; entries = []; next = 0; total = null; scanned = 0; query = '';
+		seenPages = new Set<string>();
 		await loadMore();
 	}
 	async function discover() {
@@ -90,7 +98,13 @@
 				{#if index < path.length - 1}<span class="text-muted-foreground">/</span>{/if}
 			{/each}
 			<Button variant="outline" size="sm" disabled={busy} onclick={() => server && openFolder(server, path)}>Refresh folder</Button>
+			{#if next !== null}<Button variant="outline" size="sm" disabled={busy} onclick={loadMore}>{error ? 'Retry loading' : 'Load more'}</Button>{/if}
 		</nav>
+		<p class="text-xs text-muted-foreground" aria-live="polite">
+			{playlistCards.length} playlists shown · {entries.filter(e => e.folder).length} folders loaded
+			{#if total !== null} · {scanned} entries scanned{/if}
+			{#if next !== null} · {busy ? 'Loading more…' : 'More results may be available'}{/if}
+		</p>
 		{#if entries.some(e => !e.folder)}
 			<Button variant="secondary" onclick={() => goto('/playlist/' + encodeURIComponent(card(current).id))}>Open {current.title} as playlist</Button>
 		{/if}
@@ -109,8 +123,7 @@
 				{/each}
 			</div>
 		{/if}
-		<p class="text-xs text-muted-foreground" aria-live="polite">{total === null ? '' : `${scanned}/${total} entries scanned`}{next !== null ? ' · Results may be incomplete' : ''}</p>
-		{#if !busy && next !== null}<Button variant="outline" onclick={loadMore}>Load more</Button>{/if}
+		{#if !busy && next !== null}<Button variant="outline" onclick={loadMore}>{error ? 'Retry loading' : 'Load more'}</Button>{/if}
 		{#if !busy && !visible.length && !error}<p class="text-sm text-muted-foreground">No matching entries.</p>{/if}
 	{:else if !busy && !servers.length && !error}
 		<p class="text-sm text-muted-foreground">No DLNA media servers found.</p>
