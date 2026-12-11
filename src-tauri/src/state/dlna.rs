@@ -541,12 +541,22 @@ impl AppState {
             .cloned().ok_or("Media server is no longer available. Refresh DLNA library.".into())
     }
 
+    fn expose_dlna_artwork(&self, path: String) -> Option<String> {
+        // The cover directory may not have existed at startup. Scope exactly this generated file.
+        let scope = self.app.asset_protocol_scope();
+        scope.allow_file(&path).ok()?;
+        if let Ok(real) = std::path::Path::new(&path).canonicalize() {
+            scope.allow_file(real).ok()?;
+        }
+        Some(path)
+    }
+
     async fn cache_dlna_artwork(&self, server: &MediaServer, url: &str, key: &str) -> Option<String> {
         use std::io::Write;
         let dir = crate::local::covers_dir(&self.app);
-        if let Some(path) = cached_artwork(&dir, key) { return Some(path); }
+        if let Some(path) = cached_artwork(&dir, key) { return self.expose_dlna_artwork(path); }
         let _slot = self.dlna.artwork_slots.acquire().await.ok()?;
-        if let Some(path) = cached_artwork(&dir, key) { return Some(path); }
+        if let Some(path) = cached_artwork(&dir, key) { return self.expose_dlna_artwork(path); }
         let (bytes, ext) = server.download_artwork(url).await.ok()?;
         std::fs::create_dir_all(&dir).ok()?;
         let out = dir.join(format!("dlna-{key}.{ext}"));
@@ -554,7 +564,7 @@ impl AppState {
         temp.write_all(&bytes).ok()?;
         // Never follow or overwrite an existing cache entry, including a symlink.
         let _ = temp.persist_noclobber(&out);
-        cached_artwork(&dir, key)
+        cached_artwork(&dir, key).and_then(|path| self.expose_dlna_artwork(path))
     }
 
     pub(crate) async fn dlna_playlist_cover(&self, id: &str) -> Result<Option<String>, String> {
@@ -562,7 +572,7 @@ impl AppState {
         let server = self.native_server(&server_id).await?;
         let dir = crate::local::covers_dir(&self.app);
         let key = artwork_key("folder", &server, &folder);
-        if let Some(path) = cached_artwork(&dir, &key) { return Ok(Some(path)); }
+        if let Some(path) = cached_artwork(&dir, &key) { return Ok(self.expose_dlna_artwork(path)); }
         // Limit metadata lookups as well as downloads, but don't hold a slot across both.
         let candidates = {
             let _slot = self.dlna.artwork_slots.acquire().await.map_err(|e| e.to_string())?;
@@ -592,9 +602,13 @@ impl AppState {
                 let _ = self.cache_dlna_artwork(server, &url, &key).await;
             }
         });
-        let _ = tokio::time::timeout(Duration::from_secs(6), artwork).await;
+        // One overall deadline for both track and container covers, even when cards are busy.
+        let _ = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(artwork, self.dlna_playlist_cover(id))
+        }).await;
         let items = native_rows(id, &server, &dir, playlist.entries());
         let thumbnail = cached_artwork(&dir, &artwork_key("folder", &server, &folder))
+            .and_then(|path| self.expose_dlna_artwork(path))
             .or_else(|| items.iter().find_map(|item| item.thumbnail.clone()));
         crate::local::allow_covers(&self.app, &items);
         Ok(innertube::PlaylistPage {
