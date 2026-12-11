@@ -217,6 +217,7 @@
 	// is worth drawing, and a blurb that short reads fine in full either way; measure the paragraph
 	// (and re-measure on resize) only if the button starts showing up under one-liners.
 	const longDescription = $derived((pl?.description?.length ?? 0) > 120);
+	const id = $derived(page.params.id ?? '');
 	// The artwork on the page: whatever the user picked on this machine, else YouTube's own.
 	let artFailed = $state(false);
 	const realArt = $derived(thumb(pl?.cover ?? pl?.thumbnail, 400));
@@ -251,7 +252,6 @@
 		return () => clearTimeout(filterTimer);
 	});
 
-	const id = $derived(page.params.id ?? '');
 	const nowId = $derived(playback.now?.videoId);
 	// The liked-music auto-playlist isn't a user playlist — no rename/delete, but shuffle is fine.
 	const isLiked = $derived(id === api.LIKED_MUSIC_ID);
