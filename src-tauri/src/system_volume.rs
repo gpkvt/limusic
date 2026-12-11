@@ -101,7 +101,8 @@ async fn sample() -> anyhow::Result<Sample> {
     let sinks = read(&["--format=json", "list", "sinks"]).await?;
     let confirmed = read(&["get-default-sink"]).await?;
     anyhow::ensure!(sink.trim() == confirmed.trim(), "Default output changed during read");
-    parse_sample(sink.trim(), &sinks).ok_or_else(|| anyhow::anyhow!("No readable default audio output"))
+    parse_sample(sink.trim(), &sinks)
+        .ok_or_else(|| anyhow::anyhow!("No readable default audio output"))
 }
 
 fn relevant(event: &str) -> bool {

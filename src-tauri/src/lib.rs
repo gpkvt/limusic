@@ -4,8 +4,6 @@ mod appicon;
 mod audioproxy;
 mod auto_backup;
 mod autopause;
-#[cfg(target_os = "linux")]
-mod system_volume;
 mod backup;
 mod blocked;
 mod cipher;
@@ -15,6 +13,8 @@ mod devicelink;
 mod diagnostics;
 #[cfg(target_os = "linux")]
 mod dlna_autonomous;
+#[cfg(target_os = "linux")]
+mod system_volume;
 
 #[cfg(target_os = "linux")]
 pub fn run_autonomous_worker(root: std::path::PathBuf, id: String) -> anyhow::Result<()> {

@@ -456,7 +456,10 @@ pub async fn get_settings(state: St<'_>) -> Result<serde_json::Value, String> {
         .map(|(k, v)| (k, serde_json::Value::String(v)))
         .collect();
     #[cfg(target_os = "linux")]
-    map.insert("dlna_system_volume_available".into(), crate::system_volume::available().to_string().into());
+    map.insert(
+        "dlna_system_volume_available".into(),
+        crate::system_volume::available().to_string().into(),
+    );
     map.insert("native_chrome".into(), native_chrome(&state.db).into());
     // Windows 11 rounds an undecorated window with a shadow (our main window) by itself, so the
     // SPA's own rounding would leave transparent slivers inside DWM's curve (#504). Windows 10
