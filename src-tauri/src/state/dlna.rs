@@ -20,6 +20,7 @@ pub(super) struct Output {
     native_generation: AtomicU64,
     native_position: AtomicU64,
     artwork_slots: tokio::sync::Semaphore,
+    artwork_hints: Mutex<std::collections::HashMap<(String, String), String>>,
 }
 
 impl Default for Output {
@@ -40,6 +41,7 @@ impl Default for Output {
             native_generation: AtomicU64::new(u64::MAX),
             native_position: AtomicU64::new(0),
             artwork_slots: tokio::sync::Semaphore::new(4),
+            artwork_hints: Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -552,8 +554,21 @@ impl AppState {
             .find(|s| s.udn == server_id)
             .cloned()
             .ok_or("Media server is no longer available. Refresh devices.")?;
-        server.browse_library(folder, offset, requested_count.unwrap_or(32))
-            .await.map_err(|error| error.to_string())
+        let page = server.browse_library(folder, offset, requested_count.unwrap_or(32))
+            .await.map_err(|error| error.to_string())?;
+        // Some servers expose art in BrowseDirectChildren but omit it from
+        // BrowseMetadata. Remember these validated URLs without fetching images.
+        let mut hints = self.dlna.artwork_hints.lock().await;
+        for entry in page.entries.iter().filter(|e| e.folder) {
+            let key = (server.udn.clone(), entry.id.clone());
+            if let Some(url) = &entry.artwork {
+                if hints.len() >= 4096 { hints.clear(); }
+                hints.insert(key, url.clone());
+            } else {
+                hints.remove(&key);
+            }
+        }
+        Ok(page)
     }
 
     pub(super) fn native_active(&self) -> bool {
@@ -623,6 +638,13 @@ impl AppState {
         let dir = crate::local::covers_dir(&self.app);
         let key = artwork_key("folder", &server, &folder);
         if let Some(path) = cached_artwork(&dir, &key) { return Ok(self.expose_dlna_artwork(path)); }
+        let hint = self.dlna.artwork_hints.lock().await
+            .get(&(server.udn.clone(), folder.clone())).cloned();
+        if let Some(url) = hint {
+            if let Some(path) = self.cache_dlna_artwork(&server, &url, &key).await {
+                return Ok(Some(path));
+            }
+        }
         // Limit metadata lookups as well as downloads, but don't hold a slot across both.
         let (candidates, samples) = {
             let _slot = self.dlna.artwork_slots.acquire().await.map_err(|e| e.to_string())?;
@@ -653,6 +675,7 @@ impl AppState {
                 }
             }
         }
+        tracing::debug!("DLNA playlist has no usable advertised or embedded cover");
         Ok(None)
     }
 

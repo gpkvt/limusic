@@ -1466,7 +1466,9 @@ pub async fn get_playlist(
     desc: Option<bool>,
 ) -> Result<PlaylistPage, String> {
     if id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX) {
-        return state.native_playlist_page(&id).await;
+        let mut page = state.native_playlist_page(&id).await?;
+        page.cover = custom_cover(&state, &id);
+        return Ok(page);
     }
     if id == ON_REPEAT_ID {
         let items = on_repeat_songs(&state);
@@ -2399,6 +2401,9 @@ pub async fn set_playlist_cover(
     playlist_id: String,
     path: Option<String>,
 ) -> Result<CoverResult, String> {
+    if playlist_id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX) && dlna_cover_identity(&playlist_id).is_none() {
+        return Err("Invalid DLNA playlist ID".into());
+    }
     let key = cover_key(&playlist_id);
     let stored = state.db.get_setting(&key);
     let Some(src) = path else {
@@ -2470,8 +2475,25 @@ pub(crate) fn store_cover(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
-    let dest = dir.join(format!("{stem}-{}.{ext}", crate::db::now_secs()));
-    std::fs::copy(src, &dest).map_err(|e| e.to_string())?;
+    let dest = if let Some(identity) = dlna_cover_identity(playlist_id) {
+        use sha2::{Digest, Sha256};
+        // A DLNA identifier can be long. Hash the stable server/folder identity
+        // and use a unique temporary filename so rapid replacement is safe.
+        let prefix = format!("dlna-{:x}-", Sha256::digest(identity.as_bytes()));
+        let suffix = format!(".{ext}");
+        let mut temp = tempfile::Builder::new().prefix(&prefix).suffix(&suffix)
+            .tempfile_in(&dir).map_err(|e| e.to_string())?;
+        let mut input = std::fs::File::open(src).map_err(|e| e.to_string())?;
+        let copied = std::io::copy(&mut std::io::Read::take(&mut input, MAX_BYTES + 1), temp.as_file_mut())
+            .map_err(|e| e.to_string())?;
+        if copied == 0 || copied > MAX_BYTES { return Err("Invalid or oversized image".into()); }
+        let (_, path) = temp.keep().map_err(|e| e.to_string())?;
+        path
+    } else {
+        let dest = dir.join(format!("{stem}-{}.{ext}", crate::db::now_secs()));
+        std::fs::copy(src, &dest).map_err(|e| e.to_string())?;
+        dest
+    };
     // Only now is the cover it replaces safe to unlink. Dropping it any earlier means a picked
     // file this command goes on to refuse (wrong format, too big, unreadable) takes the artwork
     // already on screen down with it, and the toast talks about the new file while the old one is
@@ -2503,7 +2525,8 @@ pub struct CoverResult {
 /// playlist's cover on this machine. Signed out (or On Repeat, which YouTube has never heard of),
 /// there is nothing to sync and local is all there ever was.
 fn sync_cover(state: &Arc<AppState>, playlist_id: &str, path: String) {
-    if playlist_id == ON_REPEAT_ID || is_local_playlist(playlist_id) || !state.it.is_logged_in() {
+    if playlist_id == ON_REPEAT_ID || is_local_playlist(playlist_id)
+        || playlist_id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX) || !state.it.is_logged_in() {
         return;
     }
     let state = Arc::clone(state);
@@ -2541,14 +2564,27 @@ async fn clear_cover_on_youtube(
     state: &Arc<AppState>,
     playlist_id: &str,
 ) -> Result<Option<String>, String> {
-    if playlist_id == ON_REPEAT_ID || is_local_playlist(playlist_id) || !state.it.is_logged_in() {
+    if playlist_id == ON_REPEAT_ID || is_local_playlist(playlist_id)
+        || playlist_id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX) || !state.it.is_logged_in() {
         return Ok(None);
     }
     let client = metadata_client(state)?;
     state.it.playlist_clear_cover(client, playlist_id).await.map_err(|e| e.to_string())
 }
 
+fn dlna_cover_identity(playlist_id: &str) -> Option<String> {
+    let (server, folder, title): (String, String, String) =
+        serde_json::from_str(playlist_id.strip_prefix(crate::state::DLNA_PLAYLIST_PREFIX)?).ok()?;
+    if server.is_empty() || folder.is_empty() || server.len() > 4096 || folder.len() > 4096 || title.len() > 4096 {
+        return None;
+    }
+    Some(serde_json::json!([server, folder]).to_string())
+}
+
 fn cover_key(playlist_id: &str) -> String {
+    if let Some(identity) = dlna_cover_identity(playlist_id) {
+        return format!("playlist_cover:dlna:{identity}");
+    }
     // Browse ids arrive `VL`-prefixed and playlist ids don't; one playlist, one key either way.
     format!("playlist_cover:{}", playlist_id.strip_prefix("VL").unwrap_or(playlist_id))
 }
@@ -2568,7 +2604,12 @@ fn synced_key(playlist_id: &str) -> String {
 /// directory and can empty it, and a dead path renders as a broken image.
 fn custom_cover(state: &Arc<AppState>, playlist_id: &str) -> Option<String> {
     let path = state.db.get_setting(&cover_key(playlist_id))?;
-    std::path::Path::new(&path).is_file().then_some(path)
+    if !std::path::Path::new(&path).is_file() { return None; }
+    if playlist_id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX) {
+        use tauri::Manager;
+        state.app.asset_protocol_scope().allow_file(&path).ok()?;
+    }
+    Some(path)
 }
 
 #[tauri::command]
@@ -3030,6 +3071,9 @@ pub async fn dlna_browse_server(
 
 #[tauri::command]
 pub async fn dlna_playlist_cover(state: St<'_>, id: String) -> Result<Option<String>, String> {
+    if let Some(path) = custom_cover(&state, &id) {
+        return Ok(Some(path));
+    }
     state.dlna_playlist_cover(&id).await
 }
 

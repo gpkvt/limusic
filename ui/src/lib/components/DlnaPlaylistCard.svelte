@@ -17,7 +17,8 @@
 			observer.disconnect();
 			api.dlnaPlaylistCover(id).then(path => {
 				if (live && path) artwork = path;
-			}).catch(() => {});
+				else if (live) console.debug('DLNA playlist: no usable source artwork');
+			}).catch(error => { if (live) console.warn('DLNA artwork lookup failed', String(error)); });
 		}, { rootMargin: '150px' });
 		observer.observe(node);
 		return () => { live = false; observer.disconnect(); };

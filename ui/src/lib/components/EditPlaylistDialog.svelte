@@ -90,7 +90,8 @@
 	const preview = $derived(thumb(cover ?? fallback, 400));
 	// Kept on this machine (#251): nobody else can see it, so there is no visibility to set, and the
 	// artwork has no account to upload to.
-	const local = $derived(api.isLocalPlaylist(id));
+	const artworkOnly = $derived(api.isDlnaPlaylist(id));
+	const local = $derived(api.isLocalPlaylist(id) || artworkOnly);
 
 	async function pickCover() {
 		// JPEG and PNG only, because that is what YouTube's uploader accepts (WebP comes back 415).
@@ -171,6 +172,7 @@
 	async function save() {
 		// Wait for collaboration to settle: Off picks unlisted or private by whether it is on.
 		if (saving || collabBusy) return;
+		if (artworkOnly) { open = false; return; }
 		const name = draftName.trim();
 		const changes: Parameters<typeof api.editPlaylistDetails>[1] = {};
 		if (name && name !== title) changes.name = name;
@@ -206,8 +208,8 @@
 <Dialog.Root bind:open>
 	<Dialog.Content class="sm:max-w-xl">
 		<Dialog.Header>
-			<Dialog.Title>{t('dialogs.edit_playlist.title')}</Dialog.Title>
-			<Dialog.Description>{t('dialogs.edit_playlist.desc_placeholder')}</Dialog.Description>
+			<Dialog.Title>{artworkOnly ? 'Playlist artwork' : t('dialogs.edit_playlist.title')}</Dialog.Title>
+			<Dialog.Description>{artworkOnly ? 'Choose a cover stored on this device. The media server is not modified.' : t('dialogs.edit_playlist.desc_placeholder')}</Dialog.Description>
 		</Dialog.Header>
 		<form
 			class="flex flex-col gap-4"
@@ -253,7 +255,7 @@
 						</Button>
 					{/if}
 				</div>
-				<div class="flex min-w-0 flex-1 flex-col gap-3">
+				{#if !artworkOnly}<div class="flex min-w-0 flex-1 flex-col gap-3">
 					<Input bind:value={draftName} placeholder={t('dialogs.edit_playlist.name_placeholder')} aria-label={t('dialogs.edit_playlist.name_label')} />
 					<textarea
 						bind:value={draftDescription}
@@ -262,7 +264,7 @@
 						rows="4"
 						class="w-full flex-1 resize-none rounded-2xl border border-input bg-input/30 px-3 py-2 text-sm outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
 					></textarea>
-				</div>
+				</div>{/if}
 			</div>
 			{#if !local}
 				<div class="divide-y divide-border/60 rounded-2xl border">
@@ -347,10 +349,14 @@
 					: t('dialogs.edit_playlist.artwork_note')}
 			</p>
 			<Dialog.Footer>
-				<Button type="button" variant="outline" onclick={() => (open = false)}>{t('common.cancel')}</Button>
-				<Button type="submit" disabled={saving || collabBusy || !draftName.trim()}>
-					{saving ? t('common.loading') : t('dialogs.edit_playlist.save_btn')}
-				</Button>
+				{#if artworkOnly}
+					<Button type="button" onclick={() => (open = false)} disabled={removing}>{t('common.done')}</Button>
+				{:else}
+					<Button type="button" variant="outline" onclick={() => (open = false)}>{t('common.cancel')}</Button>
+					<Button type="submit" disabled={saving || collabBusy || !draftName.trim()}>
+						{saving ? t('common.loading') : t('dialogs.edit_playlist.save_btn')}
+					</Button>
+				{/if}
 			</Dialog.Footer>
 		</form>
 	</Dialog.Content>
