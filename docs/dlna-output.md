@@ -12,6 +12,14 @@ This first integration supports finite tracks, local files, play/pause, seeking,
 
 Build/test: `cargo test -p limusic-dlna --lib`, `cargo test -p limusic-app --lib`, and the ordinary Limusic desktop/UI build. Hardware-test switching outputs, skips, pause/resume, seeking, EOF/repeat, volume, group/ungroup and renderer disconnection before merging.
 
+## System volume keys (Linux)
+
+Enable **Settings → Devices → Synchronize system volume** to forward changes to the default system audio output to the selected DLNA renderer. Requires the host `pactl` executable (Ubuntu/Pop!_OS package `pulseaudio-utils`) and a PulseAudio-compatible server, including PipeWire.
+
+The feature is off by default. It subscribes to audio-server events only while a DLNA renderer is selected. It reads the initial level without changing the speaker, then applies subsequent volume steps relative to the speaker's own level (0–100%). System mute temporarily sets the speaker to zero and unmute restores its prior level when applicable. Changing the default audio device establishes a fresh baseline without changing the speaker. If the system level is already at an endpoint, adjust it away from that endpoint or use Limusic's volume slider. Limusic never writes the local system volume; the system's own keys continue to affect local audio normally. This is system-to-speaker control, not a bidirectional absolute volume mirror.
+
+Standalone speakers and their advertised groups use the same selected renderer's RenderingControl service. No playback commands, polling of remote volume, keyboard grabs or changes to local audio routing are introduced. Switching to This computer or disabling the setting stops forwarding. Detached autonomous playback is not controlled by this feature.
+
 ## Playback and group discovery diagnostics
 
 After an accepted relay Play, Limusic never automatically reloads or replays the current track in response to a transport interruption. Transient STOPPED/PAUSED samples are ignored during the first eight seconds, unless consecutive stop samples confirm genuine EOF; later interruptions require consecutive samples and can be resumed manually. Initial load failures can still use the existing bounded retry. This does not change native FRITZ!Box playback. With `LIMUSIC_DLNA_VERBOSE=1`, relay logs include validated HTTP byte ranges and response sizes (not the secret URL), while relay load and Play logs identify the playback generation. This helps distinguish a renderer's own HTTP reconnection from a second desktop command.

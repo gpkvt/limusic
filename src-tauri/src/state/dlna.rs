@@ -6,6 +6,8 @@ use std::sync::atomic::AtomicI64;
 
 pub(super) struct Output {
     active: AtomicBool,
+    #[cfg(target_os = "linux")]
+    volume_selection: AtomicU64,
     paused_generation: AtomicU64,
     retried_generation: AtomicU64,
     volume: AtomicI64,
@@ -33,6 +35,8 @@ impl Default for Output {
     fn default() -> Self {
         Self {
             active: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            volume_selection: AtomicU64::new(0),
             paused_generation: AtomicU64::new(u64::MAX),
             retried_generation: AtomicU64::new(u64::MAX),
             volume: AtomicI64::new(50),
@@ -406,6 +410,8 @@ impl AppState {
                 return Err(anyhow::anyhow!(error.to_string()));
             }
             session.renderer = Some(renderer.clone());
+            #[cfg(target_os = "linux")]
+            self.dlna.volume_selection.fetch_add(1, Ordering::SeqCst);
             let _ = self.app.emit("dlna-output", session.renderer.clone());
         }
         self.dlna_play_state(false);
@@ -505,6 +511,44 @@ impl AppState {
         } else {
             self.player.volume()
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn system_volume_target(&self) -> Option<u64> {
+        (self.dlna_active()
+            && !self.showing_remote()
+            && self.db.get_setting("dlna_system_volume").as_deref() == Some("true"))
+        .then(|| self.dlna.volume_selection.load(Ordering::SeqCst))
+    }
+
+    /// The selection lock pins the destination across the write. Never fall back to mpv,
+    /// query AVTransport, or send a playback command for a system volume event.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn apply_system_volume(
+        &self,
+        target: u64,
+        link: &mut crate::system_volume::VolumeLink,
+        sample: crate::system_volume::Sample,
+    ) -> Result<(), String> {
+        let _switch = self.dlna.switch.lock().await;
+        let session = self.dlna.session.lock().await;
+        if self.system_volume_target() != Some(target) {
+            return Ok(());
+        }
+        let Some(renderer) = &session.renderer else { return Ok(()) };
+        let current = self.dlna.volume.load(Ordering::Relaxed);
+        let Some(volume) = link.update(sample, current) else { return Ok(()) };
+        tokio::time::timeout(Duration::from_secs(3), renderer.set_volume(volume as u8))
+            .await
+            .map_err(|_| "Speaker volume request timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+        self.dlna.volume.store(volume, Ordering::Relaxed);
+        if volume > 0 {
+            crate::hotkeys::LAST_NONZERO_VOLUME.store(volume, Ordering::Relaxed);
+        }
+        self.emit_own("volume", volume);
+        self.media_set_volume(volume);
+        Ok(())
     }
 
     pub(crate) async fn set_output_volume(&self, volume: i64) -> Result<(), String> {
@@ -1456,6 +1500,8 @@ impl AppState {
             }
         }
         session.renderer = target;
+        #[cfg(target_os = "linux")]
+        self.dlna.volume_selection.fetch_add(1, Ordering::SeqCst);
         self.dlna.active.store(session.renderer.is_some(), Ordering::SeqCst);
         if let Some(renderer) = &session.renderer {
             // Never push the computer's volume to a newly selected speaker.
