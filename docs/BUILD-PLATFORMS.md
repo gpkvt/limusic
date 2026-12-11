@@ -31,6 +31,8 @@ From the repository root, with the documented build dependencies and Tauri CLI a
 make
 # Build only, without modifying the installed image:
 make appimage
+# Reuse a verified current AppImage or build, then stop and relaunch the installed desktop:
+make restart
 # After compilation succeeds but packaging fails, retry packaging/install only:
 make bundle
 # Optional explicit installation location and reusable build cache:
@@ -42,8 +44,14 @@ unsigned AppImage, and runs the existing AppDir repair script. Only after succes
 does it atomically replace the AppImage used by the running Limusic instance (or the default
 `~/.local/opt/limusic/limusic.AppImage` if no instance is found). The previous executable is saved
 as `limusic.AppImage.previous` beside the installation. Multiple running installation paths require
-an explicit destination. Existing desktop entries and user data are unchanged. The running process
-is not forcibly killed; quit via the tray and reopen to use the replacement. An existing native
+an explicit destination. Existing desktop entries and user data are unchanged. The default target does not stop the running process; quit via the tray and reopen to use the replacement.
+`make restart` checks the saved build fingerprint and artifact SHA-256, reuses a matching successful
+build, or builds and repairs a new image first. Old builds without a verification record and
+bundle-only retries are not automatically trusted as current. It then sends SIGTERM only to matching
+Limusic desktop processes owned by the current user, waits up to 15 seconds, atomically installs the
+replacement, and launches it in the current desktop session. If the desktop does not stop, installation
+is aborted rather than forcing SIGKILL. The independent autonomous DLNA worker is excluded. Launch
+output is appended to `$XDG_CACHE_HOME/limusic/local-restart.log` (default `~/.cache/limusic/`). An existing native
 speaker queue or independent relay is not intentionally stopped by the build/install script.
 Use `make appimage` for an unsigned local build without installation. These builds are not
 release artifacts; the existing upstream updater configuration is unchanged.
