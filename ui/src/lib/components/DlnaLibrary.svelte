@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import * as api from '$lib/api';
 	import { playback } from '$lib/player.svelte';
-	import { advanceBrowse, initialBrowse, fullListingAddsEntries } from '$lib/dlna-browse';
+	import { advanceBrowse, initialBrowse, fullListingAddsEntries, collectPlaylistSearch } from '$lib/dlna-browse';
 	import { readCache, saveFolder, folderKey, type CachedFolder, type Folder } from '$lib/dlna-cache';
 	import { Button } from '$lib/components/ui/button';
 	import TrackFilter from './TrackFilter.svelte';
@@ -17,6 +17,8 @@
 	let saved = $state<CachedFolder[]>([]);
 	let cachedAt = $state<number | null>(null);
 	let cacheAll = $state(false);
+	let searchingServer = $state(false);
+	let searchAttempted = false;
 	let refreshBackup: CachedFolder | null = null;
 	let disposed = false;
 	let server = $state<api.DlnaMediaServer | null>(null);
@@ -140,6 +142,59 @@
 		finally { busy = false; }
 	}
 
+	// Search is independent of Browse and never replaces or advances its
+	// cursor. Keep every verified additional playlist, even on a later fault.
+	async function searchServer(device: api.DlnaMediaServer, folder: string, genericAllowed: boolean) {
+		searchAttempted = true;
+		searchingServer = true;
+		const known = new Set(entries.filter(e => e.folder).map(e => e.id));
+		let added = 0;
+		const outcomes: string[] = [];
+		try {
+			for (const generic of genericAllowed ? [false, true] : [false]) {
+				const mode = generic ? 'containers' : 'playlists';
+				try {
+					await collectPlaylistSearch(async offset => {
+						try {
+							const page = await api.dlnaSearchPlaylists(device.udn, folder, offset, generic);
+							diagnostics = [...diagnostics, `Search ${mode} Start=${offset} Count=25: returned=${page.returned}, total=${page.total}, accepted folders=${page.entries.length}`].slice(-64);
+							return page;
+						} catch (e) {
+							diagnostics = [...diagnostics, `Search ${mode} Start=${offset}: ${String(e)}`].slice(-64);
+							throw e;
+						}
+					}, page => {
+						const fresh = page.entries.filter(e => {
+							if (!e.folder || known.has(e.id)) return false;
+							known.add(e.id);
+							return true;
+						});
+						if (fresh.length) {
+							entries = [...entries, ...fresh];
+							added += fresh.length;
+							persist();
+						}
+					}, () => disposed);
+					outcomes.push(`${mode}: complete`);
+				} catch (e) {
+					outcomes.push(`${mode}: ${String(e)}`);
+				}
+				if (disposed) return;
+			}
+			browseNote = `UPnP Search added ${added} playlists. ${outcomes.join(' · ')}`;
+		} finally { searchingServer = false; }
+	}
+
+	async function tryServerSearch() {
+		if (busy || !server || !current || !reachable || next !== null || disposed) return;
+		const device = server;
+		const folder = current.id;
+		const generic = !!current.playlists;
+		busy = true;
+		try { await searchServer(device, folder, generic); }
+		finally { busy = false; }
+	}
+
 	async function loadMore() {
 		if (busy || !server || !current || !reachable || next === null || disposed) return;
 		const device = server;
@@ -165,7 +220,15 @@
 			total = progress.total;
 			next = progress.next;
 			persist();
-			if (next === null) cacheAll = false;
+			if (next === null) {
+				cacheAll = false;
+				// The observed FRITZ!Box Browse cap is 25. Try Search once
+				// at the end of a fresh scan, not on every keystroke.
+				if (!searchAttempted && entries.filter(e => e.folder).length === 25 &&
+					(current?.playlists || entries.some(playlistFolder))) {
+					await searchServer(device, folder, !!current?.playlists);
+				}
+			}
 		} catch (e) {
 			error = String(e);
 			// A failed refresh must not replace a previously useful snapshot.
@@ -205,6 +268,7 @@
 		if (busy || disposed) return;
 		server = device; path = parts; entries = []; next = 0; total = null; scanned = 0; query = '';
 		seenPages = new Set<string>();
+		searchAttempted = false;
 		browseNote = ''; diagnostics = []; error = ''; cachedAt = null;
 		refreshBackup = null;
 		const key = folderKey(device.udn, parts[parts.length - 1].id);
@@ -285,6 +349,7 @@
 				<Button variant="outline" size="sm" onclick={() => { cacheAll = !cacheAll; if (cacheAll) { error = ''; void loadMore(); } }}>{cacheAll ? 'Pause caching' : 'Cache all playlists'}</Button>
 			{/if}
 			<Button variant="outline" size="sm" disabled={busy || !reachable} onclick={tryFullListing}>Request full listing</Button>
+			<Button variant="outline" size="sm" disabled={busy || !reachable || next !== null} onclick={tryServerSearch}>{searchingServer ? 'Searching server…' : 'Search server for playlists'}</Button>
 			{#if next !== null}<Button variant="outline" size="sm" disabled={busy || !reachable} onclick={loadMore}>{error ? 'Retry loading' : 'Load more (25)'}</Button>{/if}
 		</nav>
 		<p class="text-xs text-muted-foreground" aria-live="polite">
@@ -292,7 +357,7 @@
 			{#if total !== null} · {scanned} entries scanned{/if}
 			{#if cachedAt !== null} · Saved locally{/if}
 			{#if !reachable} · Offline / discovering servers{/if}
-			{#if next !== null} · {!reachable ? 'Cached listing incomplete' : error ? 'Listing incomplete; retry loading' : query.trim() ? 'Searching remaining playlists…' : cacheAll ? 'Caching playlists…' : busy ? 'Loading next batch…' : 'More results may be available'}{:else if query.trim()} · Search complete{/if}
+			{#if next !== null} · {!reachable ? 'Cached listing incomplete' : error ? 'Listing incomplete; retry loading' : query.trim() ? 'Searching remaining playlists…' : cacheAll ? 'Caching playlists…' : busy ? 'Loading next batch…' : 'More results may be available'}{:else if searchingServer} · Searching server for additional playlists…{:else if query.trim()} · Search complete{/if}
 		</p>
 		{#if browseNote}<p class="text-xs text-muted-foreground" aria-live="polite">{browseNote}</p>{/if}
 		{#if diagnostics.length}

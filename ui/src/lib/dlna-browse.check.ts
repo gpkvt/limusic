@@ -1,4 +1,4 @@
-import { advanceBrowse, fullListingAddsEntries, initialBrowse } from './dlna-browse.ts';
+import { advanceBrowse, fullListingAddsEntries, initialBrowse, collectPlaylistSearch } from './dlna-browse.ts';
 
 function runChecks(advance: typeof advanceBrowse) {
   const ok = (condition: boolean, name: string) => { if (!condition) throw new Error(`FAIL: ${name}`); };
@@ -82,3 +82,20 @@ async function checkInitialBrowse() {
 		throw new Error('Initial request fallback did not reach bounded browse');
 }
 await checkInitialBrowse();
+
+const searchOffsets: number[] = [];
+const found: string[] = [];
+await collectPlaylistSearch(async offset => {
+    searchOffsets.push(offset);
+    return offset === 0 ? { returned: 25, total: 25, entries: folders(25) } :
+        offset === 25 ? { returned: 8, total: 25, entries: folders(8, 25) } :
+        { returned: 0, total: 25, entries: [] };
+}, page => found.push(...page.entries.map(e => e.id)), () => false);
+if (searchOffsets.join(',') !== '0,25,33' || found.length !== 33)
+    throw new Error('Search must continue past capped totals');
+let searchFailed = false;
+try {
+    await collectPlaylistSearch(async () => ({ returned: 25, total: 25, entries: folders(25) }),
+        () => {}, () => false);
+} catch { searchFailed = true; }
+if (!searchFailed) throw new Error('Search accepted a repeated page');

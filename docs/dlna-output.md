@@ -98,7 +98,16 @@ folders/tracks and filtered entries. Paging advances by NumberReturned rather
 than trusting TotalMatches, probes after short pages and stops on a confirmed
 empty page. Repeated pages and premature empty pages are reported instead of
 silently truncating the listing. This tolerance is confined to browsing, not
-native playback validation.
+native playback validation. When Browse ends at 25 playlist folders, Limusic
+tries the optional UPnP ContentDirectory Search operation once. The Search
+server for playlists button can retry manually after Browse finishes. Search
+uses a separate 25-entry cursor and a 32-page bound per criterion, first
+looking for playlistContainer descendants and, in an identified playlist
+directory, also generic direct-child containers. It appends only new folder
+IDs and caches them without changing Browse counts or the playback queue.
+Servers that reject Search, or expose the same index via Search and Browse,
+may still return only 25 entries. The diagnostics report Search response counts
+and faults; ordinary browsing and cached results remain usable.
 Containers advertised
 as playlists, or inside a Playlists/Wiedergabelisten folder, use the standard
 playlist cards. Other folders remain navigable; a folder containing tracks can

@@ -3070,6 +3070,13 @@ pub async fn dlna_browse_server(
 }
 
 #[tauri::command]
+pub async fn dlna_search_playlists(
+    state: St<'_>, server_id: String, folder: String, offset: u32, generic: bool,
+) -> Result<limusic_dlna::MediaPage, String> {
+    state.dlna_search_playlists(&server_id, &folder, offset, generic).await
+}
+
+#[tauri::command]
 pub async fn dlna_playlist_cover(state: St<'_>, id: String) -> Result<Option<String>, String> {
     if let Some(path) = custom_cover(&state, &id) {
         return Ok(Some(path));

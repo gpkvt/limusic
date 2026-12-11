@@ -683,6 +683,29 @@ impl MediaServer {
         parse_media_page_at(&xml, self.address, offset, Some(&self.directory.control))
     }
 
+    /// Optional ContentDirectory Search: use fixed criteria, not user-supplied
+    /// expressions. A generic container search is restricted to direct children
+    /// so nested album/artist folders cannot be mistaken for playlists.
+    pub async fn search_playlists(&self, folder: &str, offset: u32, generic: bool) -> Result<MediaPage> {
+        ensure!(!folder.is_empty() && folder.len() <= 4096, "invalid folder ID");
+        let criteria = if generic {
+            r#"upnp:class derivedfrom "object.container""#
+        } else {
+            r#"upnp:class derivedfrom "object.container.playlistContainer""#
+        };
+        let xml = soap(
+            &self.directory, "Search", &[
+                ("ContainerID", folder),
+                ("SearchCriteria", criteria),
+                ("Filter", "*"),
+                ("StartingIndex", &offset.to_string()),
+                ("RequestedCount", "25"),
+                ("SortCriteria", ""),
+            ],
+        ).await?;
+        parse_playlist_search(&xml, self.address, offset, &self.directory.control, folder, generic)
+    }
+
     /// Prefer the container's own image, then artwork on a track from its first page.
     /// Also return a few validated track entries for a bounded embedded-art fallback.
     pub async fn folder_artwork(&self, folder: &str) -> Result<(Vec<String>, Vec<MediaEntry>)> {
@@ -864,6 +887,30 @@ fn parse_media_page_at(xml: &str, source: Ipv4Addr, offset: u32, base: Option<&U
     Ok(MediaPage { entries, next_offset: (returned > 0 && next < total).then_some(next), complete, total, returned })
 }
 
+fn parse_playlist_search(xml: &str, source: Ipv4Addr, offset: u32, base: &Url,
+                         folder: &str, generic: bool) -> Result<MediaPage> {
+    let mut page = parse_media_page_at(xml, source, offset, Some(base))?;
+    let response = Document::parse(xml)?;
+    let result = document_field(&response, "Result").context("missing Search result")?;
+    let mut allowed = std::collections::HashSet::new();
+    if !result.is_empty() {
+        let didl = Document::parse(&result)?;
+        for node in didl.root_element().children().filter(|n| n.is_element()) {
+            if node.tag_name().name() != "container" { continue; }
+            let class = value(node, "class").to_ascii_lowercase();
+            let playlist = class == "object.container.playlistcontainer"
+                || class.starts_with("object.container.playlistcontainer.");
+            if (!generic && playlist) || (generic && node.attribute("parentID") == Some(folder)) {
+                if let Some(id) = node.attribute("id") {
+                    if id != folder { allowed.insert(id.to_owned()); }
+                }
+            }
+        }
+    }
+    page.entries.retain(|entry| allowed.contains(&entry.id));
+    Ok(page)
+}
+
 impl MediaEntry {
     fn transport_resource(&self) -> Result<(&str, String)> {
         let audio = self.audio.as_ref().context("item has no direct audio resource")?;
@@ -1005,6 +1052,24 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn search_filters_to_playlists_or_direct_children_without_changing_server_counts() {
+        let didl = r#"<DIDL-Lite>
+            <container id="p" parentID="nested"><title>Playlist</title><class>object.container.playlistContainer</class></container>
+            <container id="generic" parentID="root"><title>Generic folder</title><class>object.container</class></container>
+            <container id="album" parentID="nested"><title>Album</title><class>object.container.album.musicAlbum</class></container>
+        </DIDL-Lite>"#;
+        let xml = format!("<SearchResponse><Result>{}</Result><NumberReturned>3</NumberReturned><TotalMatches>3</TotalMatches></SearchResponse>", escape(didl));
+        let ip = Ipv4Addr::new(192, 168, 1, 1);
+        let base = Url::parse("http://192.168.1.1/control").unwrap();
+        let p = parse_playlist_search(&xml, ip, 0, &base, "root", false).unwrap();
+        assert_eq!(p.returned, 3);
+        assert_eq!(p.total, 3);
+        assert_eq!(p.entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["p"]);
+        let p = parse_playlist_search(&xml, ip, 0, &base, "root", true).unwrap();
+        assert_eq!(p.entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["generic"]);
+    }
+
     #[test]
     fn artwork_is_limited_to_the_media_server_and_raster_images() {
         let source = Ipv4Addr::new(192, 168, 42, 1);

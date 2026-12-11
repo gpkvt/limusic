@@ -538,6 +538,21 @@ impl AppState {
         Ok(output)
     }
 
+    pub(crate) async fn dlna_search_playlists(
+        &self, server_id: &str, folder: &str, offset: u32, generic: bool,
+    ) -> Result<MediaPage, String> {
+        let server = self.native_server(server_id).await?;
+        let page = server.search_playlists(folder, offset, generic).await.map_err(|e| e.to_string())?;
+        let mut hints = self.dlna.artwork_hints.lock().await;
+        for entry in &page.entries {
+            if let Some(url) = &entry.artwork {
+                if hints.len() >= 4096 { hints.clear(); }
+                hints.insert((server.udn.clone(), entry.id.clone()), url.clone());
+            }
+        }
+        Ok(page)
+    }
+
     pub(crate) async fn dlna_browse_server(
         &self,
         server_id: &str,
