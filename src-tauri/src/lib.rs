@@ -1761,6 +1761,7 @@ pub fn run() {
             commands::link_play_on,
             commands::dlna_discover,
             commands::dlna_browse_server,
+            commands::dlna_playlist_cover,
             commands::dlna_play_server_track,
             commands::dlna_play_server_playlist,
             commands::dlna_native_queue_status,

@@ -94,5 +94,13 @@ Native queues are read-only after handoff: editing, autoplay, repeat and
 in-place shuffle are not supported. Selecting another output detaches the
 remote view without stopping the native queue. The desktop queue is preserved.
 The view is session-local and does not reconnect after an application restart.
-The UI shows the server's title, artist, album and duration; artwork is not
-yet imported. Seek and skip support depends on the renderer.
+The UI shows server title, artist, album, duration and advertised artwork.
+Playlist cards lazily resolve their container image or a track image from the
+first page. Track artwork is cached when the playlist is opened, with a bounded
+best-effort download window; the standard player, queue and track rows use those
+same local files. Only same-server JPEG, PNG and WebP resources up to 2 MiB are
+accepted, with no redirects or proxy. Missing artwork uses the normal placeholder;
+audio files are not downloaded to extract embedded tags. Handoff does not fetch
+artwork or change the native queue payload. The same device picker is available
+in the DLNA library and network playlist header, with the selected speaker
+shared with the normal player. Seek and skip support depends on the renderer.

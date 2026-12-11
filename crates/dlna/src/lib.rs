@@ -75,6 +75,8 @@ pub struct MediaEntry {
     pub album: Option<String>,
     pub duration: Option<String>,
     #[serde(skip)]
+    pub artwork: Option<String>,
+    #[serde(skip)]
     audio: Option<DirectAudio>,
 }
 
@@ -669,11 +671,75 @@ impl MediaServer {
             ],
         )
         .await?;
-        parse_media_page(&xml, self.address, offset)
+        parse_media_page_at(&xml, self.address, offset, Some(&self.directory.control))
+    }
+
+    /// Prefer the container's own image, then artwork on a track from its first page.
+    /// No audio resources are fetched for artwork.
+    pub async fn folder_artwork(&self, folder: &str) -> Result<Vec<String>> {
+        ensure!(!folder.is_empty() && folder.len() <= 4096, "invalid folder ID");
+        let mut candidates = Vec::new();
+        if let Ok(Ok(xml)) = tokio::time::timeout(Duration::from_secs(3), soap(
+            &self.directory, "Browse", &[
+                ("ObjectID", folder), ("BrowseFlag", "BrowseMetadata"), ("Filter", "*"),
+                ("StartingIndex", "0"), ("RequestedCount", "0"), ("SortCriteria", ""),
+            ],
+        )).await {
+            if let Ok(page) = parse_media_page_at(&xml, self.address, 0, Some(&self.directory.control)) {
+                if let Some(art) = page.entries.into_iter()
+                    .find(|e| e.folder && e.id == folder).and_then(|e| e.artwork) {
+                    candidates.push(art);
+                }
+            }
+        }
+        // Some servers do not implement BrowseMetadata. Child artwork is still useful.
+        if let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(3), self.browse(folder, 0)).await {
+            for art in page.entries.into_iter().filter(|e| !e.folder).filter_map(|e| e.artwork) {
+                if !candidates.contains(&art) { candidates.push(art); }
+                if candidates.len() >= 4 { break; }
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// Fetch only a same-server image, without redirects or proxying; reject huge/non-image data.
+    pub async fn download_artwork(&self, address: &str) -> Result<(Vec<u8>, &'static str)> {
+        const MAX_ARTWORK: usize = 2 * 1024 * 1024;
+        let url = Url::parse(address)?;
+        validate_url(&url, self.address)?;
+        let mut response = client()?.get(url).timeout(Duration::from_secs(3)).send().await?;
+        ensure!(response.status().is_success(), "Artwork request failed");
+        ensure!(response.content_length().is_none_or(|n| n <= MAX_ARTWORK as u64), "Artwork too large");
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(chunk.len() <= MAX_ARTWORK - bytes.len(), "Artwork too large");
+            bytes.extend_from_slice(&chunk);
+        }
+        let ext = artwork_extension(&bytes).context("Unsupported artwork format")?;
+        Ok((bytes, ext))
     }
 }
 
+fn artwork_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\xff\xd8\xff") { Some("jpg") }
+    else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { Some("png") }
+    else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { Some("webp") }
+    else { None }
+}
+
+fn artwork_url(raw: &str, source: Ipv4Addr, base: Option<&Url>) -> Option<String> {
+    if raw.is_empty() || raw.len() > 4096 { return None; }
+    let url = Url::parse(raw).ok().or_else(|| base.and_then(|base| base.join(raw).ok()))?;
+    validate_url(&url, source).ok()?;
+    Some(url.to_string())
+}
+
+#[cfg(test)]
 fn parse_media_page(xml: &str, source: Ipv4Addr, offset: u32) -> Result<MediaPage> {
+    parse_media_page_at(xml, source, offset, None)
+}
+
+fn parse_media_page_at(xml: &str, source: Ipv4Addr, offset: u32, base: Option<&Url>) -> Result<MediaPage> {
     let response = Document::parse(xml)?;
     let returned: u32 = document_field(&response, "NumberReturned")
         .context("missing Browse result count")?
@@ -735,9 +801,17 @@ fn parse_media_page(xml: &str, source: Ipv4Addr, offset: u32) -> Result<MediaPag
                 let artist = if artist.is_empty() { value(node, "creator") } else { artist };
                 let album = value(node, "album");
                 let duration = audio.as_ref().and_then(|a| a.duration.clone());
+                let artwork = node.children().filter(|n| n.is_element()).find_map(|n| {
+                    let is_art = n.tag_name().name() == "albumArtURI" ||
+                        (n.tag_name().name() == "res" && n.attribute("protocolInfo")
+                            .is_some_and(|p| p.starts_with("http-get:") &&
+                                p.split(':').nth(2).is_some_and(|m| m.starts_with("image/"))));
+                    if !is_art { return None; }
+                    artwork_url(n.text()?.trim(), source, base)
+                });
                 entries.push(MediaEntry {
                     id: id.to_owned(), title, folder, class: value(node, "class"),
-                    artist, album: (!album.is_empty()).then_some(album), duration, audio,
+                    artist, album: (!album.is_empty()).then_some(album), duration, artwork, audio,
                 });
             }
         }
@@ -888,6 +962,28 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn artwork_is_limited_to_the_media_server_and_raster_images() {
+        let source = Ipv4Addr::new(192, 168, 42, 1);
+        let base = Url::parse("http://192.168.42.1:49000/control").unwrap();
+        assert_eq!(artwork_url("/cover.jpg", source, Some(&base)).as_deref(),
+            Some("http://192.168.42.1:49000/cover.jpg"));
+        for url in ["http://192.168.42.2/cover.jpg", "https://example.com/cover.jpg",
+                    "file:///etc/passwd", "http://name@192.168.42.1/cover.jpg", ""] {
+            assert!(artwork_url(url, source, Some(&base)).is_none());
+        }
+        assert_eq!(artwork_extension(b"\xff\xd8\xff"), Some("jpg"));
+        assert_eq!(artwork_extension(b"\x89PNG\r\n\x1a\n"), Some("png"));
+        assert_eq!(artwork_extension(b"RIFFxxxxWEBP"), Some("webp"));
+        assert_eq!(artwork_extension(b"<svg></svg>"), None);
+        let didl = r#"<DIDL-Lite><container id="p"><title>Playlist</title>
+            <albumArtURI>http://192.168.42.2/foreign.jpg</albumArtURI>
+            <albumArtURI>/local.jpg</albumArtURI></container></DIDL-Lite>"#;
+        let xml = format!("<BrowseResponse><Result>{}</Result><NumberReturned>1</NumberReturned><TotalMatches>1</TotalMatches></BrowseResponse>", escape(didl));
+        let page = parse_media_page_at(&xml, source, 0, Some(&base)).unwrap();
+        assert_eq!(page.entries[0].artwork.as_deref(), Some("http://192.168.42.1:49000/local.jpg"));
+    }
+
     #[test]
     fn browse_keeps_folders_and_same_host_audio_and_pages_by_returned_count() {
         let didl = r#"<DIDL-Lite>
