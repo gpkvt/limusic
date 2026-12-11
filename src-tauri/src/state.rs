@@ -67,6 +67,12 @@ struct Listen {
 const AUTO_PAUSE_DELAY: Duration = Duration::from_secs(1);
 const AUTO_RESUME_DELAY: Duration = Duration::from_secs(10);
 
+/// Other applications on this machine may only auto-pause this machine's own
+/// audio player. Network outputs and shared sessions are always exempt.
+fn local_auto_pause_allowed(dlna: bool, native: bool, linked: bool, in_room: bool) -> bool {
+    !(dlna || native || linked || in_room)
+}
+
 pub struct AppState {
     pub it: InnerTube,
     pub clients: Clients,
@@ -129,7 +135,7 @@ pub struct AppState {
     /// Mirror of mpv's pause flag (set in `media_set_playing`). Position ticks must consult this
     /// instead of assuming "playing" — mpv fires `time-pos` on seeks while paused too.
     is_playing: AtomicBool,
-    /// The `auto_pause_other_audio` setting, mirrored so the watcher callback needn't read the db.
+    /// Local-output `auto_pause_other_audio` setting, mirrored for the watcher.
     auto_pause_enabled: AtomicBool,
     /// The watcher's last report: is another app playing media right now.
     external_audio: AtomicBool,
@@ -4080,7 +4086,7 @@ impl AppState {
         }
     }
 
-    /// Turn auto-pause on or off at runtime (the `auto_pause_other_audio` setting). Turning it on
+    /// Turn local-output auto-pause on or off at runtime. Turning it on
     /// acts at once if other media is already playing; turning it off drops our claim on any pause
     /// we made and leaves playback as it is.
     pub fn set_auto_pause_enabled(self: &Arc<Self>, on: bool) {
@@ -4133,20 +4139,17 @@ impl AppState {
     }
 
     async fn apply_external_audio(self: &Arc<Self>, active: bool) {
-        // A host's pause would stop the whole Listen Together room, and while the bar shows another
-        // device this desktop's player is not what the user is controlling.
-        if self.lt.in_room().await || self.showing_remote() || self.native_active() {
+        // External audio is a local sound-output concern only. In particular,
+        // never call pause_output(), dlna_toggle(), or other routed controls here:
+        // those can interrupt a remote speaker or cancel a remote track load.
+        let in_room = self.lt.in_room().await;
+        if !local_auto_pause_allowed(
+            self.dlna_active(), self.native_active(), self.showing_remote(), in_room,
+        ) {
+            self.auto_paused.store(false, Ordering::Relaxed);
             return;
         }
-        if self.dlna_active() {
-            if active && self.is_playing.load(Ordering::Relaxed) {
-                self.pause_output().await;
-                self.auto_paused.store(!self.is_playing.load(Ordering::Relaxed), Ordering::Relaxed);
-            } else if !active && self.auto_paused.swap(false, Ordering::Relaxed) {
-                self.dlna_toggle().await;
-            }
-            return;
-        }
+        // Only direct mpv controls below, even if the output changes concurrently.
         if active {
             if self.player.is_idle() || self.player.is_paused() {
                 return;
@@ -7728,6 +7731,21 @@ fn resolve_turn(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn external_audio_is_only_allowed_to_interrupt_local_playback() {
+        // Exercise all combinations, including relay selection during a load,
+        // native playback without relay selection, and a linked/shared player.
+        for flags in 0u8..16 {
+            assert_eq!(
+                super::local_auto_pause_allowed(
+                    flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, flags & 8 != 0,
+                ),
+                flags == 0,
+                "output flags {flags:04b}",
+            );
+        }
+    }
+
     use super::{
         adopt_playlist_twins, adopt_twin, append_page, backfill_metadata, cache_horizon,
         drop_duplicates, enqueue_at, format_duration, freshen, get_url, guest_insert_index,
