@@ -1869,8 +1869,13 @@ pub async fn play_playlist(
     dynamic: Option<bool>,
 ) -> Result<(), String> {
     let state = state.inner().clone();
-    if let Some(id) = source_id.as_deref().filter(|id| id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX)) {
-        return state.play_native(id, Some(&items), start, shuffle.unwrap_or(false), None).await.map(|_| ());
+    if let Some(id) =
+        source_id.as_deref().filter(|id| id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX))
+    {
+        return state
+            .play_native(id, Some(&items), start, shuffle.unwrap_or(false), None)
+            .await
+            .map(|_| ());
     }
     if items.iter().any(|i| i.video_id.starts_with(crate::state::DLNA_TRACK_PREFIX)) {
         return Err("Open the DLNA playlist to play these tracks.".into());
@@ -2401,7 +2406,9 @@ pub async fn set_playlist_cover(
     playlist_id: String,
     path: Option<String>,
 ) -> Result<CoverResult, String> {
-    if playlist_id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX) && dlna_cover_identity(&playlist_id).is_none() {
+    if playlist_id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX)
+        && dlna_cover_identity(&playlist_id).is_none()
+    {
         return Err("Invalid DLNA playlist ID".into());
     }
     let key = cover_key(&playlist_id);
@@ -2481,12 +2488,18 @@ pub(crate) fn store_cover(
         // and use a unique temporary filename so rapid replacement is safe.
         let prefix = format!("dlna-{:x}-", Sha256::digest(identity.as_bytes()));
         let suffix = format!(".{ext}");
-        let mut temp = tempfile::Builder::new().prefix(&prefix).suffix(&suffix)
-            .tempfile_in(&dir).map_err(|e| e.to_string())?;
-        let mut input = std::fs::File::open(src).map_err(|e| e.to_string())?;
-        let copied = std::io::copy(&mut std::io::Read::take(&mut input, MAX_BYTES + 1), temp.as_file_mut())
+        let mut temp = tempfile::Builder::new()
+            .prefix(&prefix)
+            .suffix(&suffix)
+            .tempfile_in(&dir)
             .map_err(|e| e.to_string())?;
-        if copied == 0 || copied > MAX_BYTES { return Err("Invalid or oversized image".into()); }
+        let mut input = std::fs::File::open(src).map_err(|e| e.to_string())?;
+        let copied =
+            std::io::copy(&mut std::io::Read::take(&mut input, MAX_BYTES + 1), temp.as_file_mut())
+                .map_err(|e| e.to_string())?;
+        if copied == 0 || copied > MAX_BYTES {
+            return Err("Invalid or oversized image".into());
+        }
         let (_, path) = temp.keep().map_err(|e| e.to_string())?;
         path
     } else {
@@ -2525,8 +2538,11 @@ pub struct CoverResult {
 /// playlist's cover on this machine. Signed out (or On Repeat, which YouTube has never heard of),
 /// there is nothing to sync and local is all there ever was.
 fn sync_cover(state: &Arc<AppState>, playlist_id: &str, path: String) {
-    if playlist_id == ON_REPEAT_ID || is_local_playlist(playlist_id)
-        || playlist_id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX) || !state.it.is_logged_in() {
+    if playlist_id == ON_REPEAT_ID
+        || is_local_playlist(playlist_id)
+        || playlist_id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX)
+        || !state.it.is_logged_in()
+    {
         return;
     }
     let state = Arc::clone(state);
@@ -2564,8 +2580,11 @@ async fn clear_cover_on_youtube(
     state: &Arc<AppState>,
     playlist_id: &str,
 ) -> Result<Option<String>, String> {
-    if playlist_id == ON_REPEAT_ID || is_local_playlist(playlist_id)
-        || playlist_id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX) || !state.it.is_logged_in() {
+    if playlist_id == ON_REPEAT_ID
+        || is_local_playlist(playlist_id)
+        || playlist_id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX)
+        || !state.it.is_logged_in()
+    {
         return Ok(None);
     }
     let client = metadata_client(state)?;
@@ -2575,7 +2594,12 @@ async fn clear_cover_on_youtube(
 fn dlna_cover_identity(playlist_id: &str) -> Option<String> {
     let (server, folder, title): (String, String, String) =
         serde_json::from_str(playlist_id.strip_prefix(crate::state::DLNA_PLAYLIST_PREFIX)?).ok()?;
-    if server.is_empty() || folder.is_empty() || server.len() > 4096 || folder.len() > 4096 || title.len() > 4096 {
+    if server.is_empty()
+        || folder.is_empty()
+        || server.len() > 4096
+        || folder.len() > 4096
+        || title.len() > 4096
+    {
         return None;
     }
     Some(serde_json::json!([server, folder]).to_string())
@@ -2604,7 +2628,9 @@ fn synced_key(playlist_id: &str) -> String {
 /// directory and can empty it, and a dead path renders as a broken image.
 fn custom_cover(state: &Arc<AppState>, playlist_id: &str) -> Option<String> {
     let path = state.db.get_setting(&cover_key(playlist_id))?;
-    if !std::path::Path::new(&path).is_file() { return None; }
+    if !std::path::Path::new(&path).is_file() {
+        return None;
+    }
     if playlist_id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX) {
         use tauri::Manager;
         state.app.asset_protocol_scope().allow_file(&path).ok()?;
@@ -3071,7 +3097,11 @@ pub async fn dlna_browse_server(
 
 #[tauri::command]
 pub async fn dlna_search_playlists(
-    state: St<'_>, server_id: String, folder: String, offset: u32, generic: bool,
+    state: St<'_>,
+    server_id: String,
+    folder: String,
+    offset: u32,
+    generic: bool,
 ) -> Result<limusic_dlna::MediaPage, String> {
     state.dlna_search_playlists(&server_id, &folder, offset, generic).await
 }
@@ -3086,7 +3116,10 @@ pub async fn dlna_playlist_cover(state: St<'_>, id: String) -> Result<Option<Str
 
 #[tauri::command]
 pub async fn dlna_play_server_playlist(
-    state: St<'_>, server_id: String, folder: String, speaker_id: String,
+    state: St<'_>,
+    server_id: String,
+    folder: String,
+    speaker_id: String,
 ) -> Result<usize, String> {
     state.dlna_play_server_playlist(&server_id, &folder, &speaker_id).await
 }
@@ -3098,7 +3131,10 @@ pub async fn dlna_native_queue_status(state: St<'_>) -> Result<serde_json::Value
 
 #[tauri::command]
 pub async fn dlna_native_queue_control(
-    state: St<'_>, uri: String, action: String, value: Option<u32>,
+    state: St<'_>,
+    uri: String,
+    action: String,
+    value: Option<u32>,
 ) -> Result<(), String> {
     state.dlna_native_queue_control(&uri, &action, value).await
 }
@@ -3134,7 +3170,11 @@ pub async fn dlna_autonomous_status(state: St<'_>) -> Result<serde_json::Value, 
 }
 
 #[tauri::command]
-pub async fn dlna_autonomous_start(state: St<'_>, udn: String, count: usize) -> Result<usize, String> {
+pub async fn dlna_autonomous_start(
+    state: St<'_>,
+    udn: String,
+    count: usize,
+) -> Result<usize, String> {
     state.inner().clone().dlna_autonomous_start(&udn, count).await
 }
 

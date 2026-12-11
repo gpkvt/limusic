@@ -115,8 +115,8 @@ pub fn remove_folder(db: &Db, path: &str) {
 pub fn scan(db: &Db, covers_dir: &Path) -> LocalLibrary {
     let before: HashSet<String> = card_ids_of(&db.local_tracks(None));
     let known = db.local_mtimes();
-    let previous: HashMap<String, Option<String>> = db.local_tracks(None).into_iter()
-        .map(|t| (t.path, t.cover)).collect();
+    let previous: HashMap<String, Option<String>> =
+        db.local_tracks(None).into_iter().map(|t| (t.path, t.cover)).collect();
     let mut playlists = Vec::new();
     let reparse = db.get_setting(SCAN_VERSION_SETTING).as_deref() != Some(SCAN_VERSION);
     let mut found: HashSet<String> = HashSet::new();
@@ -132,8 +132,14 @@ pub fn scan(db: &Db, covers_dir: &Path) -> LocalLibrary {
             let path = file.to_string_lossy().to_string();
             let mtime = mtime_of(file);
             found.insert(path.clone());
-            if !reparse && known.get(&path) == Some(&mtime)
-                && !folder_cover_changed(file, previous.get(&path).and_then(|p| p.as_deref()), covers_dir) {
+            if !reparse
+                && known.get(&path) == Some(&mtime)
+                && !folder_cover_changed(
+                    file,
+                    previous.get(&path).and_then(|p| p.as_deref()),
+                    covers_dir,
+                )
+            {
                 return; // unchanged since the last scan
             }
             fresh.push(read_track(file, &path, mtime, covers_dir));
@@ -202,24 +208,31 @@ fn is_audio(path: &Path) -> bool {
 }
 
 fn is_playlist(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str())
+    path.extension()
+        .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
 }
 
 /// Read only local, indexed audio files. Relative entries are relative to the playlist itself,
 /// not the current directory; no URL fetching, shell expansion or arbitrary file import.
-fn playlist_entries(text: &str, source: &Path, tracks: &HashMap<PathBuf, &LocalTrack>)
-    -> (Vec<(String, String)>, usize)
-{
+fn playlist_entries(
+    text: &str,
+    source: &Path,
+    tracks: &HashMap<PathBuf, &LocalTrack>,
+) -> (Vec<(String, String)>, usize) {
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
     let mut missing = 0;
     for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') { continue; }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
         let path = if line.starts_with("file:") {
             reqwest::Url::parse(line).ok().and_then(|u| {
-                if u.host_str().is_some_and(|h| h != "localhost") { return None; }
+                if u.host_str().is_some_and(|h| h != "localhost") {
+                    return None;
+                }
                 u.to_file_path().ok()
             })
         } else if line.contains("://") {
@@ -227,9 +240,11 @@ fn playlist_entries(text: &str, source: &Path, tracks: &HashMap<PathBuf, &LocalT
         } else {
             Some(source.parent().unwrap_or_else(|| Path::new(".")).join(line))
         };
-        let track = path.and_then(|p| p.canonicalize().ok())
-            .and_then(|p| tracks.get(&p).copied());
-        let Some(track) = track else { missing += 1; continue; };
+        let track = path.and_then(|p| p.canonicalize().ok()).and_then(|p| tracks.get(&p).copied());
+        let Some(track) = track else {
+            missing += 1;
+            continue;
+        };
         let song = to_song(track);
         if seen.insert(song.video_id.clone()) {
             if let Ok(json) = serde_json::to_string(&song) {
@@ -241,7 +256,9 @@ fn playlist_entries(text: &str, source: &Path, tracks: &HashMap<PathBuf, &LocalT
 }
 
 fn import_playlists(db: &Db, sources: &[PathBuf], tracks: &[LocalTrack]) {
-    if sources.is_empty() { return; }
+    if sources.is_empty() {
+        return;
+    }
     use std::io::Read;
     let mut indexed = HashMap::new();
     for track in tracks {
@@ -261,15 +278,32 @@ fn import_playlists(db: &Db, sources: &[PathBuf], tracks: &[LocalTrack]) {
             // Do not empty or truncate a previously imported playlist when a disk is unplugged
             // or some tracks cannot be resolved. New sources may import their known tracks.
             if missing > 0 {
-                tracing::warn!(count = missing, "M3U has unresolved entries; preserving previous import if present");
+                tracing::warn!(
+                    count = missing,
+                    "M3U has unresolved entries; preserving previous import if present"
+                );
             }
-            if rows.is_empty() { return Ok(()); }
-            let title = format!("local: {}", source.file_stem().and_then(|s| s.to_str()).unwrap_or("Playlist"));
+            if rows.is_empty() {
+                return Ok(());
+            }
+            let title = format!(
+                "local: {}",
+                source.file_stem().and_then(|s| s.to_str()).unwrap_or("Playlist")
+            );
             let cover = folder_cover(source.parent());
-            db.sync_m3u_playlist(&canonical.to_string_lossy(), &title, &rows, cover.as_deref(), missing == 0, crate::db::now_secs())?;
+            db.sync_m3u_playlist(
+                &canonical.to_string_lossy(),
+                &title,
+                &rows,
+                cover.as_deref(),
+                missing == 0,
+                crate::db::now_secs(),
+            )?;
             Ok(())
         })();
-        if let Err(error) = result { tracing::warn!(%error, "local M3U import failed"); }
+        if let Err(error) = result {
+            tracing::warn!(%error, "local M3U import failed");
+        }
     }
 }
 
@@ -300,9 +334,19 @@ fn matroska_metadata(file: &Path) -> Option<(lofty::tag::Tag, i64)> {
     }
     let output = match command
         .args([
-            "-v", "error", "-protocol_whitelist", "file", "-f", "matroska",
-            "-select_streams", "a:0", "-show_entries",
-            "format=duration:format_tags:stream=duration:stream_tags", "-of", "json", "-i",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "matroska",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "format=duration:format_tags:stream=duration:stream_tags",
+            "-of",
+            "json",
+            "-i",
         ])
         .arg(file)
         .stdin(std::process::Stdio::null())
@@ -381,7 +425,9 @@ fn read_track(file: &Path, path: &str, mtime: i64, covers_dir: &Path) -> LocalTr
     let duration_secs = matroska.as_ref().map(|(_, duration)| *duration).unwrap_or_else(|| {
         tagged.as_ref().map(|t| t.properties().duration().as_secs() as i64).unwrap_or(0)
     });
-    let tag = matroska.as_ref().map(|(tag, _)| tag)
+    let tag = matroska
+        .as_ref()
+        .map(|(tag, _)| tag)
         .or_else(|| tagged.as_ref().and_then(|t| t.primary_tag().or_else(|| t.first_tag())));
     let str_tag = |get: fn(&lofty::tag::Tag) -> Option<std::borrow::Cow<'_, str>>| {
         tag.and_then(get).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
@@ -550,7 +596,10 @@ fn short_digest(s: &str) -> String {
 
 fn folder_cover(dir: Option<&Path>) -> Option<String> {
     let dir = dir?;
-    COVER_FILES.iter().map(|name| dir.join(name)).find(|p| p.is_file())
+    COVER_FILES
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file())
         .map(|p| p.to_string_lossy().into_owned())
 }
 
@@ -563,10 +612,13 @@ fn folder_cover_changed(file: &Path, old: Option<&str>, covers_dir: &Path) -> bo
 }
 
 fn artist_picture<'a>(tracks: impl IntoIterator<Item = &'a LocalTrack>) -> Option<String> {
-    tracks.into_iter().filter_map(|t| {
-        let path = Path::new(&t.path).parent()?.join("artist.png");
-        path.is_file().then(|| path.to_string_lossy().into_owned())
-    }).min()
+    tracks
+        .into_iter()
+        .filter_map(|t| {
+            let path = Path::new(&t.path).parent()?.join("artist.png");
+            path.is_file().then(|| path.to_string_lossy().into_owned())
+        })
+        .min()
 }
 
 /// The album's cover: the first embedded picture (written once into `covers_dir`), else an image
@@ -721,7 +773,8 @@ fn artists_of(tracks: &[LocalTrack]) -> Vec<BrowseItem> {
                 subtitle: Some(format!("{} song{}", n, if n == 1 { "" } else { "s" })),
                 // The face is the first track that has artwork — an artist has no portrait of
                 // their own on disk, so a cover from their music is the closest thing.
-                thumbnail: artist_picture(ts.iter().copied()).or_else(|| ts.iter().find_map(|t| t.cover.clone())),
+                thumbnail: artist_picture(ts.iter().copied())
+                    .or_else(|| ts.iter().find_map(|t| t.cover.clone())),
                 duration: None,
                 album_id: None,
                 artist_runs: Vec::new(),
@@ -773,7 +826,9 @@ pub fn artist_page(db: &Db, name: &str) -> AlbumPage {
     let tracks: Vec<LocalTrack> =
         db.local_tracks(None).into_iter().filter(|t| primary_artist(&t.artist) == name).collect();
     let mut page = page_of(Some(name.to_owned()), None, &tracks);
-    if let Some(picture) = artist_picture(&tracks) { page.thumbnail = Some(picture); }
+    if let Some(picture) = artist_picture(&tracks) {
+        page.thumbnail = Some(picture);
+    }
     page
 }
 
@@ -906,7 +961,11 @@ mod tests {
         let lib = scan(&db, &dir.join("cache"));
         assert_eq!(lib.songs.len(), 2);
         assert!(lib.songs.iter().all(|s| s.thumbnail.as_deref().unwrap().ends_with("cover.png")));
-        assert!(lib.artists.iter().all(|s| s.thumbnail.as_deref().unwrap().ends_with("artist.png")));
+        assert!(lib.artists.iter().all(|s| s
+            .thumbnail
+            .as_deref()
+            .unwrap()
+            .ends_with("artist.png")));
         let playlist = db.local_playlists().pop().unwrap();
         assert_eq!(playlist.title, "local: Mix");
         let first = db.local_playlist_tracks(playlist.id);
@@ -979,7 +1038,6 @@ mod tests {
         assert_eq!(tag.artist(), None);
         assert_eq!(duration, 0);
     }
-
 
     /// Test helper: the fields a grouping test cares about, the rest defaulted.
     fn track(path: &str, artist: &str, album: &str, key: &str) -> LocalTrack {
