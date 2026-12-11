@@ -1904,6 +1904,7 @@ export const linkContinueHere = () => invoke<void>('link_continue_here');
 /** The device picker: play on `deviceId`, or on this desktop when it is empty. */
 export const linkPlayOn = (deviceId: string) => invoke<void>('link_play_on', { deviceId });
 export interface DlnaRenderer {
+	qplay_supported?: boolean;
 	udn: string;
 	name: string;
 	manufacturer: string;
@@ -1922,6 +1923,8 @@ export interface DlnaMediaPage {
 }
 export const dlnaBrowseServer = (serverId: string, folder: string, offset: number) =>
 	invoke<DlnaMediaPage>('dlna_browse_server', { serverId, folder, offset });
+export const dlnaPlayServerPlaylist = (serverId: string, folder: string, speakerId: string) =>
+	invoke<number>('dlna_play_server_playlist', { serverId, folder, speakerId });
 export const dlnaPlayServerTrack = (serverId: string, folder: string, offset: number, trackId: string, speakerId: string) =>
 	invoke<boolean | null>('dlna_play_server_track', { serverId, folder, offset, trackId, speakerId });
 export const dlnaAddRenderer = (location: string) => invoke<DlnaRenderer>('dlna_add_renderer', { location });

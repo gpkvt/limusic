@@ -17,7 +17,9 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 
+mod native_playlist;
 mod relay;
+pub use native_playlist::NativePlaylist;
 pub use relay::Mp3Relay;
 
 const SSDP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
@@ -33,6 +35,9 @@ pub struct Renderer {
     pub manufacturer: String,
     pub model: String,
     pub address: Ipv4Addr,
+    pub qplay_supported: bool,
+    #[serde(skip)]
+    qplay: Option<Service>,
     #[serde(skip)]
     description: Url,
     #[serde(skip)]
@@ -54,6 +59,10 @@ pub struct MediaServer {
 pub struct MediaPage {
     pub entries: Vec<MediaEntry>,
     pub next_offset: Option<u32>,
+    #[serde(skip)]
+    complete: bool,
+    #[serde(skip)]
+    total: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -69,6 +78,7 @@ pub struct MediaEntry {
 struct DirectAudio {
     uri: Url,
     protocol: String,
+    duration: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -139,7 +149,12 @@ fn service(device: Node<'_, '_>, base: &Url, source: Ipv4Addr, kind: &str) -> Op
     let list = child(device, "serviceList")?;
     for node in list.children().filter(|n| n.is_element() && n.tag_name().name() == "service") {
         let ty = value(node, "serviceType");
-        if !versioned_type(&ty, "service", kind) {
+        let matches = if kind == "QPlay" {
+            ty == "urn:schemas-tencent-com:service:QPlay:1"
+        } else {
+            versioned_type(&ty, "service", kind)
+        };
+        if !matches {
             continue;
         }
         let path = value(node, "controlURL");
@@ -185,7 +200,10 @@ fn parse_devices(xml: &str, url: &Url, source: Ipv4Addr) -> Result<Discovery> {
             let Some(transport) = service(device, &base, source, "AVTransport") else {
                 continue;
             };
+            let qplay = service(device, &base, source, "QPlay");
             found.renderers.push(Renderer {
+                qplay_supported: qplay.is_some(),
+                qplay,
                 name,
                 udn,
                 address: source,
@@ -572,8 +590,11 @@ async fn soap(service: &Service, action: &str, arguments: &[(&str, &str)]) -> Re
     for (key, val) in arguments {
         fields.push_str(&format!("<{key}>{}</{key}>", escape(val)));
     }
+    let encoding = if service.kind == "urn:schemas-tencent-com:service:QPlay:1" {
+        r#" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/""#
+    } else { "" };
     let body = format!(
-        r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:{action} xmlns:u="{}">{fields}</u:{action}></s:Body></s:Envelope>"#,
+        r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"{encoding}><s:Body><u:{action} xmlns:u="{}">{fields}</u:{action}></s:Body></s:Envelope>"#,
         service.kind
     );
     let response = client()?
@@ -693,7 +714,11 @@ fn parse_media_page(xml: &str, source: Ipv4Addr, offset: u32) -> Result<MediaPag
                         validate_url(&uri, source).ok()?;
                         Some((
                             mime != "audio/mpeg",
-                            DirectAudio { uri, protocol: protocol.to_owned() },
+                            DirectAudio {
+                                uri,
+                                protocol: protocol.to_owned(),
+                                duration: resource.attribute("duration").map(str::to_owned),
+                            },
                         ))
                     })
                     .min_by_key(|(other_format, _)| *other_format)
@@ -706,7 +731,9 @@ fn parse_media_page(xml: &str, source: Ipv4Addr, offset: u32) -> Result<MediaPag
             }
         }
     }
-    Ok(MediaPage { entries, next_offset: (returned > 0 && next < total).then_some(next) })
+    let complete = entries.len() == returned as usize && next <= total
+        && (returned > 0 || offset == total);
+    Ok(MediaPage { entries, next_offset: (returned > 0 && next < total).then_some(next), complete, total })
 }
 
 impl MediaEntry {
@@ -869,6 +896,7 @@ mod tests {
         let page = parse_media_page(&soap, Ipv4Addr::new(192, 168, 42, 1), 4).unwrap();
         assert_eq!(page.next_offset, Some(7));
         assert_eq!(page.entries.len(), 2);
+        assert!(!page.complete);
         assert!(page.entries[0].folder);
         let (uri, metadata) = page.entries[1].transport_resource().unwrap();
         assert_eq!(uri, "http://192.168.42.1:49200/track.mp3?a=1&b=2");

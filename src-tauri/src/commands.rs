@@ -3019,6 +3019,13 @@ pub async fn dlna_browse_server(
 }
 
 #[tauri::command]
+pub async fn dlna_play_server_playlist(
+    state: St<'_>, server_id: String, folder: String, speaker_id: String,
+) -> Result<usize, String> {
+    state.dlna_play_server_playlist(&server_id, &folder, &speaker_id).await
+}
+
+#[tauri::command]
 pub async fn dlna_play_server_track(
     state: St<'_>,
     server_id: String,

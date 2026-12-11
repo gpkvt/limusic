@@ -431,6 +431,47 @@ impl AppState {
         server.browse(folder, offset).await.map_err(|error| error.to_string())
     }
 
+    pub(crate) async fn dlna_play_server_playlist(
+        &self, server_id: &str, folder: &str, speaker_id: &str,
+    ) -> Result<usize, String> {
+        let requested_gen = self.generation.load(Ordering::SeqCst);
+        let server = self.dlna.servers.lock().await.iter().find(|s| s.udn == server_id)
+            .cloned().ok_or("Media server is no longer available. Refresh devices.")?;
+        let playlist = server.native_playlist(folder).await.map_err(|e| e.to_string())?;
+        let _switch = self.dlna.switch.lock().await;
+        if self.showing_remote() || self.lt.in_room().await {
+            return Err("Leave shared listening first".into());
+        }
+        #[cfg(target_os = "linux")]
+        if self.dlna_autonomous_status().await?["name"].is_string() {
+            return Err("Stop the desktop autonomous playback first".into());
+        }
+        let _load = self.reload_mutex.lock().await;
+        let mut session = self.dlna.session.lock().await;
+        let selected = session.renderer.as_ref().filter(|r| r.udn == speaker_id)
+            .ok_or("Select a DLNA speaker first.")?;
+        let renderer = limusic_dlna::renderer_at(selected.description_url()).await.map_err(|e| e.to_string())?;
+        if renderer.udn != speaker_id { return Err("Speaker identity changed. Refresh devices.".into()); }
+        renderer.check_native_playlist(&playlist).await.map_err(|e| e.to_string())?;
+        let gen = requested_gen + 1;
+        self.generation.compare_exchange(requested_gen, gen, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| "Playback changed while opening the playlist.")?;
+        let result = session.stop_owned().await;
+        self.dlna_play_state(false);
+        result.map_err(|e| e.to_string())?;
+        if !self.dlna_wants_playback(gen) { return Err("Playback superseded".into()); }
+        let state = renderer.state().await.map_err(|e| e.to_string())?;
+        if !self.dlna_wants_playback(gen) { return Err("Playback superseded".into()); }
+        // Explicit playlist handoff replaces the selected speaker's current playback.
+        if !matches!(state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") {
+            renderer.stop().await.map_err(|e| e.to_string())?;
+        }
+        renderer.play_native_playlist(&playlist, || self.dlna_wants_playback(gen)).await
+            .map_err(|e| e.to_string())?;
+        // No owned relay/session: the speaker fetches every URL itself after exit.
+        Ok(playlist.len())
+    }
+
     pub(crate) async fn dlna_play_server_track(
         &self,
         server_id: &str,
