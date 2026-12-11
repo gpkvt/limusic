@@ -13,7 +13,9 @@ auto-merges the platform file over the base for the current OS.
 ## Common prerequisites (all platforms)
 
 - **Rust** (stable, via rustup) and the Tauri CLI: `cargo install tauri-cli --version "^2"`.
-- **Node + pnpm**, then install the UI deps once: `cd ui && pnpm install`.
+- **Node + pnpm**: the current frontend dependencies require Node 20.19+ in the 20.x line, Node
+  22.12+ in the 22.x line, or Node 24+. CI uses Node 22 and pnpm 10. Node 23 is unsupported.
+  Install UI dependencies with `cd ui && pnpm install --frozen-lockfile`.
 - Build command everywhere: `cd ui && pnpm build` then `cargo tauri build` (the config's
   `beforeBuildCommand` also runs `pnpm build`, but running it first makes failures obvious).
 
