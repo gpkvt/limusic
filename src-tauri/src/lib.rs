@@ -1762,6 +1762,7 @@ pub fn run() {
             commands::dlna_discover,
             commands::dlna_browse_server,
             commands::dlna_play_server_track,
+            commands::dlna_play_server_playlist,
             commands::dlna_add_renderer,
             commands::dlna_select,
             commands::dlna_autonomous_status,

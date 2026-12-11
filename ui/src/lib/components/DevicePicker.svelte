@@ -135,6 +135,20 @@
 		}
 	}
 
+	async function playPlaylist() {
+		if (mediaBusy || !mediaServer || !selected?.qplay_supported || remotePlayer) return;
+		mediaBusy = true;
+		mediaError = '';
+		try {
+			const count = await api.dlnaPlayServerPlaylist(mediaServer.udn, mediaFolder.id, selected.udn);
+			toast.success(`${count} tracks handed over to the speaker's native queue`);
+		} catch (e) {
+			mediaError = String(e);
+		} finally {
+			mediaBusy = false;
+		}
+	}
+
 	async function playMedia(trackId: string) {
 		if (mediaBusy || !mediaServer || !selected || remotePlayer) return;
 		mediaBusy = true;
@@ -267,6 +281,10 @@
 			<div class="max-h-[45vh] overflow-y-auto p-2">
 				{#if mediaPath.length > 1}
 					<Button size="sm" variant="ghost" disabled={mediaBusy} onclick={() => mediaServer && browseMedia(mediaServer, mediaPath.slice(0, -1), [0])}>Parent folder</Button>
+				{/if}
+				{#if selected && mediaPage?.entries.some((entry) => !entry.folder)}
+					<Button size="sm" variant="outline" class="my-1 w-full" disabled={mediaBusy || !!remotePlayer || !selected.qplay_supported} onclick={playPlaylist}>Play playlist autonomously</Button>
+					{#if !selected.qplay_supported}<p class="px-2 text-xs text-muted-foreground">This speaker does not advertise a native QPlay queue.</p>{/if}
 				{/if}
 				{#each mediaPage?.entries ?? [] as entry}
 					<button class="block w-full truncate rounded-md px-2 py-2 text-left text-sm enabled:hover:bg-muted disabled:opacity-50"
