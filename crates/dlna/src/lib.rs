@@ -55,7 +55,7 @@ pub struct MediaServer {
     #[serde(skip)]
     directory: Service,
     #[serde(skip)]
-    recovered: std::sync::Arc<tokio::sync::Mutex<Option<(Instant, BTreeMap<String, Vec<MediaEntry>>, HashSet<String>)>>>,
+    recovered: std::sync::Arc<tokio::sync::Mutex<Option<(Instant, BTreeMap<String, Vec<MediaEntry>>, BTreeMap<String, bool>)>>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -669,7 +669,7 @@ impl MediaServer {
     pub async fn browse_library(&self, folder: &str, offset: u32, count: u32) -> Result<MediaPage> {
         ensure!(count <= 100, "invalid Browse request count");
         if folder == RECOVERED_ROOT || folder.starts_with(RECOVERED_PREFIX) {
-            return self.browse_recovered(folder, offset, count).await;
+            return self.browse_recovered(folder, offset, count, true).await;
         }
         ensure!(!folder.is_empty() && folder.len() <= 4096, "invalid folder ID");
         let xml = soap(
@@ -692,7 +692,7 @@ impl MediaServer {
     /// expressions. A generic container search is restricted to direct children
     /// so nested album/artist folders cannot be mistaken for playlists.
     pub async fn search_playlists(&self, folder: &str, offset: u32, generic: bool) -> Result<MediaPage> {
-        if folder == RECOVERED_ROOT { return self.browse_recovered(folder, offset, 25).await; }
+        if folder == RECOVERED_ROOT { return self.browse_recovered(folder, offset, 25, true).await; }
         ensure!(!folder.is_empty() && folder.len() <= 4096, "invalid folder ID");
         let criteria = if generic {
             r#"upnp:class derivedfrom "object.container""#
@@ -756,7 +756,14 @@ impl MediaServer {
         }
         // Some servers do not implement BrowseMetadata. Child artwork is still useful.
         let mut samples = Vec::new();
-        if let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(3), self.browse(folder, 0)).await {
+        let browse_samples = async {
+            if folder.starts_with(RECOVERED_PREFIX) {
+                self.browse_recovered(folder, 0, 32, false).await
+            } else {
+                self.browse(folder, 0).await
+            }
+        };
+        if let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(3), browse_samples).await {
             for entry in page.entries.into_iter().filter(|e| !e.folder) {
                 if let Some(art) = &entry.artwork {
                     if candidates.len() < 4 && !candidates.contains(art) { candidates.push(art.clone()); }
@@ -922,7 +929,11 @@ impl MediaServer {
         }
     }
 
-    async fn browse_recovered(&self, folder: &str, offset: u32, count: u32) -> Result<MediaPage> {
+    pub async fn recovered_original_available(&self, folder: &str) -> Option<bool> {
+        self.recovered.lock().await.as_ref()?.2.get(folder).copied()
+    }
+
+    async fn browse_recovered(&self, folder: &str, offset: u32, count: u32, resolve_original: bool) -> Result<MediaPage> {
         let mut cache = self.recovered.lock().await;
         if cache.as_ref().is_none_or(|(time, _, _)| time.elapsed() >= Duration::from_secs(1800)) {
             let mut groups: BTreeMap<String, Vec<MediaEntry>> = BTreeMap::new();
@@ -960,7 +971,7 @@ impl MediaServer {
                     path(a).cmp(&path(b))
                 });
             }
-            *cache = Some((Instant::now(), groups, HashSet::new()));
+            *cache = Some((Instant::now(), groups, BTreeMap::new()));
         }
         let (_, groups, resolved) = cache.as_mut().context("Missing recovery index")?;
         let entries = if folder == RECOVERED_ROOT {
@@ -972,12 +983,14 @@ impl MediaServer {
                     album: None, duration: None, artwork: None, audio: None })
             }).collect()
         } else {
-            if !resolved.contains(folder) {
+            if resolve_original && !resolved.contains_key(folder) {
                 let tracks = groups.get(folder).context("Recovered directory is no longer available")?;
-                if let Some(original) = self.original_m3u(tracks).await? {
+                let original = self.original_m3u(tracks).await?;
+                let found = original.is_some();
+                if let Some(original) = original {
                     groups.insert(folder.to_owned(), original);
                 }
-                resolved.insert(folder.to_owned());
+                resolved.insert(folder.to_owned(), found);
             }
             groups.get(folder).context("Recovered directory is no longer available")?.clone()
         };
