@@ -39,6 +39,7 @@
 		loadLibraryExtras,
 		openShare,
 		personal,
+		playback,
 		removePick,
 		startRadio,
 		toast,
@@ -82,7 +83,7 @@
 	const onYouTube = $derived(!api.isLocalId(item.id) && item.id !== api.ON_REPEAT_ID);
 	// An artist isn't a track list — there's nothing unambiguous to queue. Songs, albums and
 	// playlists (local ones included) all are.
-	const canQueue = $derived(item.kind === 'song' || item.kind === 'album' || item.kind === 'playlist');
+	const canQueue = $derived(!playback.queue.native && !api.isDlnaPlaylist(item.id) && (item.kind === 'song' || item.kind === 'album' || item.kind === 'playlist'));
 
 	// The tracks have to be fetched before anything can be queued, so the menu stays open and the
 	// row shows it's working. Guards a second click from queueing the album twice.
@@ -242,7 +243,7 @@
 				</button>
 			</div>
 		{/if}
-		{#if showPin}
+		{#if showPin && !api.isDlnaPlaylist(item.id)}
 			<button
 				class="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/10"
 				onclick={(e) => run(e, () => togglePin(item.id))}
@@ -283,7 +284,7 @@
 		{/if}
 		<!-- Copies the tracks into one of your playlists. An artist has no track list to copy. Local
 		     albums and playlists on this machine count: the picker offers what can take them. -->
-		{#if item.id !== api.ON_REPEAT_ID && (item.kind === 'album' || item.kind === 'playlist')}
+		{#if !api.isDlnaPlaylist(item.id) && item.id !== api.ON_REPEAT_ID && (item.kind === 'album' || item.kind === 'playlist')}
 			<button
 				class="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent/10 disabled:opacity-50"
 				disabled={adding}

@@ -503,6 +503,7 @@
 				/>
 			</button>
 		{/if}
+		{#if !api.isDlnaTrack(song.video_id)}
 		<TrackMenu
 			{song}
 			onAdd={rowAdd}
@@ -515,6 +516,7 @@
 				? ''
 				: 'invisible group-focus-within:visible group-hover:visible'}"
 		/>
+		{/if}
 		{@render trailing?.()}
 	</div>
 </div>

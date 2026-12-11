@@ -689,7 +689,7 @@
 										<HugeiconsIcon icon={FullScreenIcon} class="h-5 w-5" />
 									</button>
 								{/if}
-								{#if currentSong}
+								{#if currentSong && !playback.queue.native}
 									<TrackMenu
 										song={currentSong}
 										linksOnly
@@ -767,7 +767,7 @@
 					>
 						{#if volFlash}{@render volPlate()}{/if}
 						{@render picture()}
-						{#if currentSong}
+						{#if currentSong && !playback.queue.native}
 							<TrackMenu
 								song={currentSong}
 								linksOnly

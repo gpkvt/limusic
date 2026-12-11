@@ -1465,6 +1465,9 @@ pub async fn get_playlist(
     sort: Option<PlaylistSort>,
     desc: Option<bool>,
 ) -> Result<PlaylistPage, String> {
+    if id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX) {
+        return state.native_playlist_page(&id).await;
+    }
     if id == ON_REPEAT_ID {
         let items = on_repeat_songs(&state);
         return Ok(PlaylistPage {
@@ -1864,6 +1867,12 @@ pub async fn play_playlist(
     dynamic: Option<bool>,
 ) -> Result<(), String> {
     let state = state.inner().clone();
+    if let Some(id) = source_id.as_deref().filter(|id| id.starts_with(crate::state::DLNA_PLAYLIST_PREFIX)) {
+        return state.play_native(id, Some(&items), start, shuffle.unwrap_or(false), None).await.map(|_| ());
+    }
+    if items.iter().any(|i| i.video_id.starts_with(crate::state::DLNA_TRACK_PREFIX)) {
+        return Err("Open the DLNA playlist to play these tracks.".into());
+    }
     state
         .play_tracks(
             items,

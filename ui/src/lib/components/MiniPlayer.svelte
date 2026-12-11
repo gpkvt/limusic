@@ -464,7 +464,8 @@
 				{:else}
 					<button
 						class="{panelBtn} {shuffleOn ? 'text-primary' : 'text-muted-foreground'}"
-						onclick={() => api.toggleShuffle()}
+						disabled={!!playback.queue.native}
+					onclick={() => api.toggleShuffle()}
 						aria-label={shuffleLabel}
 						title={shuffleLabel}
 						aria-pressed={shuffleOn}
@@ -493,7 +494,8 @@
 				{:else}
 					<button
 						class="{panelBtn} {repeat !== 'off' ? 'text-primary' : 'text-muted-foreground'}"
-						onclick={cycleRepeat}
+						disabled={!!playback.queue.native}
+				onclick={cycleRepeat}
 						aria-label={t('player.repeat_state', {
 							state: repeat === 'off' ? t('player.repeat_off') : repeat === 'one' ? t('player.repeat_one') : t('player.repeat_all')
 						})}
