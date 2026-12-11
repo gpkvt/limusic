@@ -35,6 +35,10 @@ make appimage
 make restart
 # After compilation succeeds but packaging fails, retry packaging/install only:
 make bundle
+# Retry packaging and relaunch without recompiling:
+make bundle-restart
+# Update the fork, build if needed, install and restart:
+make update
 # Optional explicit installation location and reusable build cache:
 make APPIMAGE_DEST="$HOME/.local/opt/limusic/limusic.AppImage" CARGO_TARGET_DIR="$HOME/.cache/limusic-fork-build/target"
 ```
@@ -62,6 +66,18 @@ successful release compile, `make bundle` reuses that binary (with the same `CAR
 set) and retries packaging, repair and atomic installation without rebuilding. Do not use this
 shortcut after changing application source. To capture the diagnostic log, run
 `make bundle 2>&1 | tee /tmp/limusic-bundle.log` (the make exit status is available with pipefail).
+Packaging uses umask 022. If appimagetool rejects the AppDir for restrictive file
+permissions (such as a 0600 desktop file), the local build repairs and repacks the
+already-deployed AppDir without rerunning Rust compilation or disabling permission checks.
+The repair normalizes read/execute permissions on generated directories and singly-linked regular
+files; symlinks and hard-linked files are not changed. Other packaging failures still abort.
+
+Use `make update` or `scripts/update-and-replace.sh` to fetch and fast-forward the
+fork's master branch, then run the verified build/restart flow. It refuses another remote,
+another branch, tracked local modifications or divergent history rather than resetting the
+checkout. If compilation already succeeded and only packaging failed, use
+`scripts/update-and-replace.sh --bundle-only` to retry without fetching or recompiling.
+
 The release workflow lists the full Linux packaging dependencies, including GTK, GStreamer,
 `patchelf`, `file`, `glib-networking`, and `dconf-gsettings-backend`. Install missing distribution
 packages as needed; the build script does not install system packages.

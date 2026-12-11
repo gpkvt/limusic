@@ -47,7 +47,7 @@ make
 
 The Makefile builds an unsigned AppImage and atomically replaces the installed copy, retaining a
 backup. Quit and reopen Limusic to load the replacement. Use `make appimage` to build without
-installing. See the [local AppImage guide](docs/BUILD-PLATFORMS.md#local-appimage-rebuild-and-replacement-linux-x86_64)
+installing. Use `make update` to fast-forward the fork, build if needed, replace and restart. See the [local AppImage guide](docs/BUILD-PLATFORMS.md#local-appimage-rebuild-and-replacement-linux-x86_64)
 and [other platform builds](docs/BUILD-PLATFORMS.md).
 
 ## Documentation
