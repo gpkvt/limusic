@@ -16,6 +16,7 @@ pub(super) struct Output {
     switch: Mutex<()>,
     prepared: Mutex<Option<Prepared>>,
     preparing: Mutex<()>,
+    native_queue: Mutex<Option<NativeQueueRemote>>,
 }
 
 impl Default for Output {
@@ -32,6 +33,7 @@ impl Default for Output {
             switch: Mutex::new(()),
             prepared: Mutex::new(None),
             preparing: Mutex::new(()),
+            native_queue: Mutex::new(None),
         }
     }
 }
@@ -44,6 +46,13 @@ impl Output {
             })
             .is_ok()
     }
+}
+
+#[derive(Clone)]
+struct NativeQueueRemote {
+    renderer: Renderer,
+    uri: String,
+    titles: Vec<String>,
 }
 
 #[derive(Default)]
@@ -466,10 +475,71 @@ impl AppState {
         if !matches!(state.as_str(), "STOPPED" | "NO_MEDIA_PRESENT") {
             renderer.stop().await.map_err(|e| e.to_string())?;
         }
-        renderer.play_native_playlist(&playlist, || self.dlna_wants_playback(gen)).await
+        let uri = renderer.play_native_playlist(&playlist, || self.dlna_wants_playback(gen)).await
             .map_err(|e| e.to_string())?;
+        *self.dlna.native_queue.lock().await = Some(NativeQueueRemote {
+            renderer, uri, titles: playlist.titles().to_vec(),
+        });
         // No owned relay/session: the speaker fetches every URL itself after exit.
         Ok(playlist.len())
+    }
+
+    /// Remote inspection is independent of the desktop relay and never starts/stops playback.
+    pub(crate) async fn dlna_native_queue_status(&self) -> Result<serde_json::Value, String> {
+        let queue = self.dlna.native_queue.lock().await.clone();
+        let Some(queue) = queue else { return Ok(serde_json::Value::Null) };
+        let (state, track, position, duration) = queue.renderer.native_queue_position(&queue.uri)
+            .await.map_err(|e| e.to_string())?;
+        let volume = queue.renderer.volume().await.ok();
+        Ok(serde_json::json!({
+            "uri": queue.uri, "speaker": queue.renderer.name, "titles": queue.titles,
+            "state": state, "track": track,
+            "position": position.as_deref().and_then(seconds),
+            "duration": duration.as_deref().and_then(seconds), "volume": volume
+        }))
+    }
+
+    pub(crate) async fn dlna_native_queue_control(
+        &self, uri: &str, action: &str, value: Option<u32>,
+    ) -> Result<(), String> {
+        // Serialize with output switches, and reject commands addressed to a stale queue.
+        let _switch = self.dlna.switch.lock().await;
+        let queue = self.dlna.native_queue.lock().await.clone()
+            .filter(|q| q.uri == uri).ok_or("Native queue is no longer selected")?;
+        if self.showing_remote() || self.lt.in_room().await {
+            return Err("Leave shared listening first".into());
+        }
+        let selected = self.dlna.session.lock().await.renderer.clone()
+            .ok_or("Select the native queue's speaker first")?;
+        if selected.udn != queue.renderer.udn {
+            return Err("Select the native queue's speaker first".into());
+        }
+        let r = &queue.renderer;
+        let (state, track, _, _) = r.native_queue_position(uri).await.map_err(|e| e.to_string())?;
+        let requested_track = match action {
+            "previous" if track > 1 => Some(track - 1),
+            "next" if track < queue.titles.len() => Some(track + 1),
+            "track" => Some(value.ok_or("Missing track number")? as usize),
+            "previous" | "next" => return Err("End of native queue".into()),
+            _ => None,
+        };
+        if let Some(target) = requested_track {
+            if target == 0 || target > queue.titles.len() {
+                return Err("Track outside native queue".into());
+            }
+            return r.native_queue_seek_track(target).await.map_err(|e| e.to_string());
+        }
+        let result = match action {
+            "toggle" if state == "PLAYING" => r.pause().await,
+            "toggle" if state == "PAUSED_PLAYBACK" || state == "STOPPED" => r.play().await,
+            "seek" => r.seek(value.ok_or("Missing seek position")? as u64).await,
+            "volume" => {
+                let v = value.filter(|v| *v <= 100).ok_or("Invalid volume")?;
+                r.set_volume(v as u8).await
+            }
+            _ => return Err("Unsupported native queue action or transport state".into()),
+        };
+        result.map_err(|e| e.to_string())
     }
 
     pub(crate) async fn dlna_play_server_track(
