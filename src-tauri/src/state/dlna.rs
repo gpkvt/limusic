@@ -20,6 +20,7 @@ pub(super) struct Output {
     native_generation: AtomicU64,
     native_position: AtomicU64,
     artwork_slots: tokio::sync::Semaphore,
+    artwork_indexes: Mutex<std::collections::HashMap<(String, Ipv4Addr), (std::time::Instant, std::sync::Arc<limusic_dlna::ArtworkIndex>)>>,
     artwork_hints: Mutex<std::collections::HashMap<(String, String), String>>,
 }
 
@@ -41,6 +42,7 @@ impl Default for Output {
             native_generation: AtomicU64::new(u64::MAX),
             native_position: AtomicU64::new(0),
             artwork_slots: tokio::sync::Semaphore::new(4),
+            artwork_indexes: Mutex::new(std::collections::HashMap::new()),
             artwork_hints: Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -647,6 +649,20 @@ impl AppState {
         cached_artwork(&dir, key).and_then(|path| self.expose_dlna_artwork(path))
     }
 
+
+    async fn dlna_artwork_index(&self, server: &MediaServer) -> Option<std::sync::Arc<limusic_dlna::ArtworkIndex>> {
+        let key = (server.udn.clone(), server.address);
+        let mut indexes = self.dlna.artwork_indexes.lock().await;
+        if let Some((created, index)) = indexes.get(&key) {
+            if created.elapsed() < Duration::from_secs(300) { return Some(index.clone()); }
+        }
+        let index = tokio::time::timeout(Duration::from_secs(8), server.indexed_artwork()).await.ok()?.ok()?;
+        let index = std::sync::Arc::new(index);
+        if indexes.len() >= 32 { indexes.clear(); }
+        indexes.insert(key, (std::time::Instant::now(), index.clone()));
+        Some(index)
+    }
+
     pub(crate) async fn dlna_playlist_cover(&self, id: &str) -> Result<Option<String>, String> {
         let (server_id, folder, _) = playlist_parts(id)?;
         let server = self.native_server(&server_id).await?;
@@ -668,6 +684,15 @@ impl AppState {
         for url in candidates {
             if let Some(path) = self.cache_dlna_artwork(&server, &url, &key).await {
                 return Ok(Some(path));
+            }
+        }
+        if let Some(index) = self.dlna_artwork_index(&server).await {
+            for entry in &samples {
+                if let Some(url) = index.cover(entry) {
+                    if let Some(path) = self.cache_dlna_artwork(&server, &url, &key).await {
+                        return Ok(Some(path));
+                    }
+                }
             }
         }
         // Some servers do not advertise albumArtURI at all. Sample only the
@@ -719,7 +744,15 @@ impl AppState {
         let dir = crate::local::covers_dir(&self.app);
         // Best effort: missing or slow images must not block opening a playlist indefinitely.
         let mut seen = std::collections::HashSet::new();
-        let urls: Vec<String> = playlist.entries().iter()
+        let mut entries = playlist.entries().to_vec();
+        if entries.iter().any(|entry| entry.artwork.is_none()) {
+            if let Some(index) = self.dlna_artwork_index(&server).await {
+                for entry in &mut entries {
+                    if entry.artwork.is_none() { entry.artwork = index.cover(entry); }
+                }
+            }
+        }
+        let urls: Vec<String> = entries.iter()
             .filter_map(|entry| entry.artwork.clone())
             .filter(|url| seen.insert(url.clone()))
             .collect();
@@ -729,7 +762,7 @@ impl AppState {
         let _ = tokio::time::timeout(Duration::from_secs(6), async {
             tokio::join!(artwork, self.dlna_playlist_cover(id))
         }).await;
-        let items = native_rows(id, &server, &dir, playlist.entries());
+        let items = native_rows(id, &server, &dir, &entries);
         let thumbnail = cached_artwork(&dir, &artwork_key("folder", &server, &folder))
             .and_then(|path| self.expose_dlna_artwork(path))
             .or_else(|| items.iter().find_map(|item| item.thumbnail.clone()));
