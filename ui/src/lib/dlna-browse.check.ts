@@ -48,3 +48,17 @@ for (const page of [
 	if (fullListingAddsEntries(25, known, page))
 		throw new Error('Full-list fallback accepted an inconsistent or unchanged response');
 }
+
+// The first page may claim it is the entire listing. Search/scroll can still
+// advance the same cursor in batches without resetting it on each query.
+let progress = advanceBrowse(0, { returned: 25, total: 25, entries: folders(25) }, null, new Set<string>());
+const seenBatches = new Set<string>();
+let loaded = folders(25);
+for (const count of [25, 13, 0]) {
+	const offset = progress.next!;
+	const entries = folders(count, offset);
+	progress = advanceBrowse(offset, { returned: count, total: count, entries }, progress.total, seenBatches);
+	loaded = [...loaded, ...entries];
+}
+if (loaded.length !== 63 || progress.next !== null || !loaded.some(e => e.id === '62'))
+	throw new Error('Batched search did not reach the final playlist');

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import * as api from '$lib/api';
 	import { playback } from '$lib/player.svelte';
@@ -20,8 +20,8 @@
 	let scanned = $state(0);
 	let total = $state<number | null>(null);
 	let seenPages = new Set<string>();
-	let triedFull = false;
-	let pageSize = 100;
+	const BATCH_SIZE = 25;
+	let sentinel = $state<HTMLDivElement>();
 	let browseNote = $state('');
 	let diagnostics = $state<string[]>([]);
 	let busy = $state(false);
@@ -52,7 +52,6 @@
 	}
 
 	async function fullListing(device: api.DlnaMediaServer, folder: string) {
-		triedFull = true;
 		try {
 			// Count=0 asks for all entries, not zero entries. Some servers handle
 			// this differently from paginated Browse.
@@ -88,54 +87,59 @@
 		busy = true;
 		try { await fullListing(device, folder); }
 		finally { busy = false; }
-		if (next !== null && !error) await loadMore();
 	}
 
 	async function loadMore() {
 		if (busy || !server || !current || next === null) return;
 		const device = server;
 		const folder = current.id;
+		const offset = next;
 		busy = true; error = '';
 		try {
-			for (let batch = 0; batch < 32 && next !== null; batch++) {
-				const offset: number = next;
-				let page: api.DlnaMediaPage;
-				try {
-					page = await requestPage(device, folder, offset, pageSize);
-				} catch (e) {
-					if (pageSize === 32) throw e;
-					// A larger request can exceed the server or SOAP size limit.
-					pageSize = 32;
-					page = await requestPage(device, folder, offset, pageSize);
-				}
-				const progress = advanceBrowse(offset, page, total, seenPages);
-				// Folder IDs are stable; avoid duplicated playlist cards if adjacent pages overlap.
-				const known = new Set(entries.filter(e => e.folder).map(e => e.id));
-				entries = [...entries, ...page.entries.filter(e => {
-					if (!e.folder) return true;
-					if (known.has(e.id)) return false;
-					known.add(e.id);
-					return true;
-				})];
-				scanned = progress.scanned;
-				total = progress.total;
-				next = progress.next;
-			}
+			// One bounded page per request. Cards render before the next page.
+			const page = await requestPage(device, folder, offset, BATCH_SIZE);
+			const progress = advanceBrowse(offset, page, total, seenPages);
+			const known = new Set(entries.filter(e => e.folder).map(e => e.id));
+			entries = [...entries, ...page.entries.filter(e => {
+				if (!e.folder) return true;
+				if (known.has(e.id)) return false;
+				known.add(e.id);
+				return true;
+			})];
+			scanned = progress.scanned;
+			total = progress.total;
+			next = progress.next;
 		} catch (e) { error = String(e); }
-		finally {
-			// Do not accept the familiar 25-folder cutoff without trying the
-			// alternate request. This is a read-only probe, once per folder.
-			if (!triedFull && entries.filter(e => e.folder).length === 25 && (next === null || error)) {
-				await fullListing(device, folder);
-			}
-			busy = false;
-		}
+		finally { busy = false; }
 	}
+
+	// Search is exhaustive within the selected folder. It uses the same
+	// sequential page loader, not a new request for every keystroke.
+	// An error pauses automatic loading until the user retries.
+	$effect(() => {
+		const searching = query.trim().length > 0;
+		const node = sentinel;
+		if (busy || error || next === null || !server || !current) return;
+		if (searching) {
+			untrack(() => { void loadMore(); });
+			return;
+		}
+		if (!node) return;
+		const observer = new IntersectionObserver(items => {
+			if (items.some(item => item.isIntersecting)) {
+				observer.disconnect();
+				void loadMore();
+			}
+		}, { rootMargin: '200px' });
+		observer.observe(node);
+		return () => observer.disconnect();
+	});
+
 	async function openFolder(device: api.DlnaMediaServer, parts: Folder[]) {
 		if (busy) return;
 		server = device; path = parts; entries = []; next = 0; total = null; scanned = 0; query = '';
 		seenPages = new Set<string>();
-		triedFull = false; pageSize = 100; browseNote = ''; diagnostics = [];
+		browseNote = ''; diagnostics = [];
 		await loadMore();
 	}
 	async function discover() {
@@ -176,12 +180,12 @@
 			{/each}
 			<Button variant="outline" size="sm" disabled={busy} onclick={() => server && openFolder(server, path)}>Refresh folder</Button>
 			<Button variant="outline" size="sm" disabled={busy} onclick={tryFullListing}>Request full listing</Button>
-			{#if next !== null}<Button variant="outline" size="sm" disabled={busy} onclick={loadMore}>{error ? 'Retry loading' : 'Load more'}</Button>{/if}
+			{#if next !== null}<Button variant="outline" size="sm" disabled={busy} onclick={loadMore}>{error ? 'Retry loading' : 'Load more (25)'}</Button>{/if}
 		</nav>
 		<p class="text-xs text-muted-foreground" aria-live="polite">
 			{playlistCards.length} playlists shown · {entries.filter(e => e.folder).length} folders loaded
 			{#if total !== null} · {scanned} entries scanned{/if}
-			{#if next !== null} · {busy ? 'Loading more…' : 'More results may be available'}{/if}
+			{#if next !== null} · {error ? 'Listing incomplete; retry loading' : query.trim() ? 'Searching remaining playlists…' : busy ? 'Loading next batch…' : 'More results may be available'}{:else if query.trim()} · Search complete{/if}
 		</p>
 		{#if browseNote}<p class="text-xs text-muted-foreground" aria-live="polite">{browseNote}</p>{/if}
 		{#if diagnostics.length}
@@ -208,8 +212,12 @@
 				{/each}
 			</div>
 		{/if}
-		{#if !busy && next !== null}<Button variant="outline" onclick={loadMore}>{error ? 'Retry loading' : 'Load more'}</Button>{/if}
-		{#if !busy && !visible.length && !error}<p class="text-sm text-muted-foreground">No matching entries.</p>{/if}
+		{#if next !== null}
+			<div class="flex justify-center" bind:this={sentinel}>
+				<Button variant="outline" disabled={busy} onclick={loadMore}>{busy ? 'Loading…' : error ? 'Retry loading' : 'Load more (25)'}</Button>
+			</div>
+		{/if}
+		{#if !visible.length && !error && !busy && (next === null || !query.trim())}<p class="text-sm text-muted-foreground">{next === null ? 'No matching entries.' : 'No matches in loaded entries yet.'}</p>{/if}
 	{:else if !busy && !servers.length && !error}
 		<p class="text-sm text-muted-foreground">No DLNA media servers found.</p>
 	{/if}
