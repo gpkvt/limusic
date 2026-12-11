@@ -61,8 +61,8 @@ pub struct MediaPage {
     pub next_offset: Option<u32>,
     #[serde(skip)]
     complete: bool,
-    #[serde(skip)]
     total: u32,
+    returned: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -733,7 +733,7 @@ fn parse_media_page(xml: &str, source: Ipv4Addr, offset: u32) -> Result<MediaPag
     }
     let complete = entries.len() == returned as usize && next <= total
         && (returned > 0 || offset == total);
-    Ok(MediaPage { entries, next_offset: (returned > 0 && next < total).then_some(next), complete, total })
+    Ok(MediaPage { entries, next_offset: (returned > 0 && next < total).then_some(next), complete, total, returned })
 }
 
 impl MediaEntry {
@@ -895,6 +895,8 @@ mod tests {
         );
         let page = parse_media_page(&soap, Ipv4Addr::new(192, 168, 42, 1), 4).unwrap();
         assert_eq!(page.next_offset, Some(7));
+        assert_eq!(page.returned, 3);
+        assert_eq!(page.total, 10);
         assert_eq!(page.entries.len(), 2);
         assert!(!page.complete);
         assert!(page.entries[0].folder);
