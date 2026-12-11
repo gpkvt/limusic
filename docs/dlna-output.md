@@ -12,6 +12,14 @@ This first integration supports finite tracks, local files, play/pause, seeking,
 
 Build/test: `cargo test -p limusic-dlna --lib`, `cargo test -p limusic-app --lib`, and the ordinary Limusic desktop/UI build. Hardware-test switching outputs, skips, pause/resume, seeking, EOF/repeat, volume, group/ungroup and renderer disconnection before merging.
 
+## System volume keys (Linux)
+
+Enable **Settings → Devices → Synchronize system volume** to forward changes to the default system audio output to the selected DLNA renderer. Requires the host `pactl` executable (Ubuntu/Pop!_OS package `pulseaudio-utils`) and a PulseAudio-compatible server, including PipeWire.
+
+The feature is off by default. It subscribes to audio-server events only while a DLNA renderer is selected. It reads the initial level without changing the speaker, then applies subsequent volume steps relative to the speaker's own level (0–100%). System mute temporarily sets the speaker to zero and unmute restores its prior level when applicable. Changing the default audio device establishes a fresh baseline without changing the speaker. If the system level is already at an endpoint, adjust it away from that endpoint or use Limusic's volume slider. Limusic never writes the local system volume; the system's own keys continue to affect local audio normally. This is system-to-speaker control, not a bidirectional absolute volume mirror.
+
+Standalone speakers and their advertised groups use the same selected renderer's RenderingControl service. No playback commands, polling of remote volume, keyboard grabs or changes to local audio routing are introduced. Switching to This computer or disabling the setting stops forwarding. Detached autonomous playback is not controlled by this feature.
+
 ## Individual Libratone group volumes (experimental)
 
 Select a Libratone group (advertised as `LINK …`) and open the device picker → **Individual speaker volumes**. The mixer reads the physical group leader's name and volume using the local Libratone UDP protocol. For group members that do not advertise DLNA, enter their LAN IPv4 address using **Add**. Only add actual group members; the firmware does not expose a documented on-demand membership query, so Limusic cannot automatically verify the membership of manually added speakers. The mixer remembers the confirmed devices for the currently selected group during this app session. Refresh reads their actual volume; no background volume polling is introduced.

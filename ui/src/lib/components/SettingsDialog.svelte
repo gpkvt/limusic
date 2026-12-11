@@ -976,7 +976,7 @@
 				{:else if loaded && tab === 'scrobbling'}
 					<ScrobbleSettings {settings} />
 				{:else if tab === 'devices'}
-					<DevicesSettings />
+					<DevicesSettings {settings} />
 				{:else if tab === 'themes'}
 					<AppearanceSettings />
 				{:else}

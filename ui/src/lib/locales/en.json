@@ -697,6 +697,9 @@
 			"about_hint": "Version, updates and what changed."
 		},
 		"devices": {
+			"system_volume": "Synchronize system volume",
+			"system_volume_hint": "Use system volume and mute keys to adjust the selected DLNA speaker. Local audio keeps its own volume.",
+			"system_volume_unavailable": "Requires pactl (pulseaudio-utils).",
 			"title": "Play anywhere",
 			"subtitle": "Your devices control each other, and the music moves between them.",
 			"intro": "Link Limusic on your phone: each one shows and controls what the other plays, and the music moves to whichever you pick.",
