@@ -21,6 +21,29 @@ auto-merges the platform file over the base for the current OS.
 
 ## Linux (Fedora / Debian / Ubuntu)
 
+### Local AppImage rebuild and replacement (Linux x86_64)
+
+From the repository root, with the documented build dependencies and Tauri CLI already installed:
+
+```sh
+make
+# Build only, without modifying the installed image:
+make appimage
+# Optional explicit installation location and reusable build cache:
+make APPIMAGE_DEST="$HOME/.local/opt/limusic/limusic.AppImage" CARGO_TARGET_DIR="$HOME/.cache/limusic-fork-build/target"
+```
+
+The default target installs frontend dependencies from the lockfile, builds the UI, builds only the
+unsigned AppImage, and runs the existing AppDir repair script. Only after successful packaging
+does it atomically replace the AppImage used by the running Limusic instance (or the default
+`~/.local/opt/limusic/limusic.AppImage` if no instance is found). The previous executable is saved
+as `limusic.AppImage.previous` beside the installation. Multiple running installation paths require
+an explicit destination. Existing desktop entries and user data are unchanged. The running process
+is not forcibly killed; quit via the tray and reopen to use the replacement. An existing native
+speaker queue or independent relay is not intentionally stopped by the build/install script.
+Use `make appimage` for an unsigned local build without installation. These builds are not
+release artifacts; the existing upstream updater configuration is unchanged.
+
 ### Fedora / RHEL
 ```bash
 sudo dnf install mpv-libs mpv-libs-devel webkit2gtk4.1-devel \
