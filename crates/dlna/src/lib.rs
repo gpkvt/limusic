@@ -17,6 +17,7 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 
+mod embedded_artwork;
 mod native_playlist;
 mod relay;
 pub use native_playlist::NativePlaylist;
@@ -683,8 +684,8 @@ impl MediaServer {
     }
 
     /// Prefer the container's own image, then artwork on a track from its first page.
-    /// No audio resources are fetched for artwork.
-    pub async fn folder_artwork(&self, folder: &str) -> Result<Vec<String>> {
+    /// Also return a few validated track entries for a bounded embedded-art fallback.
+    pub async fn folder_artwork(&self, folder: &str) -> Result<(Vec<String>, Vec<MediaEntry>)> {
         ensure!(!folder.is_empty() && folder.len() <= 4096, "invalid folder ID");
         let mut candidates = Vec::new();
         if let Ok(Ok(xml)) = tokio::time::timeout(Duration::from_secs(3), soap(
@@ -701,13 +702,47 @@ impl MediaServer {
             }
         }
         // Some servers do not implement BrowseMetadata. Child artwork is still useful.
+        let mut samples = Vec::new();
         if let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(3), self.browse(folder, 0)).await {
-            for art in page.entries.into_iter().filter(|e| !e.folder).filter_map(|e| e.artwork) {
-                if !candidates.contains(&art) { candidates.push(art); }
-                if candidates.len() >= 4 { break; }
+            for entry in page.entries.into_iter().filter(|e| !e.folder) {
+                if let Some(art) = &entry.artwork {
+                    if candidates.len() < 4 && !candidates.contains(art) { candidates.push(art.clone()); }
+                }
+                if samples.len() < 3 && entry.audio.as_ref().is_some_and(|a|
+                    matches!(a.protocol.split(':').nth(2), Some("audio/mpeg" | "audio/flac" | "audio/x-flac"))) {
+                    samples.push(entry);
+                }
             }
         }
-        Ok(candidates)
+        Ok((candidates, samples))
+    }
+
+    /// Read at most 1 MiB from a validated track, never a complete large song.
+    /// Use a Range request and stop reading at the limit even if the server ignores Range.
+    pub async fn embedded_artwork(&self, entry: &MediaEntry) -> Result<Option<(Vec<u8>, &'static str)>> {
+        const LIMIT: usize = 1024 * 1024;
+        let audio = entry.audio.as_ref().context("missing audio resource")?;
+        validate_url(&audio.uri, self.address)?;
+        let mut response = client()?.get(audio.uri.clone())
+            .header(reqwest::header::RANGE, "bytes=0-1048575")
+            .timeout(Duration::from_secs(3)).send().await?;
+        ensure!(matches!(response.status().as_u16(), 200 | 206), "Audio prefix request failed");
+        if response.status().as_u16() == 206 {
+            ensure!(response.headers().get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("bytes 0-")),
+                "Unexpected audio byte range");
+        }
+        let mut bytes = Vec::new();
+        while bytes.len() < LIMIT {
+            let Some(chunk) = response.chunk().await? else { break };
+            let remaining = LIMIT - bytes.len();
+            bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            if bytes.len() >= 4 && !bytes.starts_with(b"ID3") && !bytes.starts_with(b"fLaC") {
+                return Ok(None);
+            }
+            if let Some(image) = embedded_artwork::extract(&bytes) { return Ok(Some(image)); }
+        }
+        Ok(embedded_artwork::extract(&bytes))
     }
 
     /// Fetch only a same-server image, without redirects or proxying; reject huge/non-image data.

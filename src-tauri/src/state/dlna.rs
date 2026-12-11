@@ -157,7 +157,8 @@ fn native_rows(id: &str, server: &MediaServer, dir: &std::path::Path, entries: &
     entries.iter().enumerate().map(|(index, entry)| SongItem {
         video_id: format!("{DLNA_TRACK_PREFIX}{}", serde_json::json!([id, index, entry.id])),
         title: entry.title.clone(), artists: entry.artist.clone(),
-        thumbnail: entry.artwork.as_ref().and_then(|url| cached_artwork(dir, &artwork_key("image", server, url))),
+        thumbnail: entry.artwork.as_ref().and_then(|url| cached_artwork(dir, &artwork_key("image", server, url)))
+            .or_else(|| cached_artwork(dir, &artwork_key("embedded", server, &entry.id))),
         album: entry.album.clone(), duration: entry.duration.as_deref().and_then(seconds).map(|s| {
             let s = s as u64;
             if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) }
@@ -596,16 +597,21 @@ impl AppState {
     }
 
     async fn cache_dlna_artwork(&self, server: &MediaServer, url: &str, key: &str) -> Option<String> {
-        use std::io::Write;
         let dir = crate::local::covers_dir(&self.app);
         if let Some(path) = cached_artwork(&dir, key) { return self.expose_dlna_artwork(path); }
         let _slot = self.dlna.artwork_slots.acquire().await.ok()?;
         if let Some(path) = cached_artwork(&dir, key) { return self.expose_dlna_artwork(path); }
         let (bytes, ext) = server.download_artwork(url).await.ok()?;
+        self.store_dlna_artwork(key, &bytes, ext)
+    }
+
+    fn store_dlna_artwork(&self, key: &str, bytes: &[u8], ext: &str) -> Option<String> {
+        use std::io::Write;
+        let dir = crate::local::covers_dir(&self.app);
         std::fs::create_dir_all(&dir).ok()?;
         let out = dir.join(format!("dlna-{key}.{ext}"));
         let mut temp = tempfile::NamedTempFile::new_in(&dir).ok()?;
-        temp.write_all(&bytes).ok()?;
+        temp.write_all(bytes).ok()?;
         // Never follow or overwrite an existing cache entry, including a symlink.
         let _ = temp.persist_noclobber(&out);
         cached_artwork(&dir, key).and_then(|path| self.expose_dlna_artwork(path))
@@ -618,13 +624,33 @@ impl AppState {
         let key = artwork_key("folder", &server, &folder);
         if let Some(path) = cached_artwork(&dir, &key) { return Ok(self.expose_dlna_artwork(path)); }
         // Limit metadata lookups as well as downloads, but don't hold a slot across both.
-        let candidates = {
+        let (candidates, samples) = {
             let _slot = self.dlna.artwork_slots.acquire().await.map_err(|e| e.to_string())?;
             server.folder_artwork(&folder).await.map_err(|e| e.to_string())?
         };
         for url in candidates {
             if let Some(path) = self.cache_dlna_artwork(&server, &url, &key).await {
                 return Ok(Some(path));
+            }
+        }
+        // Some servers do not advertise albumArtURI at all. Sample only the
+        // first three supported tracks; reuse the first real embedded cover.
+        for entry in samples {
+            let track_key = artwork_key("embedded", &server, &entry.id);
+            let _slot = self.dlna.artwork_slots.acquire().await.map_err(|e| e.to_string())?;
+            if let Some(path) = cached_artwork(&dir, &key) { return Ok(self.expose_dlna_artwork(path)); }
+            if let Some(path) = cached_artwork(&dir, &track_key) {
+                if let (Ok(bytes), Some(ext)) = (std::fs::read(&path), std::path::Path::new(&path).extension().and_then(|v| v.to_str())) {
+                    if let Some(path) = self.store_dlna_artwork(&key, &bytes, ext) {
+                        return Ok(Some(path));
+                    }
+                }
+            }
+            if let Ok(Some((bytes, ext))) = server.embedded_artwork(&entry).await {
+                let _ = self.store_dlna_artwork(&track_key, &bytes, ext);
+                if let Some(path) = self.store_dlna_artwork(&key, &bytes, ext) {
+                    return Ok(Some(path));
+                }
             }
         }
         Ok(None)
