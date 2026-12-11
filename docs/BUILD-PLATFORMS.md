@@ -37,6 +37,8 @@ make restart
 make bundle
 # Retry packaging and relaunch without recompiling:
 make bundle-restart
+# Repair the already deployed AppDir and restart, without even redeploying:
+make repair
 # Update the fork, build if needed, install and restart:
 make update
 # Optional explicit installation location and reusable build cache:
@@ -72,11 +74,17 @@ already-deployed AppDir without rerunning Rust compilation or disabling permissi
 The repair normalizes read/execute permissions on generated directories and singly-linked regular
 files; symlinks and hard-linked files are not changed. Other packaging failures still abort.
 
-Use `make update` or `scripts/update-and-replace.sh` to fetch and fast-forward the
-fork's master branch, then run the verified build/restart flow. It refuses another remote,
-another branch, tracked local modifications or divergent history rather than resetting the
-checkout. If compilation already succeeded and only packaging failed, use
-`scripts/update-and-replace.sh --bundle-only` to retry without fetching or recompiling.
+For a failed final appimagetool permission check, use `make repair` or
+`scripts/update-and-replace.sh` (default recovery mode). It reuses the already deployed
+`target/release/bundle/appimage/limusic.AppDir`, runs the existing AppDir repair and repacker,
+then backs up, replaces and restarts the installed AppImage. It never invokes Git, Cargo, pnpm
+or Tauri, and aborts if the AppDir is missing or incomplete. Set `CARGO_TARGET_DIR` explicitly
+if the previous build used a different target directory. This is a recovery of existing contents,
+not a new build or a guarantee that the contents correspond to the current source checkout.
+Use `make update` (or `scripts/update-and-replace.sh --update`) for the separate fast-forward
+and verified build/restart workflow. It refuses another remote, another branch, tracked
+local modifications or divergent history rather than resetting the checkout. Use
+`--bundle-only` if you need to redeploy from the existing compiled binary instead.
 
 The release workflow lists the full Linux packaging dependencies, including GTK, GStreamer,
 `patchelf`, `file`, `glib-networking`, and `dconf-gsettings-backend`. Install missing distribution

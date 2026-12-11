@@ -1,6 +1,6 @@
 # Linux developer build; no system packages or release signing are installed.
 .DEFAULT_GOAL := install
-.PHONY: all install appimage bundle bundle-restart restart update help
+.PHONY: all install appimage bundle bundle-restart repair restart update help
 
 all: install
 
@@ -25,8 +25,11 @@ bundle:
 bundle-restart:
 	python3 scripts/local-appimage.py --install --bundle-only --restart
 
-update:
+repair:
 	bash scripts/update-and-replace.sh
 
+update:
+	bash scripts/update-and-replace.sh --update
+
 help:
-	@printf '%s\n' 'make          Build, repair and atomically replace the installed AppImage' 'make restart  Reuse a current build or rebuild, stop, replace and relaunch' 'make appimage Build and repair only' 'make bundle  Retry packaging and installation without recompiling' 'make bundle-restart  Package the existing binary, replace and restart' 'make update   Fast-forward the fork, build if needed, replace and restart' 'APPIMAGE_DEST=... overrides the running AppImage path' 'CARGO_TARGET_DIR=... reuses an existing Cargo build cache'
+	@printf '%s\n' 'make          Build, repair and atomically replace the installed AppImage' 'make restart  Reuse a current build or rebuild, stop, replace and relaunch' 'make appimage Build and repair only' 'make bundle  Retry packaging and installation without recompiling' 'make bundle-restart  Package the existing binary, replace and restart' 'make repair   Repack existing AppDir, replace and restart (no build)' 'make update   Fast-forward the fork, build if needed, replace and restart' 'APPIMAGE_DEST=... overrides the running AppImage path' 'CARGO_TARGET_DIR=... reuses an existing Cargo build cache'
