@@ -77,6 +77,18 @@ selected folder is exhausted. Clearing the search stops search-driven loading
 after the outstanding request; normal scroll loading remains available. The UI
 marks incomplete searches and stops automatic loading on errors, with explicit
 retry. Search is not recursive across folders.
+
+Folder listings are saved persistently in a versioned, bounded webview cache
+(up to 128 folders and approximately 4 MiB). Previously saved folders and
+servers remain browsable and searchable before discovery finishes or when
+offline. Playlist directories automatically fill their cache in 25-entry
+batches; other folders offer Cache all playlists. Each successful page is
+saved, including its continuation cursor. Refresh folder fetches a fresh
+listing, replacing the prior cache only after a successful complete scan;
+on a failed refresh the previous snapshot is restored. Cached listings may
+be stale; use Refresh folder after changing playlists on the server. Audio
+and track URLs are not cached, and native playback always re-resolves the
+selected playlist on the live server.
 Request full listing (RequestedCount=0) remains an optional fallback, not an
 automatic unbounded request. A larger response must contain all previously
 observed folder IDs; inconsistent responses keep the existing listing.
