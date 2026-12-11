@@ -692,6 +692,7 @@ impl MediaServer {
     /// expressions. A generic container search is restricted to direct children
     /// so nested album/artist folders cannot be mistaken for playlists.
     pub async fn search_playlists(&self, folder: &str, offset: u32, generic: bool) -> Result<MediaPage> {
+        if folder == RECOVERED_ROOT { return self.browse_recovered(folder, offset, 25).await; }
         ensure!(!folder.is_empty() && folder.len() <= 4096, "invalid folder ID");
         let criteria = if generic {
             r#"upnp:class derivedfrom "object.container""#
@@ -738,6 +739,7 @@ impl MediaServer {
     pub async fn folder_artwork(&self, folder: &str) -> Result<(Vec<String>, Vec<MediaEntry>)> {
         ensure!(!folder.is_empty() && folder.len() <= 4096, "invalid folder ID");
         let mut candidates = Vec::new();
+        if !folder.starts_with(RECOVERED_PREFIX) {
         if let Ok(Ok(xml)) = tokio::time::timeout(Duration::from_secs(3), soap(
             &self.directory, "Browse", &[
                 ("ObjectID", folder), ("BrowseFlag", "BrowseMetadata"), ("Filter", "*"),
@@ -750,6 +752,7 @@ impl MediaServer {
                     candidates.push(art);
                 }
             }
+        }
         }
         // Some servers do not implement BrowseMetadata. Child artwork is still useful.
         let mut samples = Vec::new();
@@ -911,6 +914,14 @@ fn recovered_page(entries: Vec<MediaEntry>, offset: u32, count: u32) -> MediaPag
 }
 
 impl MediaServer {
+    /// Keep a live recovery index across rediscovery of the same endpoint.
+    pub fn reuse_recovery_index(&mut self, previous: &Self) {
+        if self.udn == previous.udn && self.address == previous.address
+            && self.directory.control == previous.directory.control {
+            self.recovered = previous.recovered.clone();
+        }
+    }
+
     async fn browse_recovered(&self, folder: &str, offset: u32, count: u32) -> Result<MediaPage> {
         let mut cache = self.recovered.lock().await;
         if cache.as_ref().is_none_or(|(time, _)| time.elapsed() >= Duration::from_secs(300)) {
@@ -1249,6 +1260,26 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn recovered_folder_keys_separate_directories_and_page_results() {
+        let ip = Ipv4Addr::new(192, 168, 42, 1);
+        let make = |path: &str| {
+            let didl = format!(r#"<DIDL-Lite><item id="a"><title>Same title</title><class>object.item.audioItem.musicTrack</class><res protocolInfo="http-get:*:audio/mpeg:*">http://192.168.42.1:49200/AUDIO/DLNA-1-0/{path}</res></item></DIDL-Lite>"#);
+            let xml = format!("<BrowseResponse><Result>{}</Result><NumberReturned>1</NumberReturned><TotalMatches>1</TotalMatches></BrowseResponse>", escape(&didl));
+            parse_media_page(&xml, ip, 0).unwrap().entries.remove(0)
+        };
+        let a = make("USB/Band/Album/a.mp3");
+        let b = make("USB/Band/Album/b.mp3");
+        let c = make("USB/Mix/a.mp3");
+        assert_eq!(recovered_key(&a), recovered_key(&b));
+        assert_ne!(recovered_key(&a), recovered_key(&c));
+        let page = recovered_page(vec![a, b, c], 1, 1);
+        assert_eq!(page.total, 3);
+        assert_eq!(page.returned, 1);
+        assert_eq!(page.next_offset, Some(2));
+        assert!(page.complete);
+    }
 
 
     #[test]
