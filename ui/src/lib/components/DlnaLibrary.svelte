@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import * as api from '$lib/api';
 	import { playback } from '$lib/player.svelte';
-	import { advanceBrowse, fullListingAddsEntries } from '$lib/dlna-browse';
+	import { advanceBrowse, initialBrowse, fullListingAddsEntries } from '$lib/dlna-browse';
 	import { readCache, saveFolder, folderKey, type CachedFolder, type Folder } from '$lib/dlna-cache';
 	import { Button } from '$lib/components/ui/button';
 	import TrackFilter from './TrackFilter.svelte';
@@ -91,6 +91,21 @@
 			// this differently from paginated Browse.
 			const page = await requestPage(device, folder, 0, 0);
 			if (!fullListingAddsEntries(scanned, entries, page)) {
+				// Full listing may return exactly the existing first page.
+				// Reopen the cursor even if a previous scan marked it complete.
+				const known = new Set(entries.filter(e => e.folder).map(e => e.id));
+				const returned = new Set(page.entries.filter(e => e.folder).map(e => e.id));
+				advanceBrowse(0, page, null, new Set<string>());
+				if (scanned > 0 && page.returned === scanned && known.size > 0 &&
+					known.size === returned.size && [...known].every(id => returned.has(id))) {
+					total = Math.max(total ?? 0, page.total, scanned);
+					next = scanned;
+					error = '';
+					cacheAll = true;
+					browseNote = `Full-list request returned ${page.returned}; checking for more in batches of 25.`;
+					persist();
+					return;
+				}
 				browseNote = `Full-list request returned ${page.returned} entries (${page.entries.filter(e => e.folder).length} folders); no additional verified folders found.`;
 				return;
 			}
@@ -108,7 +123,8 @@
 			total = progress.total;
 			next = progress.next;
 			error = '';
-			browseNote = `Recovered ${known.size} folders using a full-list request.`;
+			browseNote = `Recovered ${known.size} folders using a full-list request. Checking remaining entries in batches of 25.`;
+			cacheAll = next !== null;
 			persist();
 		} catch (e) {
 			browseNote = `Full-list request failed; existing results kept. ${String(e)}`;
@@ -131,8 +147,11 @@
 		const offset = next;
 		busy = true; error = '';
 		try {
-			// One bounded page per request. Cards render before the next page.
-			const page = await requestPage(device, folder, offset, BATCH_SIZE);
+			// Start with as many entries as the server will return; then use
+			// bounded batches and the actual NumberReturned as the cursor.
+			const page = offset === 0
+				? await initialBrowse(count => requestPage(device, folder, 0, count))
+				: await requestPage(device, folder, offset, BATCH_SIZE);
 			if (disposed) return;
 			const progress = advanceBrowse(offset, page, total, seenPages);
 			const known = new Set(entries.filter(e => e.folder).map(e => e.id));
@@ -190,10 +209,12 @@
 		refreshBackup = null;
 		const key = folderKey(device.udn, parts[parts.length - 1].id);
 		const old = saved.find(v => folderKey(v.server.udn, v.path[v.path.length - 1].id) === key);
-		cacheAll = refresh || !!parts[parts.length - 1].playlists;
+		// Finish the initial scan in batches, even when the first response
+		// claims the whole folder contains only 25 entries.
+		cacheAll = true;
 		if (old && !refresh) {
 			restore(old);
-			// Finish any incomplete cache in the playlist directory automatically.
+			// Finish any incomplete cached folder automatically.
 			if (next === null) cacheAll = false;
 			return;
 		}
@@ -227,7 +248,7 @@
 			server = last.server;
 			path = last.path;
 			restore(last);
-			cacheAll = !!last.path[last.path.length - 1].playlists && last.next !== null;
+			cacheAll = last.next !== null;
 		}
 		void discover();
 		return () => { disposed = true; };

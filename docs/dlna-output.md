@@ -70,28 +70,29 @@ Select a speaker or native group advertising QPlay, browse the FRITZ!Box media s
 ## Network playlists in the library
 
 Open **Library → DLNA**, choose a media server, and browse its playlist folders.
-The server browser requests batches of 25 entries. Each batch appears immediately;
-scroll near the bottom or use Load more to request another. Search filters all
-loaded entries immediately and automatically continues sequential paging until the
-selected folder is exhausted. Clearing the search stops search-driven loading
-after the outstanding request; normal scroll loading remains available. The UI
-marks incomplete searches and stops automatic loading on errors, with explicit
-retry. Search is not recursive across folders.
+The server browser starts with a full-list request (RequestedCount=0), falling
+back to 100 and then 25 entries if necessary. It uses the actual number returned
+as the starting offset for subsequent 25-entry requests, even if the server
+reports that all matches were returned. Each batch appears immediately; caching
+continues until an empty response, an error, or a pause. Scroll loading and
+Load more remain available. Search filters loaded entries immediately and can
+resume sequential paging; it is not recursive across folders.
 
 Folder listings are saved persistently in a versioned, bounded webview cache
 (up to 128 folders and approximately 4 MiB). Previously saved folders and
 servers remain browsable and searchable before discovery finishes or when
-offline. Playlist directories automatically fill their cache in 25-entry
-batches; other folders offer Cache all playlists. Each successful page is
+offline. Opened folders automatically fill their cache; each successful page is
 saved, including its continuation cursor. Refresh folder fetches a fresh
 listing, replacing the prior cache only after a successful complete scan;
 on a failed refresh the previous snapshot is restored. Cached listings may
 be stale; use Refresh folder after changing playlists on the server. Audio
 and track URLs are not cached, and native playback always re-resolves the
 selected playlist on the live server.
-Request full listing (RequestedCount=0) remains an optional fallback, not an
-automatic unbounded request. A larger response must contain all previously
-observed folder IDs; inconsistent responses keep the existing listing.
+Request full listing also remains available manually. A larger response must
+contain all previously observed folder IDs; inconsistent responses keep the
+existing listing. An identical full-list result can reopen a completed cursor
+to probe beyond the server's reported total. The existing SOAP response size
+and timeout bounds still apply.
 Browse diagnostics show requested offset/count, returned/total counts, supported
 folders/tracks and filtered entries. Paging advances by NumberReturned rather
 than trusting TotalMatches, probes after short pages and stops on a confirmed

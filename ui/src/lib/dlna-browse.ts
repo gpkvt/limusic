@@ -24,6 +24,25 @@ export function advanceBrowse(offset: number, page: BrowsePage, previousTotal: n
   return { scanned, total: reported, next: scanned };
 }
 
+// Use the full-list response as an initial page, even when it reports a
+// capped total. Fall back to a normal page if the response is rejected.
+export async function initialBrowse<T extends BrowsePage>(
+	request: (count: number) => Promise<T>
+): Promise<T> {
+	for (const count of [0, 100, 25]) {
+		try {
+			const page = await request(count);
+			advanceBrowse(0, page, null, new Set<string>());
+			// A server can treat Count=0 as zero instead of all.
+			if (count !== 25 && page.returned === 0) continue;
+			return page;
+		} catch (error) {
+			if (count === 25) throw error;
+		}
+	}
+	throw new Error('Unable to browse the first page.');
+}
+
 // A full-list response must cover the previously observed prefix of folder IDs.
 // Never replace a partial but useful listing with a smaller or inconsistent one.
 export function fullListingAddsEntries(
