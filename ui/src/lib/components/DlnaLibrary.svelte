@@ -345,6 +345,11 @@
 				{#if index < path.length - 1}<span class="text-muted-foreground">/</span>{/if}
 			{/each}
 			<Button variant="outline" size="sm" disabled={busy || !reachable} onclick={() => server && openFolder(server, path, true)}>Refresh folder</Button>
+			{#if current.id !== 'limusic-recovered-root'}
+				<Button variant="secondary" size="sm" disabled={busy || !reachable} onclick={() => server && openFolder(server, [{ id: '0', title: server.name }, { id: 'limusic-recovered-root', title: 'Recovered playlists', playlists: true }], true)}>Recovered playlists</Button>
+			{:else}
+				<p class="text-xs text-muted-foreground">Reconstructed from audio directories; original M3U order and membership may differ.</p>
+			{/if}
 			{#if next !== null && reachable}
 				<Button variant="outline" size="sm" onclick={() => { cacheAll = !cacheAll; if (cacheAll) { error = ''; void loadMore(); } }}>{cacheAll ? 'Pause caching' : 'Cache all playlists'}</Button>
 			{/if}
