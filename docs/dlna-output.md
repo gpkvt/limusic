@@ -124,8 +124,12 @@ Playlist cards lazily resolve their container image or a track image from the
 first page. Track artwork is cached when the playlist is opened, with a bounded
 best-effort download window; the standard player, queue and track rows use those
 same local files. Only same-server JPEG, PNG and WebP resources up to 2 MiB are
-accepted, with no redirects or proxy. Missing artwork uses the normal placeholder;
-audio files are not downloaded to extract embedded tags. Handoff does not fetch
-artwork or change the native queue payload. The same device picker is available
+accepted, with no redirects or proxy. If the server provides no usable image,
+Limusic samples the first three MP3/FLAC tracks using bounded HTTP Range requests
+(up to 1 MiB per track, even if Range is ignored) and caches the first embedded
+ID3v2.3/v2.4 APIC or FLAC picture it can read. Unsupported tag layouts, missing
+or oversized pictures use the normal placeholder. Artwork is loaded lazily;
+no full playlist audio download or external artwork lookup is performed.
+Handoff does not fetch artwork or change the native queue payload. The same device picker is available
 in the DLNA library and network playlist header, with the selected speaker
 shared with the normal player. Seek and skip support depends on the renderer.
