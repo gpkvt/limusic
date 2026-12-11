@@ -16,13 +16,14 @@
 		formatLeft,
 		moveTarget,
 		queueLeft,
+		queuePlaylistSongs,
 		queueView,
 		type QueueRow
 	} from '$lib/queue';
 	import { blockWindows, fullWindow, type RowWindow } from '$lib/rows';
 	import { rowScroller } from '$lib/rows.svelte';
 	import { dragScroll, QUEUE_ROW_MIME } from '$lib/dnd';
-	import { playback, prefs, setAutoplay, openAddToPlaylist } from '$lib/player.svelte';
+	import { playback, prefs, setAutoplay, openAddToPlaylist, openNewPlaylist, ui } from '$lib/player.svelte';
 	import { lt } from '$lib/lt.svelte';
 	import { appearance } from '$lib/theme.svelte';
 	import { currentLocale, t } from '$lib/i18n.svelte';
@@ -240,6 +241,16 @@
 		});
 	});
 
+	const unsupportedQueueTrack = $derived(
+		playback.queue.items.some((song) => !song.video_id || api.isDlnaTrack(song.video_id))
+	);
+
+	function saveQueue() {
+		if (ui.addPending || ui.newPlaylist) return;
+		const songs = queuePlaylistSongs(playback.queue, api.isDlnaTrack);
+		if (songs) openNewPlaylist(songs);
+	}
+
 	function play(i: number) {
 		clicked = i;
 		api.playIndex(i);
@@ -336,6 +347,21 @@
 				<Switch size="sm" checked={playback.queue.autoplay ?? prefs.autoplay} onCheckedChange={setAutoplay} />
 			</label>
 		{/if}
+	</div>
+	<div class="flex shrink-0 items-center px-4 pb-2">
+		<Button
+			variant="outline"
+			size="sm"
+			class="w-full"
+			disabled={unsupportedQueueTrack || ui.addPending || !!ui.newPlaylist}
+			title={unsupportedQueueTrack ? t('player.save_queue_unsupported') : t('player.save_queue_as_playlist')}
+			onkeydown={(event) => {
+				if (event.key === ' ') event.stopPropagation();
+			}}
+			onclick={saveQueue}
+		>
+			{t('player.save_queue_as_playlist')}
+		</Button>
 	</div>
 	{#if playback.queue.prevTrack || (canEdit && view.queued)}
 		<div class="flex shrink-0 items-center gap-2 px-2 pb-1">
