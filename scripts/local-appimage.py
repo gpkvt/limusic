@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Build a Linux x86_64 AppImage and optionally replace the installed copy."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import shutil
+import signal
+import select
 import stat
+import time
 import subprocess
 import tempfile
 
@@ -14,29 +18,154 @@ ROOT = Path(__file__).resolve().parents[1]
 FALLBACK = Path.home() / ".local/opt/limusic/limusic.AppImage"
 
 
-def running_images():
-    """Only inspect this user's real Limusic executable, not unrelated AppImages."""
-    images = set()
+def process_image(process):
+    """Return the AppImage path for this user's desktop process, not its workers."""
+    try:
+        if process.stat().st_uid != os.getuid():
+            return None
+        if (process / "exe").readlink().name != "limusic-app":
+            return None
+        args = (process / "cmdline").read_bytes().split(b"\0")
+        if b"--dlna-autonomous-worker" in args:
+            return None
+        for entry in (process / "environ").read_bytes().split(b"\0"):
+            if entry.startswith(b"APPIMAGE="):
+                path = Path(os.fsdecode(entry[len(b"APPIMAGE="):]))
+                if path.is_absolute():
+                    return path.resolve()
+    except OSError:
+        # Processes can exit while /proc is being inspected.
+        pass
+    return None
+
+
+def running_processes():
+    """Map desktop PIDs to their actual AppImage locations."""
+    processes = {}
     for process in Path("/proc").iterdir():
-        if not process.name.isdecimal():
+        if process.name.isdecimal():
+            image = process_image(process)
+            if image is not None:
+                processes[int(process.name)] = image
+    return processes
+
+
+def running_images():
+    return set(running_processes().values())
+
+
+def stop_desktop(target):
+    """Signal only matching desktop processes, using PID handles to avoid PID reuse."""
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        raise RuntimeError("Restart requires Linux pidfd support (Python 3.9+)")
+    handles = []
+    try:
+        for pid, image in running_processes().items():
+            if image != target:
+                continue
+            try:
+                fd = os.pidfd_open(pid)
+            except ProcessLookupError:
+                continue
+            handles.append(fd)
+            if process_image(Path("/proc") / str(pid)) != target:
+                handles.pop()
+                os.close(fd)
+                continue
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        if handles:
+            _, _, _ = select.select(handles, [], [], 0)
+            deadline = time.monotonic() + 15
+            pending = set(handles)
+            while pending and time.monotonic() < deadline:
+                ready, _, _ = select.select(list(pending), [], [], max(0, deadline - time.monotonic()))
+                pending.difference_update(ready)
+            if pending:
+                raise RuntimeError("Limusic did not stop after SIGTERM; quit it manually and retry")
+        if target in running_images():
+            raise RuntimeError("Limusic restarted while stopping; quit it manually and retry")
+    finally:
+        for fd in handles:
+            os.close(fd)
+
+
+def launch_desktop(target):
+    # Use the caller's desktop session, not the build-only AppImage environment.
+    logdir = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "limusic"
+    logdir.mkdir(parents=True, exist_ok=True)
+    logfile = logdir / "local-restart.log"
+    with logfile.open("ab") as log:
+        proc = subprocess.Popen([str(target)], cwd=target.parent, stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    time.sleep(2)
+    if proc.poll() is not None and target not in running_images():
+        raise RuntimeError(f"New AppImage exited (status {proc.returncode}); see {logfile}")
+    print(f"Launched: {target} (log: {logfile})", flush=True)
+
+
+def digest_file(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def build_fingerprint(env, cli_version):
+    """Hash tracked and non-ignored source/build inputs, not generated outputs or docs."""
+    paths = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=ROOT, env=env,
+    ).split(b"\0")
+    digest = hashlib.sha256()
+    # Include build inputs that can be ignored (e.g. optional compile-time credentials).
+    paths += [b"src-tauri/lastfm.keys", b"src-tauri/cipher_configs.json"]
+    for raw in sorted(set(paths)):
+        if not raw:
             continue
-        try:
-            if process.stat().st_uid != os.getuid():
-                continue
-            if (process / "exe").readlink().name != "limusic-app":
-                continue
-            args = (process / "cmdline").read_bytes().split(b"\0")
-            if b"--dlna-autonomous-worker" in args:
-                continue
-            for entry in (process / "environ").read_bytes().split(b"\0"):
-                if entry.startswith(b"APPIMAGE="):
-                    path = Path(os.fsdecode(entry[len(b"APPIMAGE="):]))
-                    if path.is_absolute() and path.is_file():
-                        images.add(path.resolve())
-        except (OSError, PermissionError):
-            # Processes can exit while /proc is being inspected.
+        name = os.fsdecode(raw)
+        if not (name.startswith(("crates/", "src-tauri/", "ui/", ".cargo/"))
+                or name in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rust-toolchain",
+                            "scripts/local-appimage.py", "scripts/fix-appdir-tls.sh",
+                            "player_configs.json"}):
             continue
-    return images
+        path = ROOT / name
+        digest.update(raw + b"\0")
+        if path.is_symlink():
+            digest.update(os.fsencode(os.readlink(path)) + b"\0")
+        digest.update(digest_file(path).encode() if path.is_file() else b"missing")
+    for command in (["rustc", "-Vv"], ["cargo", "--version"], ["node", "--version"], ["pnpm", "--version"]):
+        digest.update(subprocess.check_output(command, cwd=ROOT, env=env) + b"\0")
+    digest.update(cli_version.encode())
+    for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET", "CC", "CXX",
+                 "CFLAGS", "CXXFLAGS", "LDFLAGS", "PKG_CONFIG_PATH", "LIMUSIC_LASTFM_API_KEY",
+                 "LIMUSIC_LASTFM_API_SECRET"):
+        digest.update(name.encode() + b"\0" + env.get(name, "").encode() + b"\0")
+    return digest.hexdigest()
+
+
+def cached_image(artifact, stamp, fingerprint):
+    try:
+        validate_image(artifact)
+        data = json.loads(stamp.read_text())
+        return data == {"inputs": fingerprint, "artifact": digest_file(artifact)}
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def record_image(artifact, stamp, fingerprint):
+    fd, temporary = tempfile.mkstemp(prefix=".limusic-build-", dir=stamp.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump({"inputs": fingerprint, "artifact": digest_file(artifact)}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, stamp)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def destination(images):
@@ -80,9 +209,12 @@ def atomic_copy(source, target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--install", action="store_true")
+    parser.add_argument("--restart", action="store_true", help="Reuse a verified build if current, then stop and relaunch the desktop")
     parser.add_argument("--bundle-only", action="store_true",
                         help="Package an existing release binary without rebuilding")
     args = parser.parse_args()
+    if args.restart and not args.install:
+        parser.error("--restart requires --install")
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError("The existing AppDir repair script requires Linux x86_64")
     if os.getuid() == 0:
@@ -116,33 +248,44 @@ def main():
     print(f"Using {version}", flush=True)
     if not version.endswith(" 2.11.5"):
         print("Note: upstream Linux release CI pins Tauri CLI 2.11.5; other versions may package differently.", flush=True)
-    if args.bundle_only:
-        binary = bundle.parents[1] / "limusic-app"
-        if not binary.is_file() or not os.access(binary, os.X_OK):
-            raise RuntimeError(f"No compiled release binary at {binary}; run make first")
-        print(f"Packaging existing binary: {binary} (source changes will not be compiled)", flush=True)
+    stamp = artifact.with_name(artifact.name + ".build.json")
+    fingerprint = None if args.bundle_only else build_fingerprint(env, version)
+    if args.restart and not args.bundle_only and cached_image(artifact, stamp, fingerprint):
+        print(f"Reusing verified AppImage: {artifact}", flush=True)
     else:
-        run("pnpm", "install", "--frozen-lockfile", cwd=ROOT / "ui", env=env)
-        run("pnpm", "build", cwd=ROOT / "ui", env=env)
-    # Remove only this version's stale output so a missing bundle cannot be mistaken for success.
-    artifact.unlink(missing_ok=True)
-    override = json.dumps({
-        "build": {"beforeBuildCommand": ""},
-        "bundle": {"createUpdaterArtifacts": False},
-    })
-    # Tauri hides linuxdeploy stderr in its default mode. Always show the underlying diagnostics.
-    action = "bundle" if args.bundle_only else "build"
-    run(*cli, action, "--verbose", "--bundles", "appimage", "--config", override, env=env)
-    validate_image(artifact)
-    # The existing repair script selects the first version in a directory. Give it only the
-    # newly built artifact and AppDir, even when the shared Cargo cache holds older versions.
-    with tempfile.TemporaryDirectory(prefix="limusic-repair-") as directory:
-        stage = Path(directory)
-        (stage / artifact.name).symlink_to(artifact)
-        (stage / "limusic.AppDir").symlink_to(bundle / "limusic.AppDir", target_is_directory=True)
-        run("bash", str(ROOT / "scripts/fix-appdir-tls.sh"), str(stage), env=env)
-    validate_image(artifact)
-    print(f"Built: {artifact}", flush=True)
+        if args.bundle_only:
+            stamp.unlink(missing_ok=True)
+            binary = bundle.parents[1] / "limusic-app"
+            if not binary.is_file() or not os.access(binary, os.X_OK):
+                raise RuntimeError(f"No compiled release binary at {binary}; run make first")
+            print(f"Packaging existing binary: {binary} (source changes will not be compiled)", flush=True)
+        else:
+            stamp.unlink(missing_ok=True)
+            run("pnpm", "install", "--frozen-lockfile", cwd=ROOT / "ui", env=env)
+            run("pnpm", "build", cwd=ROOT / "ui", env=env)
+        # Remove only this version's stale output so a missing bundle cannot be mistaken for success.
+        artifact.unlink(missing_ok=True)
+        override = json.dumps({
+            "build": {"beforeBuildCommand": ""},
+            "bundle": {"createUpdaterArtifacts": False},
+        })
+        # Tauri hides linuxdeploy stderr in its default mode. Always show the underlying diagnostics.
+        action = "bundle" if args.bundle_only else "build"
+        run(*cli, action, "--verbose", "--bundles", "appimage", "--config", override, env=env)
+        validate_image(artifact)
+        # The existing repair script selects the first version in a directory. Give it only the
+        # newly built artifact and AppDir, even when the shared Cargo cache holds older versions.
+        with tempfile.TemporaryDirectory(prefix="limusic-repair-") as directory:
+            stage = Path(directory)
+            (stage / artifact.name).symlink_to(artifact)
+            (stage / "limusic.AppDir").symlink_to(bundle / "limusic.AppDir", target_is_directory=True)
+            run("bash", str(ROOT / "scripts/fix-appdir-tls.sh"), str(stage), env=env)
+        validate_image(artifact)
+        print(f"Built: {artifact}", flush=True)
+        if not args.bundle_only and build_fingerprint(env, version) == fingerprint:
+            record_image(artifact, stamp, fingerprint)
+        elif not args.bundle_only:
+            print("Build inputs changed during compilation; not marking this artifact reusable.", flush=True)
 
     if target is not None:
         # Recheck at installation time: do not touch an unexpected image after a long build.
@@ -155,9 +298,13 @@ def main():
             previous = target.with_name(target.name + ".previous")
             atomic_copy(target, previous)
             print(f"Backup: {previous}", flush=True)
+        if args.restart:
+            stop_desktop(target)
         atomic_copy(artifact, target)
         print(f"Installed: {target}", flush=True)
-        if target in current_images:
+        if args.restart:
+            launch_desktop(target)
+        elif target in current_images:
             print("Quit Limusic from its tray and reopen it to load the new version.", flush=True)
 
 
