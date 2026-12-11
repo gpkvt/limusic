@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import * as api from '$lib/api';
 	import { playback } from '$lib/player.svelte';
-	import { advanceBrowse, initialBrowse, fullListingAddsEntries, collectPlaylistSearch } from '$lib/dlna-browse';
+	import { advanceBrowse, initialBrowse, fullListingAddsEntries, collectPlaylistSearch, mergeRecovered } from '$lib/dlna-browse';
 	import { readCache, saveFolder, folderKey, type CachedFolder, type Folder } from '$lib/dlna-cache';
 	import { Button } from '$lib/components/ui/button';
 	import TrackFilter from './TrackFilter.svelte';
@@ -204,19 +204,7 @@
 				return false;
 			}
 			const recovered = page.entries.filter(e => e.folder && playlistFolder(e));
-			const names = new Map<string, number>();
-			for (const entry of recovered) {
-				const name = entry.title.split(' / ').at(-1)?.toLocaleLowerCase() ?? '';
-				names.set(name, (names.get(name) ?? 0) + 1);
-			}
-			// A unique matching basename is replaced by the original-file
-			// candidate. Keep unmatched/ambiguous native containers.
-			entries = [
-				...entries.filter(e => !e.id.startsWith('limusic-recovered:') &&
-					(!playlistFolder(e) && !current?.playlists ||
-						names.get(e.title.toLocaleLowerCase()) !== 1)),
-				...recovered,
-			];
+			entries = mergeRecovered(entries, recovered, !!current?.playlists);
 			browseNote = `Discovered ${recovered.length} playlist directories. Original M3U contents are loaded when opened, where available.`;
 			persist();
 			return true;
