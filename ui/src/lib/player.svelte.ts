@@ -1258,7 +1258,7 @@ export function seekTo(secs: number) {
 	const to = Math.max(0, Math.min(secs, playback.duration || Infinity));
 	playback.position = to;
 	playback.positionAt = performance.now();
-	api.seek(to);
+	api.seek(to).catch((e) => toast.error(String(e)));
 }
 
 function isUnavailableReason(k: string): k is api.KaraokeUnavailableReason {

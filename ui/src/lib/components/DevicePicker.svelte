@@ -233,12 +233,12 @@
 	     No title: on Hyprland and niri the GTK tooltip opens under the pointer at the bottom
 	     edge, the hover drops, the tooltip hides, and it loops into a flicker. -->
 	<Popover.Trigger
-		class={remotePlayer || selected || library
+		class={switching || remotePlayer || selected || library
 			? 'inline-flex h-8 max-w-44 cursor-pointer items-center gap-1.5 rounded-full bg-primary/15 px-3 text-xs font-medium text-primary transition hover:bg-primary/25'
 			: `inline-flex size-8 cursor-pointer items-center justify-center rounded-md transition hover:bg-muted ${here
 					? 'text-muted-foreground hover:text-foreground'
 					: 'text-primary'}`}
-		aria-label={library && !selected && !remotePlayer ? 'Select speaker' : label}
+		aria-label={switching ? t('common.loading') : library && !selected && !remotePlayer ? 'Select speaker' : label}
 		aria-busy={switching}
 	>
 		{#if switching}

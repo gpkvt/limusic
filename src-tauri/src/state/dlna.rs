@@ -1231,7 +1231,7 @@ impl AppState {
         if startup_quiet(queue.started.elapsed()) {
             return;
         }
-        let Some(sample) = interruptible_poll(interrupt, tokio::time::timeout(Duration::from_secs(5), async {
+        let poll = tokio::time::timeout(Duration::from_secs(5), async {
             let position = queue.renderer.native_queue_position(&queue.uri).await?;
             // Avoid extra RenderingControl traffic while the decoder starts a track.
             let volume = if position.1 == queue.index + 1
@@ -1245,8 +1245,8 @@ impl AppState {
                 None
             };
             Ok::<_, anyhow::Error>((position, volume))
-        }))
-        .await else { return };
+        });
+        let Some(sample) = interruptible_poll(interrupt, poll).await else { return };
         let old_index = queue.index;
         let mut observation = None;
         match sample {
@@ -2396,7 +2396,7 @@ impl AppState {
         }
         // Keep background reads from holding up interactive commands for several seconds.
         // A missing sample is not evidence that playback stopped.
-        let Some(sample) = interruptible_poll(interrupt, tokio::time::timeout(Duration::from_secs(2), async {
+        let poll = tokio::time::timeout(Duration::from_secs(2), async {
             let status = renderer.state().await?;
             let uri = renderer.current_uri().await?;
             let (pos, duration) =
@@ -2411,8 +2411,8 @@ impl AppState {
                 duration.as_deref().and_then(seconds).filter(|duration| *duration > 0.0),
                 uri,
             ))
-        }))
-        .await else { return };
+        });
+        let Some(sample) = interruptible_poll(interrupt, poll).await else { return };
         let result = match sample {
             Ok(result) => result,
             Err(_) => Err(anyhow::anyhow!("DLNA status timeout")),

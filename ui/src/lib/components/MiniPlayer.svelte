@@ -33,11 +33,11 @@
 	import { fade } from 'svelte/transition';
 	import * as api from '$lib/api';
 	import { pendingPlaybackAction, pendingDlnaAction } from '$lib/api';
-	const remotePending = $derived($pendingDlnaAction || (!!playback.dlna && $pendingPlaybackAction));
 	import {
 		playback,
 		transportPress,
 		transportPending,
+		seekTo,
 		commitVolume,
 		cycleRepeat,
 		dragVolume,
@@ -124,11 +124,13 @@
 	}
 	function onSeekCommit(e: Event) {
 		const v = Number((e.target as HTMLInputElement).value) * playback.speed;
-		playback.position = v;
 		seekDrag = null;
-		api.seek(v);
+		seekTo(v);
 	}
+	const remotePending = $derived($pendingDlnaAction || (!!playback.dlna && $pendingPlaybackAction));
 </script>
+
+<span class="sr-only" role="status">{remotePending ? t('common.loading') : ''}</span>
 
 <!-- On the window, not the slider: a range drag that ends with the pointer somewhere else never
      delivers pointerup to the input, and the slider would stay out for good. -->
@@ -183,7 +185,11 @@
 			<Marquee text={now?.artists ?? ''} class="text-xs leading-snug text-muted-foreground" />
 			<div class="mt-1 flex items-center gap-1">
 				<button class={panelBtn} onclick={() => transportPress('previous')} data-dlna-transport aria-busy={transportPending.previous} aria-label={t('a11y.previous')}>
-					{#if transportPending.previous}<span class="size-4 rounded-full border-2 border-current border-r-transparent animate-spin motion-reduce:animate-none" aria-hidden="true"></span>{:else}<HugeiconsIcon icon={PreviousIcon} class="h-4 w-4" />{/if}
+					{#if transportPending.previous}
+						<span class="size-4 rounded-full border-2 border-current border-r-transparent animate-spin motion-reduce:animate-none" aria-hidden="true"></span>
+					{:else}
+						<HugeiconsIcon icon={PreviousIcon} class="h-4 w-4" />
+					{/if}
 				</button>
 				<button
 					class="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-primary text-primary-foreground transition-colors hover:bg-primary/80"
@@ -197,7 +203,11 @@
 					{/if}
 				</button>
 				<button class={panelBtn} onclick={() => transportPress('next')} data-dlna-transport aria-busy={transportPending.next} aria-label={t('a11y.next')}>
-					{#if transportPending.next}<span class="size-4 rounded-full border-2 border-current border-r-transparent animate-spin motion-reduce:animate-none" aria-hidden="true"></span>{:else}<HugeiconsIcon icon={NextIcon} class="h-4 w-4" />{/if}
+					{#if transportPending.next}
+						<span class="size-4 rounded-full border-2 border-current border-r-transparent animate-spin motion-reduce:animate-none" aria-hidden="true"></span>
+					{:else}
+						<HugeiconsIcon icon={NextIcon} class="h-4 w-4" />
+					{/if}
 				</button>
 				{#if likeable}
 					<button
@@ -374,7 +384,11 @@
 
 			<div class="flex items-center gap-2">
 				<button class={artBtn} onclick={() => transportPress('previous')} data-dlna-transport aria-busy={transportPending.previous} aria-label={t('a11y.previous')}>
-					{#if transportPending.previous}<span class="size-4 rounded-full border-2 border-current border-r-transparent animate-spin motion-reduce:animate-none" aria-hidden="true"></span>{:else}<HugeiconsIcon icon={PreviousIcon} class="h-4 w-4" />{/if}
+					{#if transportPending.previous}
+						<span class="size-4 rounded-full border-2 border-current border-r-transparent animate-spin motion-reduce:animate-none" aria-hidden="true"></span>
+					{:else}
+						<HugeiconsIcon icon={PreviousIcon} class="h-4 w-4" />
+					{/if}
 				</button>
 				{#if now?.live}
 					<div class="flex h-4 min-w-0 flex-1 items-center justify-center">
@@ -405,7 +419,11 @@
 					</div>
 				{/if}
 				<button class={artBtn} onclick={() => transportPress('next')} data-dlna-transport aria-busy={transportPending.next} aria-label={t('a11y.next')}>
-					{#if transportPending.next}<span class="size-4 rounded-full border-2 border-current border-r-transparent animate-spin motion-reduce:animate-none" aria-hidden="true"></span>{:else}<HugeiconsIcon icon={NextIcon} class="h-4 w-4" />{/if}
+					{#if transportPending.next}
+						<span class="size-4 rounded-full border-2 border-current border-r-transparent animate-spin motion-reduce:animate-none" aria-hidden="true"></span>
+					{:else}
+						<HugeiconsIcon icon={NextIcon} class="h-4 w-4" />
+					{/if}
 				</button>
 			</div>
 		</div>
