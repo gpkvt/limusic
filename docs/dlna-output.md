@@ -12,6 +12,10 @@ This first integration supports finite tracks, local files, play/pause, seeking,
 
 Build/test: `cargo test -p limusic-dlna --lib`, `cargo test -p limusic-app --lib`, and the ordinary Limusic desktop/UI build. Hardware-test switching outputs, skips, pause/resume, seeking, EOF/repeat, volume, group/ungroup and renderer disconnection before merging.
 
+## Reconnect on startup
+
+Limusic remembers the last successfully selected DLNA speaker or advertised group and reconnects when it starts. It validates the saved renderer's UDN at its last known LAN description URL, then tries discovery if the address has changed. Reconnection does not start, stop or replace audio on the speaker. The existing opt-in playback-on-start setting can start the restored queue only when the remembered speaker is reachable and reported idle; if it is unavailable or already playing, autoplay is skipped. Explicit playback or device selection takes precedence over startup reconnection. Selecting This computer clears the remembered remote output. An unavailable speaker is remembered for the next launch; this is a bounded startup attempt, not continuous reconnection.
+
 ## System volume keys (Linux)
 
 Enable **Settings → Devices → Synchronize system volume** to forward changes to the default system audio output to the selected DLNA renderer. Prefers the host `wpctl` executable (WirePlumber), falling back to `pactl` (Ubuntu/Pop!_OS package `pulseaudio-utils`) for PulseAudio systems.
