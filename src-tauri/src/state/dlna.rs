@@ -555,15 +555,24 @@ impl AppState {
         if session.track.as_ref().is_some_and(|track| startup_quiet(track.started.elapsed())) {
             return Ok(());
         }
-        if let Some(queue) = self.native_remote().await {
-            if startup_quiet(queue.started.elapsed()) || (queue.playing && queue.position < 3.0) {
-                return Ok(());
-            }
+        if self.dlna.native_queue.lock().await.as_ref().is_some_and(|queue| {
+            queue.generation == self.generation.load(Ordering::SeqCst)
+                && (startup_quiet(queue.started.elapsed()) || (queue.playing && queue.position < 3.0))
+        }) {
+            return Ok(());
         }
         let Some(renderer) = session.renderer.clone() else { return Ok(()) };
-        let volume = if session.volume_mirror.as_ref().is_some_and(|m| m.matches(target, backend, &sample)) {
-            session.volume_mirror.as_mut().expect("checked mirror")
-                .sync(sample, &renderer, read_remote).await?
+        let volume = if session
+            .volume_mirror
+            .as_ref()
+            .is_some_and(|m| m.matches(target, backend, &sample))
+        {
+            session
+                .volume_mirror
+                .as_mut()
+                .expect("checked mirror")
+                .sync(sample, &renderer, read_remote)
+                .await?
         } else {
             // Restore an earlier sink before adopting the current speaker. A new
             // default sink never inherits the saved volume of an unrelated device.
@@ -575,7 +584,8 @@ impl AppState {
                 // Restoring may have changed the baseline; re-read on the next tick.
                 return Ok(());
             }
-            let mirror = crate::system_volume::Mirror::start(target, backend, sample, &renderer).await?;
+            let mirror =
+                crate::system_volume::Mirror::start(target, backend, sample, &renderer).await?;
             let volume = mirror.volume();
             session.volume_mirror = Some(mirror);
             volume

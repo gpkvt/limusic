@@ -90,11 +90,7 @@ fn desired(local: &Sample, remote: RemoteLevel) -> RemoteLevel {
 fn from_remote(local: &Sample, remote: RemoteLevel) -> Sample {
     // With no GetMute support, a zero from an external controller is volume zero,
     // not proof of mute. Our own zero-volume mute is retained by the echo check.
-    Sample {
-        sink: local.sink.clone(),
-        volume: remote.volume,
-        muted: remote.muted.unwrap_or(false),
-    }
+    Sample { sink: local.sink.clone(), volume: remote.volume, muted: remote.muted.unwrap_or(false) }
 }
 
 pub(crate) struct Mirror {
@@ -126,7 +122,8 @@ impl Mirror {
         let mut mirror = Self { target, backend, saved: local.clone(), local, remote };
         // Read a fresh local value before writing so a key pressed while the speaker
         // was queried is not silently discarded. Initialization never changes the speaker.
-        if let Err(error) = backend.write(&mirror.local, &next).await {
+        backend.verify(&mirror.local, &next).await?;
+        if let Err(error) = backend.write_verified(&mirror.local, &next).await {
             if let Err(restore) = mirror.restore().await {
                 tracing::warn!(%restore, "Could not restore local volume after mirror initialization");
             }
@@ -151,8 +148,11 @@ impl Mirror {
                 self.remote.muted = Some(true);
             }
             if want.volume != old.volume {
-                tokio::time::timeout(Duration::from_secs(2), renderer.set_volume(want.volume as u8))
-                    .await??;
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    renderer.set_volume(want.volume as u8),
+                )
+                .await??;
                 self.remote.volume = want.volume;
             }
             if want.muted == Some(false) && old.muted != want.muted {
@@ -289,8 +289,20 @@ impl Backend {
         if expected == next {
             return Ok(());
         }
+        self.verify(expected, next).await?;
+        self.write_verified(expected, next).await
+    }
+
+    async fn verify(self, expected: &Sample, next: &Sample) -> anyhow::Result<()> {
         anyhow::ensure!(expected.sink == next.sink, "Audio output changed");
-        anyhow::ensure!(self.sample().await? == *expected, "Local volume changed during synchronization");
+        anyhow::ensure!(
+            self.sample().await? == *expected,
+            "Local volume changed during synchronization"
+        );
+        Ok(())
+    }
+
+    async fn write_verified(self, expected: &Sample, next: &Sample) -> anyhow::Result<()> {
         let (program, target) = match self {
             Self::WirePlumber => {
                 let id = expected.sink.split(':').nth(1).context("Missing WirePlumber node ID")?;
@@ -420,8 +432,14 @@ mod tests {
     #[test]
     fn absolute_volume_and_mute() {
         let remote = RemoteLevel { volume: 15, muted: Some(false) };
-        assert_eq!(desired(&s("a", 65, false), remote), RemoteLevel { volume: 65, muted: Some(false) });
-        assert_eq!(desired(&s("a", 65, true), remote), RemoteLevel { volume: 65, muted: Some(true) });
+        assert_eq!(
+            desired(&s("a", 65, false), remote),
+            RemoteLevel { volume: 65, muted: Some(false) }
+        );
+        assert_eq!(
+            desired(&s("a", 65, true), remote),
+            RemoteLevel { volume: 65, muted: Some(true) }
+        );
         assert_eq!(desired(&s("a", 125, false), remote).volume, 100);
         assert_eq!(from_remote(&s("a", 80, false), remote), s("a", 15, false));
     }
