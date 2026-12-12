@@ -248,7 +248,17 @@ impl Session {
         let Some(track) = self.track.take() else { return Ok(()) };
         let result = if let Some(renderer) = &self.renderer {
             match renderer.current_uri().await {
-                Ok(uri) if uri == track.relay.url() => renderer.stop().await,
+                Ok(uri) if uri == track.relay.url() => match renderer.stop().await {
+                    Err(error) if transport_701("Stop", &error.to_string()) => {
+                        // At EOF the renderer may retain its URI but reject Stop because
+                        // it is already idle. Do not abort the next track in that case.
+                        match renderer.state().await {
+                            Ok(state) if idle_transport(&state) => Ok(()),
+                            _ => Err(error),
+                        }
+                    }
+                    result => result,
+                },
                 Ok(_) => Ok(()),
                 Err(error) => Err(error),
             }
@@ -275,6 +285,29 @@ fn saved_output(value: Option<&str>) -> Option<(String, String)> {
 
 fn startup_already_playing(state: &str, current_uri: &str, requested_uri: &str) -> bool {
     state == "PLAYING" && !requested_uri.is_empty() && current_uri == requested_uri
+}
+
+fn idle_transport(state: &str) -> bool {
+    matches!(state, "STOPPED" | "NO_MEDIA_PRESENT")
+}
+
+// Some renderers report the previous URI or TRANSITIONING while opening a new resource.
+// Only command a renderer that has adopted our URI and is ready to accept Play.
+fn startup_ready(state: &str, current_uri: &str, requested_uri: &str) -> Option<bool> {
+    if startup_already_playing(state, current_uri, requested_uri) {
+        Some(true)
+    } else if !requested_uri.is_empty()
+        && current_uri == requested_uri
+        && (idle_transport(state) || state == "PAUSED_PLAYBACK")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn transport_701(action: &str, error: &str) -> bool {
+    error.starts_with(&format!("{action}: HTTP 500 ")) && error.contains(", 701 ")
 }
 
 fn startup_quiet(elapsed: Duration) -> bool {
@@ -312,7 +345,7 @@ fn seconds(value: &str) -> Option<f64> {
 // UPnP error 701 (Transition not available) is reported by Libratone as "Seek not
 // allowed" during startup. Only this specific SOAP fault merits a retry.
 fn startup_seek_retryable(error: &str) -> bool {
-    error.starts_with("Seek: HTTP 500 ") && error.contains(", 701 ")
+    transport_701("Seek", error)
 }
 
 fn ended(playing_seen: bool, previous: f64, duration: f64) -> bool {
@@ -2020,6 +2053,49 @@ impl AppState {
         true
     }
 
+    // Wait for the loaded URI to settle before Play. Retry only an explicit transition
+    // rejection, never an accepted Play or a network timeout with an unknown outcome.
+    async fn dlna_play_loaded(
+        &self,
+        renderer: &Renderer,
+        uri: &str,
+        gen: u64,
+    ) -> anyhow::Result<()> {
+        for attempt in 0..2 {
+            let already_playing = tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    anyhow::ensure!(self.dlna_wants_playback(gen), "Playback superseded");
+                    let state = renderer.state().await?;
+                    let current_uri = renderer.current_uri().await?;
+                    if let Some(playing) = startup_ready(&state, &current_uri, uri) {
+                        return Ok::<_, anyhow::Error>(playing);
+                    }
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("Speaker did not become ready for the loaded track"))??;
+            anyhow::ensure!(self.dlna_wants_playback(gen), "Playback superseded");
+            if already_playing {
+                tracing::info!(
+                    generation = gen,
+                    "DLNA: renderer already playing loaded URI; skipping Play"
+                );
+                return Ok(());
+            }
+            match renderer.play().await {
+                Err(error) if attempt == 0 && transport_701("Play", &error.to_string()) => {
+                    tracing::debug!(
+                        generation = gen,
+                        "DLNA: waiting after Play transition rejection"
+                    );
+                }
+                result => return result,
+            }
+        }
+        unreachable!("second Play attempt always returns")
+    }
+
     async fn dlna_load(
         &self,
         gen: u64,
@@ -2097,33 +2173,7 @@ impl AppState {
             relay.shutdown().await;
             anyhow::bail!("Playback superseded");
         }
-        // Some renderers start decoding immediately on SetAVTransportURI. Sending Play
-        // again can restart the decoder and fade the same track in a second time.
-        let already_playing = tokio::time::timeout(Duration::from_secs(2), async {
-            let state = renderer.state().await?;
-            let uri = renderer.current_uri().await?;
-            Ok::<_, anyhow::Error>(startup_already_playing(&state, &uri, relay.url()))
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or(false);
-        if self.generation.load(Ordering::SeqCst) != gen || !self.dlna_wants_playback(gen) {
-            if renderer.current_uri().await.ok().as_deref() == Some(relay.url()) {
-                let _ = renderer.stop().await;
-            }
-            relay.shutdown().await;
-            anyhow::bail!("Playback superseded");
-        }
-        let play_result = if already_playing {
-            tracing::info!(
-                generation = gen,
-                "DLNA: renderer already playing loaded URI; skipping Play"
-            );
-            Ok(())
-        } else {
-            renderer.play().await
-        };
+        let play_result = self.dlna_play_loaded(&renderer, relay.url(), gen).await;
         if let Err(error) = play_result {
             // Some renderers accept the URI without metadata but reject Play (716).
             // Retry only for that explicit resource rejection and only while we own the URI.
@@ -2132,8 +2182,8 @@ impl AppState {
                 && renderer.current_uri().await.ok().as_deref() == Some(relay.url());
             let result = if retry {
                 match renderer.load_mp3(relay.url()).await {
-                    Ok(()) if self.generation.load(Ordering::SeqCst) == gen => {
-                        renderer.play().await
+                    Ok(()) if self.dlna_wants_playback(gen) => {
+                        self.dlna_play_loaded(&renderer, relay.url(), gen).await
                     }
                     Ok(()) => Err(anyhow::anyhow!("Playback superseded")),
                     Err(error) => Err(error),
@@ -2599,6 +2649,45 @@ mod tests {
         assert!(!startup_already_playing("PLAYING", "", uri));
         assert!(!startup_already_playing("PLAYING", "other", uri));
         assert!(!startup_already_playing("PLAYING", "", ""));
+    }
+
+    #[test]
+    fn startup_waits_for_the_owned_uri_and_ready_transport() {
+        let uri = "http://speaker-test/track.mp3";
+        assert_eq!(startup_ready("PLAYING", uri, uri), Some(true));
+        assert_eq!(startup_ready("STOPPED", uri, uri), Some(false));
+        assert_eq!(startup_ready("NO_MEDIA_PRESENT", uri, uri), Some(false));
+        assert_eq!(startup_ready("PAUSED_PLAYBACK", uri, uri), Some(false));
+        assert_eq!(startup_ready("TRANSITIONING", uri, uri), None);
+        assert_eq!(startup_ready("PLAYING", "other", uri), None);
+        assert_eq!(startup_ready("STOPPED", "other", uri), None);
+        assert_eq!(startup_ready("STOPPED", "", uri), None);
+        assert_eq!(startup_ready("STOPPED", "", ""), None);
+    }
+
+    #[test]
+    fn transition_retry_is_specific_to_the_rejected_command() {
+        assert!(transport_701(
+            "Play",
+            "Play: HTTP 500 Internal Server Error, 701 Transition not available"
+        ));
+        assert!(transport_701(
+            "Stop",
+            "Stop: HTTP 500 Internal Server Error, 701 Transition not available"
+        ));
+        assert!(!transport_701(
+            "Play",
+            "Stop: HTTP 500 Internal Server Error, 701 Transition not available"
+        ));
+        assert!(!transport_701(
+            "Play",
+            "Play: HTTP 500 Internal Server Error, 716 Resource not found"
+        ));
+        assert!(!transport_701("Play", "Play to speaker failed: timeout"));
+        assert!(idle_transport("STOPPED"));
+        assert!(idle_transport("NO_MEDIA_PRESENT"));
+        assert!(!idle_transport("TRANSITIONING"));
+        assert!(!idle_transport("PLAYING"));
     }
 
     #[test]
