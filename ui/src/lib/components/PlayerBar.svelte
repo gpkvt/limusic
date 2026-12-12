@@ -341,7 +341,7 @@
 					/>
 				</Button>
 			{/if}
-			<Button variant="ghost" size="icon-sm" onclick={() => transportPress('previous')} aria-busy={transportPending.previous} aria-label={t('player.previous')}>
+			<Button variant="ghost" size="icon-sm" onclick={() => transportPress('previous')} data-dlna-transport aria-busy={transportPending.previous} aria-label={t('player.previous')}>
 				<HugeiconsIcon icon={PreviousIcon} class="h-5 w-5" />
 			</Button>
 			{#if episode}
@@ -359,7 +359,7 @@
 				size="icon"
 				data-play-button
 				class="rounded-full"
-				onclick={() => transportPress('toggle')} aria-busy={transportPending.toggle}
+				onclick={() => transportPress('toggle')} data-dlna-transport aria-busy={transportPending.toggle}
 				aria-label={playback.paused ? t('player.play') : t('player.pause')}
 			>
 				<!-- HugeiconsIcon only re-renders `altIcon`/`showAlt`, not `icon` (frozen at mount) —
@@ -381,7 +381,7 @@
 					<HugeiconsIcon icon={GoForward15SecIcon} class="h-5 w-5" />
 				</Button>
 			{/if}
-			<Button variant="ghost" size="icon-sm" onclick={() => transportPress('next')} aria-busy={transportPending.next} aria-label={t('player.next')}>
+			<Button variant="ghost" size="icon-sm" onclick={() => transportPress('next')} data-dlna-transport aria-busy={transportPending.next} aria-label={t('player.next')}>
 				<HugeiconsIcon icon={NextIcon} class="h-5 w-5" />
 			</Button>
 			<Button
@@ -556,7 +556,7 @@
 </footer>
 
 <style>
-	:global(button[aria-busy='true']) {
+	:global(button[data-dlna-transport][aria-busy='true']) {
 		outline: 2px solid var(--primary);
 		outline-offset: 3px;
 		cursor: progress;
