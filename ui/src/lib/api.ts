@@ -4,6 +4,23 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { t } from './i18n.svelte';
 import type { SearchState } from './personal';
+import { writable } from 'svelte/store';
+import { holdCounter } from './hold';
+import { withPending } from './pending-command';
+
+// Count overlapping IPC calls rather than clearing the indicator on the first completion.
+// Ordinary transport calls are displayed only while a DLNA output is selected; explicitly
+// remote calls also show feedback during handover, before the output event arrives.
+const pendingPlayback = writable(false);
+const pendingDlna = writable(false);
+export const pendingPlaybackAction = { subscribe: pendingPlayback.subscribe };
+export const pendingDlnaAction = { subscribe: pendingDlna.subscribe };
+const holdPlayback = holdCounter(pendingPlayback.set);
+const holdDlna = holdCounter(pendingDlna.set);
+const invokePlayback = <T>(command: string, args?: Record<string, unknown>) =>
+	withPending(holdPlayback, () => invoke<T>(command, args));
+const invokeDlna = <T>(command: string, args?: Record<string, unknown>) =>
+	withPending(holdDlna, () => invoke<T>(command, args));
 
 /** How the signed-in user rated a track (innertube `Rating`). The three states are mutually
  *  exclusive: liking a disliked track clears the dislike, and vice versa. */
@@ -409,10 +426,10 @@ export const searchSuggestions = (query: string) =>
 /** Filtered "Show more" card search for one category (albums / artists / playlists). */
 export const searchCards = (query: string, category: 'albums' | 'artists' | 'playlists') =>
 	invoke<BrowseItem[]>('search_cards', { query, category });
-export const play = (item: SongItem) => invoke<void>('play', { item });
+export const play = (item: SongItem) => invokePlayback<void>('play', { item });
 /** `start` (seconds) opens the track that far in, for a timecode link. */
 export const playIndex = (index: number, start?: number) =>
-	invoke<void>('play_index', { index, start });
+	invokePlayback<void>('play_index', { index, start });
 /** Play the current track's `counterpart` from the same position. Resolves once it plays. */
 export const switchVersion = () => invoke<void>('switch_version');
 /** Remove an upcoming track from the queue (a guest's goes to the host if the room allows it). */
@@ -437,18 +454,18 @@ export const addToQueue = (items: SongItem[], from?: string, continuation?: stri
 	invoke<void>('add_to_queue', { items, from, continuation });
 /** Clear every upcoming track added by hand, with Play next or Add to queue. */
 export const clearQueued = () => invoke<void>('clear_queued');
-export const nextTrack = () => invoke<void>('next_track');
-export const prevTrack = () => invoke<void>('prev_track');
+export const nextTrack = () => invokePlayback<void>('next_track');
+export const prevTrack = () => invokePlayback<void>('prev_track');
 /** Put back the queue a click replaced, at the track and position it was left at. Previous does
  *  this too, but only from the top of a track. */
-export const backToPrevious = () => invoke<void>('back_to_previous');
+export const backToPrevious = () => invokePlayback<void>('back_to_previous');
 export const toggleShuffle = () => invoke<void>('toggle_shuffle');
 /** Set the playing queue's shuffle outright (the page shuffle menu), rather than cycling it. */
 export const setShuffle = (mode: 'off' | 'on' | 'dynamic') => invoke<void>('set_shuffle', { mode });
 export const setRepeat = (mode: RepeatMode) => invoke<void>('set_repeat', { mode });
-export const togglePause = () => invoke<void>('toggle_pause');
-export const seek = (position: number) => invoke<void>('seek', { position });
-export const setVolume = (volume: number) => invoke<void>('set_volume', { volume });
+export const togglePause = () => invokePlayback<void>('toggle_pause');
+export const seek = (position: number) => invokePlayback<void>('seek', { position });
+export const setVolume = (volume: number) => invokePlayback<void>('set_volume', { volume });
 export const setKaraoke = (enabled: boolean) => invoke<void>('set_karaoke', { enabled });
 /** Microsoft's permalink for the latest x64 VC++ runtime (karaoke's ONNX Runtime needs >= 14.44). */
 export const VC_REDIST_URL = 'https://aka.ms/vc14/vc_redist.x64.exe';
@@ -1004,7 +1021,7 @@ export const playPlaylist = (
 	 *  shuffle decides. */
 	dynamic?: boolean
 ) =>
-	invoke<void>('play_playlist', { items, start, sourceId, sourceName, shuffle, continuation, dynamic });
+	invokePlayback<void>('play_playlist', { items, start, sourceId, sourceName, shuffle, continuation, dynamic });
 /**
  * Start a radio: an endless YouTube-generated queue seeded on this item. `id` is the videoId
  * (song) or browseId/playlistId (everything else) — Rust resolves it to a radio playlist, so the
@@ -1019,7 +1036,7 @@ export const startRadio = (
 	id: string,
 	name?: string,
 	start?: number
-) => invoke<void>('start_radio', { kind, id, name, start });
+) => invokePlayback<void>('start_radio', { kind, id, name, start });
 export const getAlbum = (id: string) => invoke<AlbumPage>('get_album', { id });
 export const getArtist = (id: string) => invoke<ArtistPage>('get_artist', { id });
 /** Other artists' releases this one is featured on (#456). `songsId` is the page's `topSongsId`. */
@@ -1940,7 +1957,7 @@ export const dlnaSearchPlaylists = (serverId: string, folder: string, offset: nu
 export const dlnaPlaylistCover = (id: string) =>
 	invoke<string | null>('dlna_playlist_cover', { id });
 export const dlnaPlayServerPlaylist = (serverId: string, folder: string, speakerId: string) =>
-	invoke<number>('dlna_play_server_playlist', { serverId, folder, speakerId });
+	invokeDlna<number>('dlna_play_server_playlist', { serverId, folder, speakerId });
 export interface DlnaNativeQueue {
 	uri: string;
 	speaker: string;
@@ -1953,11 +1970,11 @@ export interface DlnaNativeQueue {
 }
 export const dlnaNativeQueueStatus = () => invoke<DlnaNativeQueue | null>('dlna_native_queue_status');
 export const dlnaNativeQueueControl = (uri: string, action: string, value?: number) =>
-	invoke<void>('dlna_native_queue_control', { uri, action, value: value ?? null });
+	invokeDlna<void>('dlna_native_queue_control', { uri, action, value: value ?? null });
 export const dlnaPlayServerTrack = (serverId: string, folder: string, offset: number, trackId: string, speakerId: string) =>
-	invoke<boolean | null>('dlna_play_server_track', { serverId, folder, offset, trackId, speakerId });
+	invokeDlna<boolean | null>('dlna_play_server_track', { serverId, folder, offset, trackId, speakerId });
 export const dlnaAddRenderer = (location: string) => invoke<DlnaRenderer>('dlna_add_renderer', { location });
-export const dlnaSelect = (udn: string) => invoke<void>('dlna_select', { udn });
+export const dlnaSelect = (udn: string) => invokeDlna<void>('dlna_select', { udn });
 export interface DlnaMemberVolume {
 	id: string;
 	name: string;
@@ -1967,7 +1984,7 @@ export interface DlnaMemberVolume {
 export const dlnaGroupVolumes = (udn: string, add?: string) =>
 	invoke<DlnaMemberVolume[]>('dlna_group_volumes', { udn, add: add ?? null });
 export const dlnaSetMemberVolume = (udn: string, memberId: string, volume: number) =>
-	invoke<number>('dlna_set_member_volume', { udn, memberId, volume });
+	invokeDlna<number>('dlna_set_member_volume', { udn, memberId, volume });
 export interface DlnaAutonomousStatus {
 	supported: boolean;
 	name: string | null;
@@ -1975,8 +1992,8 @@ export interface DlnaAutonomousStatus {
 }
 export const dlnaAutonomousStatus = () => invoke<DlnaAutonomousStatus>('dlna_autonomous_status');
 export const dlnaAutonomousStart = (udn: string, count: number) =>
-	invoke<number>('dlna_autonomous_start', { udn, count });
-export const dlnaAutonomousStop = () => invoke<void>('dlna_autonomous_stop');
+	invokeDlna<number>('dlna_autonomous_start', { udn, count });
+export const dlnaAutonomousStop = () => invokeDlna<void>('dlna_autonomous_stop');
 export const onDlnaOutput = (cb: (renderer: DlnaRenderer | null) => void) =>
 	listen<DlnaRenderer | null>('dlna-output', (e) => cb(e.payload));
 export const onLinkState = (cb: (s: LinkState) => void): Promise<UnlistenFn> =>

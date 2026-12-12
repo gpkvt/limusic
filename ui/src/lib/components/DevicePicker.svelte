@@ -239,8 +239,12 @@
 					? 'text-muted-foreground hover:text-foreground'
 					: 'text-primary'}`}
 		aria-label={library && !selected && !remotePlayer ? 'Select speaker' : label}
+		aria-busy={switching}
 	>
-		{#if selected}
+		{#if switching}
+			<span class="size-4 shrink-0 rounded-full border-2 border-current border-r-transparent animate-spin motion-reduce:animate-none" aria-hidden="true"></span>
+			<span class="truncate" role="status">{t('common.loading')}</span>
+		{:else if selected}
 			<HugeiconsIcon icon={VolumeHighIcon} class="size-4 shrink-0" />
 			<span class="truncate">{selected.name}</span>
 		{:else if remotePlayer}
