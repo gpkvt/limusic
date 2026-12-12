@@ -25,7 +25,6 @@
 	let renderers = $state<api.DlnaRenderer[]>([]);
 	let scanning = $state(false);
 	let scanError = $state('');
-	let manualLocation = $state('');
 	let switching = $state(false);
 	const selected = $derived(playback.dlna);
 	const canMix = $derived(
@@ -124,7 +123,7 @@
 		untrack(() => { void refreshRenderers(); });
 		// Speakers can wake or rejoin a native group while the picker is open.
 		const timer = setInterval(() => {
-			if (!manualLocation.trim() && !mixerOpen) void refreshRenderers();
+			if (!mixerOpen) void refreshRenderers();
 		}, 15000);
 		return () => clearInterval(timer);
 	});
@@ -136,18 +135,6 @@
 		try { await api.dlnaSelect(udn); }
 		catch (e) { toast.error(String(e)); }
 		finally { switching = false; }
-	}
-
-	async function addRenderer() {
-		if (!manualLocation.trim() || scanning) return;
-		scanning = true;
-		try {
-			const d = await api.dlnaAddRenderer(manualLocation.trim());
-			renderers = [...renderers.filter((r) => r.udn !== d.udn), d];
-			manualLocation = '';
-			scanError = '';
-		} catch (e) { scanError = String(e); }
-		finally { scanning = false; }
 	}
 
 	async function playOn(deviceId: string) {
@@ -204,7 +191,7 @@
 	{#snippet mixer()}
 		{#if mixerOpen}
 			<div class="ml-8 mr-1 my-1 rounded-lg border p-2.5">
-				{#if mixBusy}<p class="mb-2 text-xs text-muted-foreground" role="status">Reading speaker volumes…</p>{/if}
+				{#if mixBusy}<p class="mb-2 text-xs text-muted-foreground" role="status">Discovering group members and reading volumes…</p>{/if}
 					<p class="mb-2 text-xs text-muted-foreground">Adjust physical speakers separately. Add only speakers that are members of this group.</p>
 						{#each members as member (member.id)}
 							<div class="mb-2">
@@ -324,10 +311,6 @@
 			{/if}
 			{#if !scanning && renderers.length === 0}<p class="px-2.5 text-xs text-muted-foreground">No speakers found. Wake the speaker or check its DLNA service; discovery retries while this menu is open.</p>{/if}
 			{#if scanError}<p class="break-words px-2.5 text-xs text-destructive">{scanError}</p>{/if}
-			<form class="flex gap-1 px-2.5 py-1" onsubmit={(e) => { e.preventDefault(); void addRenderer(); }}>
-				<input class="min-w-0 flex-1 rounded border bg-background px-2 text-xs" aria-label="DLNA device description URL" placeholder="http://speaker/description.xml" bind:value={manualLocation} />
-				<Button size="sm" variant="outline" type="submit" disabled={scanning || !manualLocation.trim()}>Add</Button>
-			</form>
 
 		</div>
 		<div class="border-t p-1.5">
