@@ -273,6 +273,10 @@ fn saved_output(value: Option<&str>) -> Option<(String, String)> {
     (!udn.is_empty() && !location.is_empty()).then_some((udn, location))
 }
 
+fn startup_already_playing(state: &str, current_uri: &str, requested_uri: &str) -> bool {
+    state == "PLAYING" && !requested_uri.is_empty() && current_uri == requested_uri
+}
+
 fn startup_quiet(elapsed: Duration) -> bool {
     elapsed < STARTUP_QUIET
 }
@@ -2090,7 +2094,34 @@ impl AppState {
             relay.shutdown().await;
             anyhow::bail!("Playback superseded");
         }
-        if let Err(error) = renderer.play().await {
+        // Some renderers start decoding immediately on SetAVTransportURI. Sending Play
+        // again can restart the decoder and fade the same track in a second time.
+        let already_playing = tokio::time::timeout(Duration::from_secs(2), async {
+            let state = renderer.state().await?;
+            let uri = renderer.current_uri().await?;
+            Ok::<_, anyhow::Error>(startup_already_playing(&state, &uri, relay.url()))
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false);
+        if self.generation.load(Ordering::SeqCst) != gen || !self.dlna_wants_playback(gen) {
+            if renderer.current_uri().await.ok().as_deref() == Some(relay.url()) {
+                let _ = renderer.stop().await;
+            }
+            relay.shutdown().await;
+            anyhow::bail!("Playback superseded");
+        }
+        let play_result = if already_playing {
+            tracing::info!(
+                generation = gen,
+                "DLNA: renderer already playing loaded URI; skipping Play"
+            );
+            Ok(())
+        } else {
+            renderer.play().await
+        };
+        if let Err(error) = play_result {
             // Some renderers accept the URI without metadata but reject Play (716).
             // Retry only for that explicit resource rejection and only while we own the URI.
             let retry = error.to_string().contains("716")
@@ -2554,6 +2585,17 @@ mod tests {
             saved_output(Some(r#"["uuid:a","http://192.168.1.2/desc"]"#)),
             Some(("uuid:a".into(), "http://192.168.1.2/desc".into()))
         );
+    }
+
+    #[test]
+    fn startup_skips_play_only_for_the_loaded_playing_uri() {
+        let uri = "http://speaker-test/track.mp3";
+        assert!(startup_already_playing("PLAYING", uri, uri));
+        assert!(!startup_already_playing("STOPPED", uri, uri));
+        assert!(!startup_already_playing("TRANSITIONING", uri, uri));
+        assert!(!startup_already_playing("PLAYING", "", uri));
+        assert!(!startup_already_playing("PLAYING", "other", uri));
+        assert!(!startup_already_playing("PLAYING", "", ""));
     }
 
     #[test]
