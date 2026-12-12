@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicI64;
 
 pub(super) struct Output {
     active: AtomicBool,
+    restore_cancelled: AtomicBool,
     group_mixer: Mutex<Option<limusic_dlna::libratone_volume::Mixer>>,
     #[cfg(target_os = "linux")]
     volume_selection: AtomicU64,
@@ -36,6 +37,7 @@ impl Default for Output {
     fn default() -> Self {
         Self {
             active: AtomicBool::new(false),
+            restore_cancelled: AtomicBool::new(false),
             group_mixer: Mutex::new(None),
             #[cfg(target_os = "linux")]
             volume_selection: AtomicU64::new(0),
@@ -260,10 +262,16 @@ impl Session {
 
 const MANUAL: &str = "dlna_manual_locations";
 const KNOWN: &str = "dlna_known_renderers";
+const LAST_OUTPUT: &str = "dlna_last_output";
 const MAX_KNOWN: usize = 16;
 const MAX_MP3: u64 = 128 * 1024 * 1024;
 const STARTUP_QUIET: Duration = Duration::from_secs(3);
 const STARTUP_SETTLE: Duration = Duration::from_secs(8);
+
+fn saved_output(value: Option<&str>) -> Option<(String, String)> {
+    let (udn, location): (String, String) = serde_json::from_str(value?).ok()?;
+    (!udn.is_empty() && !location.is_empty()).then_some((udn, location))
+}
 
 fn startup_quiet(elapsed: Duration) -> bool {
     elapsed < STARTUP_QUIET
@@ -480,6 +488,8 @@ impl AppState {
                 std::fs::OpenOptions::new().write(true).create_new(true).open(root.join("stop"));
             anyhow::bail!("Playback superseded");
         }
+        // A successful detached handoff also counts as the last chosen remote speaker.
+        self.remember_dlna_output(Some(&renderer));
         session.renderer = None;
         self.dlna.active.store(false, Ordering::SeqCst);
         let _ = self.app.emit("dlna-output", Option::<Renderer>::None);
@@ -1486,6 +1496,110 @@ impl AppState {
         Ok(device)
     }
 
+    fn remember_dlna_output(&self, renderer: Option<&Renderer>) {
+        let value = renderer
+            .and_then(|r| serde_json::to_string(&(&r.udn, r.description_url())).ok())
+            .unwrap_or_default();
+        if let Err(error) = self.db.try_set_setting(LAST_OUTPUT, &value) {
+            tracing::warn!(%error, "Could not remember DLNA output");
+        }
+    }
+
+    pub(crate) fn cancel_dlna_restore(&self) {
+        self.dlna.restore_cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn forget_dlna_output(&self) {
+        self.cancel_dlna_restore();
+        self.remember_dlna_output(None);
+    }
+
+    fn can_restore_dlna(&self) -> bool {
+        !self.dlna.restore_cancelled.load(Ordering::SeqCst)
+            && self.generation.load(Ordering::SeqCst) == 0
+            && !self.dlna_active()
+            && !self.showing_remote()
+            && !self.current_loading()
+            && self.player.is_idle()
+    }
+
+    /// Restore the selected endpoint, not the speaker's playback session. Returning false
+    /// suppresses startup autoplay if the remembered destination is unavailable or in use.
+    pub(crate) async fn restore_dlna_output(&self) -> bool {
+        let Some((udn, location)) = saved_output(self.db.get_setting(LAST_OUTPUT).as_deref())
+        else {
+            return self.can_restore_dlna();
+        };
+        if !self.can_restore_dlna() {
+            return false;
+        }
+        let direct =
+            tokio::time::timeout(Duration::from_secs(3), limusic_dlna::renderer_at(&location))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .filter(|r| r.udn == udn);
+        let renderer = match direct {
+            Some(renderer) => Some(renderer),
+            None if self.can_restore_dlna() => {
+                tokio::time::timeout(Duration::from_secs(8), self.dlna_discover())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(|d| d.renderers.into_iter().find(|r| r.udn == udn))
+            }
+            None => None,
+        };
+        let Some(renderer) = renderer else {
+            tracing::info!("Remembered DLNA output unavailable; leaving local playback selected");
+            return false;
+        };
+        // Query only RenderingControl, and AVTransport state for the existing opt-in autoplay.
+        // Never stop, start, or replace a stream during reconnection.
+        let volume = tokio::time::timeout(Duration::from_secs(2), renderer.volume())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(50);
+        let idle = if self.db.get_setting("play_on_start").as_deref() == Some("true") {
+            tokio::time::timeout(Duration::from_secs(2), renderer.state())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|s| matches!(s.as_str(), "STOPPED" | "NO_MEDIA_PRESENT"))
+        } else {
+            false
+        };
+        let _switch = self.dlna.switch.lock().await;
+        let _reload = self.reload_mutex.lock().await;
+        if !self.can_restore_dlna() || self.lt.in_room().await {
+            return false;
+        }
+        let (speed, semitones, reverb) = self.player.playback_params();
+        if speed != 1.0 || semitones != 0 || reverb.enabled || self.karaoke_active() {
+            return false;
+        }
+        let mut session = self.dlna.session.lock().await;
+        if !self.can_restore_dlna() || session.renderer.is_some() {
+            return false;
+        }
+        session.renderer = Some(renderer.clone());
+        self.dlna.active.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        self.dlna.volume_selection.fetch_add(1, Ordering::SeqCst);
+        self.dlna.volume.store(volume as i64, Ordering::Relaxed);
+        self.remember_dlna_output(Some(&renderer));
+        let _ = self.app.emit("dlna-output", session.renderer.clone());
+        let _ = self.app.emit("volume", self.output_volume());
+        drop(session);
+        let mut devices = self.dlna.devices.lock().await;
+        if !devices.iter().any(|r| r.udn == renderer.udn) {
+            devices.push(renderer.clone());
+        }
+        tracing::info!(speaker = %renderer.name, "Restored last DLNA output");
+        idle
+    }
+
     /// The device picker hands over the queue, not its contents. A paused queue stays paused.
     /// No new local audio starts unless the old relay has been released.
     pub(crate) async fn dlna_select(
@@ -1493,6 +1607,7 @@ impl AppState {
         udn: Option<&str>,
         resume: bool,
     ) -> Result<(), String> {
+        self.cancel_dlna_restore();
         let _switch = self.dlna.switch.lock().await;
         let target = match udn {
             Some(id) => {
@@ -1517,6 +1632,9 @@ impl AppState {
             None => None,
         };
         if self.dlna_selected().await.as_ref().map(|r| r.udn.as_str()) == udn {
+            if udn.is_none() {
+                self.remember_dlna_output(None);
+            }
             return Ok(());
         }
         // The independent relay may hold the fixed LAN port. Stop it explicitly before
@@ -1556,6 +1674,7 @@ impl AppState {
         #[cfg(target_os = "linux")]
         self.dlna.volume_selection.fetch_add(1, Ordering::SeqCst);
         self.dlna.active.store(session.renderer.is_some(), Ordering::SeqCst);
+        self.remember_dlna_output(session.renderer.as_ref());
         if let Some(renderer) = &session.renderer {
             // Never push the computer's volume to a newly selected speaker.
             let volume = renderer.volume().await.unwrap_or(50);
@@ -2423,6 +2542,18 @@ mod tests {
         assert!(clock.observe(2, true, Some(0.0), at(25)));
         assert!(clock.observe(0, true, None, at(26))); // replay
         assert_eq!(clock.heard, 0.0);
+    }
+
+    #[test]
+    fn remembered_output_requires_a_complete_identity() {
+        assert_eq!(saved_output(None), None);
+        assert_eq!(saved_output(Some("")), None);
+        assert_eq!(saved_output(Some(r#"["uuid:a",""]"#)), None);
+        assert_eq!(saved_output(Some(r#"["","http://192.168.1.2/desc"]"#)), None);
+        assert_eq!(
+            saved_output(Some(r#"["uuid:a","http://192.168.1.2/desc"]"#)),
+            Some(("uuid:a".into(), "http://192.168.1.2/desc".into()))
+        );
     }
 
     #[test]

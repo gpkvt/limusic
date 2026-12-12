@@ -258,7 +258,7 @@
 					: t('player.devices_this_computer_hint'),
 				here,
 				switching,
-				() => (here ? (open = false) : playOn(''))
+				() => playOn('')
 			)}
 			{#each link.devices as d (d.id)}
 				{@render row(

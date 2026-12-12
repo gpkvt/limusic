@@ -3088,12 +3088,14 @@ pub async fn link_continue_here(state: St<'_>) -> Result<(), String> {
 /// The device picker: play on a linked device, or on this desktop when `device_id` is empty.
 #[tauri::command]
 pub async fn link_play_on(state: St<'_>, device_id: String) -> Result<(), String> {
+    state.cancel_dlna_restore();
     if state.dlna_active() {
         if device_id.is_empty() {
             return state.inner().clone().dlna_select(None, true).await;
         }
         return Err("Select This computer before handing playback to a linked device".into());
     }
+    state.forget_dlna_output();
     state.inner().clone().link_play_on(device_id).await;
     Ok(())
 }
