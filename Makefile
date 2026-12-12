@@ -1,6 +1,6 @@
 # Linux developer build; no system packages or release signing are installed.
 .DEFAULT_GOAL := install
-.PHONY: all install appimage bundle bundle-restart repair restart update help
+.PHONY: all install appimage bundle bundle-restart repair restart update pull help
 
 all: install
 
@@ -15,13 +15,16 @@ export PR_NUMBER
 # fnm must be on PATH with Node 22 installed.
 NODE_BUILD := fnm exec --using=22 --
 
-install:
+pull:
+	bash scripts/update-and-replace.sh --pull-only
+
+install: pull
 	$(NODE_BUILD) python3 scripts/local-appimage.py --install
 
-restart:
+restart: pull
 	$(NODE_BUILD) python3 scripts/local-appimage.py --install --restart
 
-appimage:
+appimage: pull
 	$(NODE_BUILD) python3 scripts/local-appimage.py
 
 # Retry packaging and installation of an already compiled release binary.
@@ -34,8 +37,7 @@ bundle-restart:
 repair:
 	bash scripts/update-and-replace.sh
 
-update:
-	bash scripts/update-and-replace.sh --update
+update: restart
 
 help:
-	@printf '%s\n' 'make          Build, repair and atomically replace the installed AppImage' 'make restart  Reuse a current build or rebuild, stop, replace and relaunch' 'make appimage Build and repair only' 'make bundle  Retry packaging and installation without recompiling' 'make bundle-restart  Package the existing binary, replace and restart' 'make repair   Repack existing AppDir, replace and restart (no build)' 'make update   Fast-forward the fork, build if needed, replace and restart' 'APPIMAGE_DEST=... overrides the running AppImage path' 'CARGO_TARGET_DIR=... reuses an existing Cargo build cache' 'PR_NUMBER=... overrides the fork PR version suffix for new builds' 'Build targets require fnm with Node.js 22 installed'
+	@printf '%s\n' 'make          Build, repair and atomically replace the installed AppImage' 'make restart  Reuse a current build or rebuild, stop, replace and relaunch' 'make appimage Build and repair only' 'make bundle  Retry packaging and installation without recompiling' 'make bundle-restart  Package the existing binary, replace and restart' 'make repair   Repack existing AppDir, replace and restart (no build)' 'make update   Fast-forward the fork, build if needed, replace and restart' 'APPIMAGE_DEST=... overrides the running AppImage path' 'CARGO_TARGET_DIR=... reuses an existing Cargo build cache' 'PR_NUMBER=... overrides the fork PR version suffix for new builds' 'Full builds fast-forward origin/master first; local tracked changes or divergent commits stop the build' 'Build targets require fnm with Node.js 22 installed'
