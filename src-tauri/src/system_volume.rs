@@ -52,11 +52,7 @@ fn parse_sample(sink: &str, data: &str) -> Option<Sample> {
         .collect::<Option<Vec<_>>>()?;
     let mean = raw.iter().sum::<u64>() as f64 / raw.len() as f64;
     let volume = (mean * 100.0 / 65536.0).round() as i64;
-    Some(Sample {
-        sink: sink.to_string(),
-        volume,
-        muted: item["mute"].as_bool()?,
-    })
+    Some(Sample { sink: sink.to_string(), volume, muted: item["mute"].as_bool()? })
 }
 
 #[derive(Clone)]
