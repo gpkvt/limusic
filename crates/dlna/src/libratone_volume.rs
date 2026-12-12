@@ -4,12 +4,15 @@
 use super::{lan_address, renderer_at, Renderer};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Serialize;
+use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::time::{timeout, timeout_at, Instant};
 
 const CONTROL_PORT: u16 = 7777;
+const ZONE_PORT: u16 = 1800;
+const ZONE_MULTICAST: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const REPLY_PORT: u16 = 7778;
 const NOTIFICATION_PORT: u16 = 3333;
 const ACK_PORT: u16 = 3334;
@@ -64,6 +67,60 @@ fn command_name(command: u16) -> &'static str {
 
 fn parse_volume(value: &str) -> Option<u8> {
     value.parse::<u8>().ok().filter(|v| *v <= 100)
+}
+
+// Libratone announces physical devices separately from DLNA, including their ZoneID.
+// Reference: https://loxwiki.atlassian.net/wiki/spaces/LOX/pages/1579648173
+fn zone_member(data: &[u8], peer: IpAddr, zone: &str) -> Option<Ipv4Addr> {
+    let IpAddr::V4(ip) = peer else { return None };
+    if !lan_address(ip) || zone.is_empty() {
+        return None;
+    }
+    let text = std::str::from_utf8(data).ok()?;
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "NOTIFY * HTTP/1.1" {
+        return None;
+    }
+    let mut advertised = None;
+    let mut group = None;
+    let mut alive = false;
+    let mut port = false;
+    for line in lines {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        let value = value.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "ipaddr" => advertised = value.parse::<Ipv4Addr>().ok(),
+            "zoneid" => group = Some(value),
+            "nts" => alive = value.eq_ignore_ascii_case("ssdp-alive"),
+            "port" => port = value == "7777",
+            _ => {}
+        }
+    }
+    (alive && port && advertised == Some(ip) && group == Some(zone)).then_some(ip)
+}
+
+async fn discover_zone(local: Ipv4Addr, zone: &str) -> Result<Vec<Ipv4Addr>> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&std::net::SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, ZONE_PORT).into())?;
+    socket.join_multicast_v4(&ZONE_MULTICAST, &local)?;
+    socket.set_nonblocking(true)?;
+    let socket = UdpSocket::from_std(socket.into())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut members = Vec::new();
+    let mut buf = [0; 4096];
+    while let Ok(result) = timeout_at(deadline, socket.recv_from(&mut buf)).await {
+        let (len, peer) = result?;
+        if let Some(ip) = zone_member(&buf[..len], peer.ip(), zone) {
+            if ip != local && !members.contains(&ip) {
+                members.push(ip);
+                if members.len() >= LIMIT {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(members)
 }
 
 fn local_for(ip: Ipv4Addr) -> Result<Ipv4Addr> {
@@ -168,6 +225,7 @@ pub struct MemberVolume {
 struct Member {
     row: MemberVolume,
     serial: String,
+    automatic: bool,
 }
 
 pub struct Mixer {
@@ -227,6 +285,7 @@ impl Mixer {
         self.members.push(Member {
             row: MemberVolume { id: ip.to_string(), name, address: ip, volume: Some(volume) },
             serial,
+            automatic: false,
         });
         Ok(())
     }
@@ -234,6 +293,25 @@ impl Mixer {
     pub async fn refresh(&mut self) -> Result<Vec<MemberVolume>> {
         if !self.members.iter().any(|m| m.row.address == self.leader) {
             self.add(self.leader).await?;
+        }
+        // Listen only while the mixer is being refreshed; never scan arbitrary LAN hosts.
+        // Match the exact advertised group name and verify each physical speaker over UDP.
+        if let Ok(addresses) = discover_zone(self.local, &self.name).await {
+            if addresses.contains(&self.leader) {
+                // A fresh leader announcement confirms that this discovery window is useful.
+                // Keep manual entries; automatically discovered members must announce this zone.
+                self.members.retain(|m| !m.automatic || addresses.contains(&m.row.address));
+            }
+            for address in addresses {
+                if self.members.iter().any(|m| m.row.address == address) {
+                    continue;
+                }
+                if self.add(address).await.is_ok() {
+                    if let Some(member) = self.members.last_mut() {
+                        member.automatic = true;
+                    }
+                }
+            }
         }
         for member in &mut self.members {
             let result = async {
@@ -268,6 +346,17 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zone_announcements_require_exact_group_and_source() {
+        let ip = Ipv4Addr::new(192, 168, 1, 42);
+        let frame = b"NOTIFY * HTTP/1.1\r\nNTS: ssdp-alive\r\nPORT: 7777\r\nZoneID: LINK Room\r\nIPAddr: 192.168.1.42\r\n";
+        assert_eq!(zone_member(frame, ip.into(), "LINK Room"), Some(ip));
+        assert_eq!(zone_member(frame, ip.into(), "LINK Other"), None);
+        assert_eq!(zone_member(frame, Ipv4Addr::new(192, 168, 1, 43).into(), "LINK Room"), None);
+        assert_eq!(zone_member(frame, ip.into(), ""), None);
+        assert_eq!(zone_member(b"garbage", ip.into(), "LINK Room"), None);
+    }
 
     #[test]
     fn wire_format_is_bounded_and_big_endian() {
