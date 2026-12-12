@@ -1526,20 +1526,19 @@ impl AppState {
     /// Restore the selected endpoint, not the speaker's playback session. Returning false
     /// suppresses startup autoplay if the remembered destination is unavailable or in use.
     pub(crate) async fn restore_dlna_output(&self) -> bool {
-        let Some((udn, location)) = saved_output(self.db.get_setting(LAST_OUTPUT).as_deref()) else {
+        let Some((udn, location)) = saved_output(self.db.get_setting(LAST_OUTPUT).as_deref())
+        else {
             return self.can_restore_dlna();
         };
         if !self.can_restore_dlna() {
             return false;
         }
-        let direct = tokio::time::timeout(
-            Duration::from_secs(3),
-            limusic_dlna::renderer_at(&location),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .filter(|r| r.udn == udn);
+        let direct =
+            tokio::time::timeout(Duration::from_secs(3), limusic_dlna::renderer_at(&location))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .filter(|r| r.udn == udn);
         let renderer = match direct {
             Some(renderer) => Some(renderer),
             None if self.can_restore_dlna() => {
