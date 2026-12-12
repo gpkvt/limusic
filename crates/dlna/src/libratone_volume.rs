@@ -11,6 +11,8 @@ use tokio::time::{timeout, timeout_at, Instant};
 
 const CONTROL_PORT: u16 = 7777;
 const REPLY_PORT: u16 = 7778;
+const NOTIFICATION_PORT: u16 = 3333;
+const ACK_PORT: u16 = 3334;
 const VOLUME: u16 = 64;
 const NAME: u16 = 90;
 const SERIAL: u16 = 769;
@@ -39,6 +41,19 @@ fn reply(data: &[u8], command: u16) -> Option<&str> {
     (!value.is_empty() && !value.chars().any(char::is_control)).then_some(value)
 }
 
+fn valid_frame(data: &[u8]) -> bool {
+    data.len() >= 10 && data.len() == 10 + u16::from_be_bytes([data[8], data[9]]) as usize
+}
+
+fn command_name(command: u16) -> &'static str {
+    match command {
+        SERIAL => "serial number request",
+        NAME => "device name request",
+        VOLUME => "volume request",
+        _ => "request",
+    }
+}
+
 fn parse_volume(value: &str) -> Option<u8> {
     value.parse::<u8>().ok().filter(|v| *v <= 100)
 }
@@ -56,37 +71,69 @@ fn local_for(ip: Ipv4Addr) -> Result<Ipv4Addr> {
 
 struct Client {
     ip: Ipv4Addr,
-    socket: UdpSocket,
+    sender: UdpSocket,
+    replies: UdpSocket,
+    notifications: UdpSocket,
 }
 
 impl Client {
     async fn open(ip: Ipv4Addr, local: Ipv4Addr) -> Result<Self> {
         ensure!(local_for(ip)? == local, "Speaker uses a different network interface");
-        let socket = UdpSocket::bind((local, REPLY_PORT))
+        // Match the reference controller's separate sender and fixed listeners.
+        let sender = UdpSocket::bind((local, 0)).await?;
+        let replies = UdpSocket::bind((local, REPLY_PORT))
             .await
             .context("Cannot bind Libratone reply port 7778; close other speaker controllers")?;
-        Ok(Self { ip, socket })
+        let notifications = UdpSocket::bind((local, NOTIFICATION_PORT)).await.context(
+            "Cannot bind Libratone notification port 3333; close other speaker controllers",
+        )?;
+        Ok(Self { ip, sender, replies, notifications })
     }
 
     async fn send(&self, command: u16, write: bool, value: &[u8]) -> Result<()> {
         let nonce = rand::random::<u16>().max(1);
         let bytes = packet(command, write, value, nonce);
-        self.socket.send_to(&bytes, (self.ip, CONTROL_PORT)).await?;
+        self.sender.send_to(&bytes, (self.ip, CONTROL_PORT)).await?;
         Ok(())
     }
 
     async fn get(&self, command: u16) -> Result<String> {
         self.send(command, false, &[]).await?;
         let end = Instant::now() + WAIT;
-        let mut bytes = [0; 1024];
+        let mut result = [0; 1024];
+        let mut notification = [0; 1024];
+        let mut direct = [0; 1024];
+        let mut received = 0usize;
         loop {
-            let (len, peer) = timeout_at(end, self.socket.recv_from(&mut bytes))
-                .await
-                .context("Libratone did not answer")??;
-            if peer.ip() == IpAddr::V4(self.ip) {
-                if let Some(value) = reply(&bytes[..len], command) {
-                    return Ok(value.to_string());
+            let (len, peer, source) = timeout_at(end, async {
+                tokio::select! {
+                    r = self.replies.recv_from(&mut result) => r.map(|(n, p)| (n, p, 0)),
+                    r = self.notifications.recv_from(&mut notification) => r.map(|(n, p)| (n, p, 1)),
+                    r = self.sender.recv_from(&mut direct) => r.map(|(n, p)| (n, p, 2)),
                 }
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "Libratone {} did not answer {} ({} packets from speaker; check LAN UDP 7778/3333)",
+                    self.ip, command_name(command), received
+                )
+            })??;
+            if peer.ip() != IpAddr::V4(self.ip) {
+                continue;
+            }
+            received += 1;
+            let data = match source {
+                0 => &result[..len],
+                1 => &notification[..len],
+                _ => &direct[..len],
+            };
+            if source == 1 && valid_frame(data) {
+                let ack = packet(0, true, &[], rand::random::<u16>().max(1));
+                self.sender.send_to(&ack, (self.ip, ACK_PORT)).await?;
+            }
+            if let Some(value) = reply(data, command) {
+                return Ok(value.to_string());
             }
         }
     }
@@ -221,6 +268,16 @@ mod tests {
             packet(VOLUME, true, b"25", 0x1234),
             [0xaa, 0xaa, 2, 0, 64, 0, 0x12, 0x34, 0, 2, b'2', b'5']
         );
+    }
+
+    #[test]
+    fn notification_ack_requires_a_complete_frame() {
+        let data = packet(VOLUME, true, b"42", 1);
+        assert!(valid_frame(&data));
+        assert!(!valid_frame(&data[..9]));
+        assert!(!valid_frame(&data[..11]));
+        assert_eq!(command_name(SERIAL), "serial number request");
+        assert_eq!(command_name(VOLUME), "volume request");
     }
 
     #[test]
