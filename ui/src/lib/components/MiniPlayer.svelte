@@ -34,6 +34,8 @@
 	import * as api from '$lib/api';
 	import {
 		playback,
+		transportPress,
+		transportPending,
 		commitVolume,
 		cycleRepeat,
 		dragVolume,
@@ -178,17 +180,17 @@
 			/>
 			<Marquee text={now?.artists ?? ''} class="text-xs leading-snug text-muted-foreground" />
 			<div class="mt-1 flex items-center gap-1">
-				<button class={panelBtn} onclick={() => api.prevTrack()} aria-label={t('a11y.previous')}>
+				<button class={panelBtn} onclick={() => transportPress('previous')} data-dlna-transport aria-busy={transportPending.previous} aria-label={t('a11y.previous')}>
 					<HugeiconsIcon icon={PreviousIcon} class="h-4 w-4" />
 				</button>
 				<button
 					class="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-primary text-primary-foreground transition-colors hover:bg-primary/80"
-					onclick={() => api.togglePause()}
+					onclick={() => transportPress('toggle')} data-dlna-transport aria-busy={transportPending.toggle}
 					aria-label={playback.paused ? t('player.play') : t('player.pause')}
 				>
 					<HugeiconsIcon icon={PauseIcon} altIcon={PlayIcon} showAlt={playback.paused} class="h-4 w-4" />
 				</button>
-				<button class={panelBtn} onclick={() => api.nextTrack()} aria-label={t('a11y.next')}>
+				<button class={panelBtn} onclick={() => transportPress('next')} data-dlna-transport aria-busy={transportPending.next} aria-label={t('a11y.next')}>
 					<HugeiconsIcon icon={NextIcon} class="h-4 w-4" />
 				</button>
 				{#if likeable}
@@ -365,7 +367,7 @@
 			</div>
 
 			<div class="flex items-center gap-2">
-				<button class={artBtn} onclick={() => api.prevTrack()} aria-label={t('a11y.previous')}>
+				<button class={artBtn} onclick={() => transportPress('previous')} data-dlna-transport aria-busy={transportPending.previous} aria-label={t('a11y.previous')}>
 					<HugeiconsIcon icon={PreviousIcon} class="h-4 w-4" />
 				</button>
 				{#if now?.live}
@@ -396,7 +398,7 @@
 						/>
 					</div>
 				{/if}
-				<button class={artBtn} onclick={() => api.nextTrack()} aria-label={t('a11y.next')}>
+				<button class={artBtn} onclick={() => transportPress('next')} data-dlna-transport aria-busy={transportPending.next} aria-label={t('a11y.next')}>
 					<HugeiconsIcon icon={NextIcon} class="h-4 w-4" />
 				</button>
 			</div>
@@ -475,7 +477,7 @@
 				{/if}
 				<button
 					class="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-primary text-primary-foreground transition-colors hover:bg-primary/80"
-					onclick={() => api.togglePause()}
+					onclick={() => transportPress('toggle')} data-dlna-transport aria-busy={transportPending.toggle}
 					aria-label={playback.paused ? t('player.play') : t('player.pause')}
 				>
 					<!-- HugeiconsIcon freezes `icon` at mount, so the swap has to go through
@@ -523,3 +525,11 @@
 		</div>
 	{/if}
 </div>
+
+<style>
+	:global(button[data-dlna-transport][aria-busy='true']) {
+		outline: 2px solid var(--primary);
+		outline-offset: 3px;
+		cursor: progress;
+	}
+</style>

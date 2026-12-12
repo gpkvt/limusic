@@ -50,6 +50,29 @@ export const playback = $state({
 	rating: 'indifferent' as Rating
 });
 
+// Pending intent is separate from the confirmed playback state. Shared by the controls
+// in this webview; the backend remains authoritative about what the speaker actually did.
+export const transportPending = $state({ previous: false, toggle: false, next: false });
+type TransportAction = keyof typeof transportPending;
+
+export async function transportPress(action: TransportAction): Promise<void> {
+	const command = { previous: api.prevTrack, toggle: api.togglePause, next: api.nextTrack }[action];
+	if (!playback.dlna) {
+		await command().catch((e) => toast.error(String(e)));
+		return;
+	}
+	if (transportPending[action]) return;
+	transportPending[action] = true;
+	try {
+		await command();
+	} catch (e) {
+		toast.error(String(e));
+	} finally {
+		// A brief minimum highlight also acknowledges a fast command without a looping animation.
+		setTimeout(() => { transportPending[action] = false; }, 180);
+	}
+}
+
 /**
  * The full-window now-playing view (NowPlaying.svelte): big artwork, plus the Queue/Lyrics/Comments tabs.
  * It lives here rather than in the layout because starting something playing opens it, and every

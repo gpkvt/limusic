@@ -185,3 +185,7 @@ The library can display large playlists, but native speaker handoff still enforc
 ### Local media activity
 
 The **Pause when other apps play media** setting applies only to playback on this computer. Local MPRIS/SMTC media activity never pauses, resumes, stops, or cancels a DLNA relay or native speaker session. Explicit playback controls remain available.
+
+### Responsive transport controls
+
+Play/pause, previous and next in the player bar, theater and mini-player indicate a pending DLNA command immediately with an outline. The confirmed playback icon is not changed optimistically. A repeated press of the same pending action is ignored in that webview; other actions remain available. Background relay polling skips an occupied session lock and uses a two-second read budget; optional native volume reads are limited to 300 ms. A failed status read is not treated as an instruction to stop or replay the track. Speaker processing and MP3 preparation can still take time.
