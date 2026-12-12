@@ -3109,9 +3109,8 @@ pub async fn dlna_discover(state: St<'_>) -> Result<limusic_dlna::Discovery, Str
 pub async fn dlna_group_volumes(
     state: St<'_>,
     udn: String,
-    add: Option<String>,
 ) -> Result<Vec<limusic_dlna::libratone_volume::MemberVolume>, String> {
-    state.dlna_group_volumes(&udn, add.as_deref()).await
+    state.dlna_group_volumes(&udn).await
 }
 
 #[tauri::command]
