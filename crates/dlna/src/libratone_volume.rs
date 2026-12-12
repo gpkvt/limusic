@@ -29,8 +29,14 @@ fn packet(command: u16, write: bool, value: &[u8], nonce: u16) -> Vec<u8> {
     bytes
 }
 
-fn reply(data: &[u8], command: u16) -> Option<&str> {
-    if data.len() < 10 || u16::from_be_bytes([data[3], data[4]]) != command || data[5] != 0 {
+fn reply(data: &[u8], command: u16, nonce: u16) -> Option<&str> {
+    // Zipp replies observed on hardware echo the request nonce and set byte 5 to 1.
+    // Keep accepting legacy zero-status frames, but never accept unrelated responses.
+    if !valid_frame(data)
+        || u16::from_be_bytes([data[3], data[4]]) != command
+        || !matches!(data[5], 0 | 1)
+        || u16::from_be_bytes([data[6], data[7]]) != nonce
+    {
         return None;
     }
     let size = u16::from_be_bytes([data[8], data[9]]) as usize;
@@ -42,7 +48,9 @@ fn reply(data: &[u8], command: u16) -> Option<&str> {
 }
 
 fn valid_frame(data: &[u8]) -> bool {
-    data.len() >= 10 && data.len() == 10 + u16::from_be_bytes([data[8], data[9]]) as usize
+    data.len() >= 10
+        && data[..2] == [0xaa, 0xaa]
+        && data.len() == 10 + u16::from_be_bytes([data[8], data[9]]) as usize
 }
 
 fn command_name(command: u16) -> &'static str {
@@ -90,15 +98,15 @@ impl Client {
         Ok(Self { ip, sender, replies, notifications })
     }
 
-    async fn send(&self, command: u16, write: bool, value: &[u8]) -> Result<()> {
+    async fn send(&self, command: u16, write: bool, value: &[u8]) -> Result<u16> {
         let nonce = rand::random::<u16>().max(1);
         let bytes = packet(command, write, value, nonce);
         self.sender.send_to(&bytes, (self.ip, CONTROL_PORT)).await?;
-        Ok(())
+        Ok(nonce)
     }
 
     async fn get(&self, command: u16) -> Result<String> {
-        self.send(command, false, &[]).await?;
+        let nonce = self.send(command, false, &[]).await?;
         let end = Instant::now() + WAIT;
         let mut result = [0; 1024];
         let mut notification = [0; 1024];
@@ -132,7 +140,7 @@ impl Client {
                 let ack = packet(0, true, &[], rand::random::<u16>().max(1));
                 self.sender.send_to(&ack, (self.ip, ACK_PORT)).await?;
             }
-            if let Some(value) = reply(data, command) {
+            if let Some(value) = reply(data, command, nonce) {
                 return Ok(value.to_string());
             }
         }
@@ -281,18 +289,30 @@ mod tests {
     }
 
     #[test]
+    fn captured_zipp_serial_reply_is_accepted() {
+        // Anonymized payload; header layout matches the captured hardware response.
+        let mut data = packet(SERIAL, false, b"0000-X0000000-00-00000", 0x92a1);
+        data[5] = 1;
+        assert_eq!(reply(&data, SERIAL, 0x92a1), Some("0000-X0000000-00-00000"));
+        assert_eq!(reply(&data, SERIAL, 0x60ce), None);
+        assert_eq!(reply(&data, NAME, 0x92a1), None);
+        data[0] = 0;
+        assert_eq!(reply(&data, SERIAL, 0x92a1), None);
+    }
+
+    #[test]
     fn reject_unrelated_or_malformed_volume_replies() {
         let valid = packet(VOLUME, true, b"42", 1);
-        assert_eq!(reply(&valid, VOLUME).and_then(parse_volume), Some(42));
-        assert_eq!(reply(&valid, SERIAL), None);
-        assert_eq!(reply(&valid[..11], VOLUME), None);
-        assert_eq!(reply(&packet(VOLUME, true, b"", 1), VOLUME), None);
-        assert_eq!(reply(&packet(VOLUME, true, b"101", 1), VOLUME).and_then(parse_volume), None);
+        assert_eq!(reply(&valid, VOLUME, 1).and_then(parse_volume), Some(42));
+        assert_eq!(reply(&valid, SERIAL, 1), None);
+        assert_eq!(reply(&valid[..11], VOLUME, 1), None);
+        assert_eq!(reply(&packet(VOLUME, true, b"", 1), VOLUME, 1), None);
+        assert_eq!(reply(&packet(VOLUME, true, b"101", 1), VOLUME, 1).and_then(parse_volume), None);
         assert_eq!(parse_volume("-1"), None);
         assert_eq!(parse_volume("100"), Some(100));
         assert_eq!(parse_volume("0"), Some(0));
         let mut failed = valid;
-        failed[5] = 1;
-        assert_eq!(reply(&failed, VOLUME), None);
+        failed[5] = 2;
+        assert_eq!(reply(&failed, VOLUME, 1), None);
     }
 }
