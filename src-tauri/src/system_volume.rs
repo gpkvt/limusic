@@ -222,7 +222,7 @@ async fn watch(state: &AppState, target: u64) -> anyhow::Result<()> {
                     Ok(Some(event)) => relevant(&event),
                     _ => {
                         lines = None;
-                        child = None;
+                        drop(child.take());
                         tracing::debug!("PulseAudio subscription ended; using local volume reads");
                         true
                     }
