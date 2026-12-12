@@ -4,6 +4,7 @@
 	import { onMount, untrack } from 'svelte';
 	import { HugeiconsIcon } from '@hugeicons/svelte';
 	import {
+		ArrowDown01Icon,
 		ComputerIcon,
 		ComputerPhoneSyncIcon,
 		PlusSignIcon,
@@ -123,7 +124,7 @@
 		untrack(() => { void refreshRenderers(); });
 		// Speakers can wake or rejoin a native group while the picker is open.
 		const timer = setInterval(() => {
-			if (!manualLocation.trim()) void refreshRenderers();
+			if (!manualLocation.trim() && !mixerOpen) void refreshRenderers();
 		}, 15000);
 		return () => clearInterval(timer);
 	});
@@ -175,13 +176,14 @@
 	};
 </script>
 
-	{#snippet row(icon: typeof ComputerIcon, name: string, status: string, active: boolean, disabled: boolean, pick: () => void)}
+	{#snippet row(icon: typeof ComputerIcon, name: string, status: string, active: boolean, disabled: boolean, pick: () => void, expandable = false)}
 		<button
 			class="flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition enabled:cursor-pointer disabled:opacity-50 {active
 				? 'bg-primary/10'
 				: 'enabled:hover:bg-foreground/10'}"
 			{disabled}
 			aria-current={active}
+			aria-expanded={expandable ? mixerOpen : undefined}
 			onclick={pick}
 		>
 			<span
@@ -195,8 +197,45 @@
 				<span class="block truncate text-sm font-medium {active ? 'text-primary' : ''}">{name}</span>
 				<span class="block truncate text-xs text-muted-foreground">{status}</span>
 			</span>
-			{#if active}<HugeiconsIcon icon={VolumeHighIcon} class="size-4 shrink-0 text-primary" />{/if}
+			{#if expandable}<HugeiconsIcon icon={ArrowDown01Icon} class="size-4 shrink-0 text-primary {mixerOpen ? 'rotate-180' : ''}" />{:else if active}<HugeiconsIcon icon={VolumeHighIcon} class="size-4 shrink-0 text-primary" />{/if}
 		</button>
+	{/snippet}
+
+	{#snippet mixer()}
+		{#if mixerOpen}
+			<div class="ml-8 mr-1 my-1 rounded-lg border p-2.5">
+				{#if mixBusy}<p class="mb-2 text-xs text-muted-foreground" role="status">Reading speaker volumes…</p>{/if}
+					<p class="mb-2 text-xs text-muted-foreground">Adjust physical speakers separately. Add only speakers that are members of this group.</p>
+						{#each members as member (member.id)}
+							<div class="mb-2">
+								<div class="flex items-center justify-between gap-2 text-xs">
+									<span class="truncate" title={member.address}>{member.name}</span>
+									<span>{member.volume === null ? 'Unavailable' : member.volume + '%'}</span>
+								</div>
+								<input type="range" min="0" max="100" step="1"
+									class="w-full accent-primary"
+									aria-label={'Volume of ' + member.name}
+									value={member.volume ?? 0}
+									disabled={mixBusy || member.volume === null}
+									onchange={(e) => {
+										const value = Number(e.currentTarget.value);
+										e.currentTarget.value = String(member.volume ?? 0);
+										void setMemberVolume(member, value);
+									}} />
+							</div>
+						{/each}
+						{#if mixError}<p class="mb-2 break-words text-xs text-destructive">{mixError}</p>{/if}
+						<form class="flex gap-1" onsubmit={(e) => { e.preventDefault(); void refreshGroupVolumes(memberAddress.trim()); }}>
+							<input class="min-w-0 flex-1 rounded border bg-background px-2 text-xs"
+								aria-label="Group member IPv4 address" placeholder="Speaker IP address"
+								bind:value={memberAddress} disabled={mixBusy} />
+							<Button size="sm" variant="outline" type="submit" disabled={mixBusy || !memberAddress.trim()}>Add</Button>
+						</form>
+						<Button variant="ghost" size="sm" disabled={mixBusy} onclick={() => refreshGroupVolumes()}>
+							{mixBusy ? 'Working…' : 'Refresh volumes'}
+						</Button>
+			</div>
+		{/if}
 	{/snippet}
 
 <Popover.Root bind:open>
@@ -275,49 +314,13 @@
 				<Button variant="ghost" size="sm" disabled={scanning} onclick={refreshRenderers}>{scanning ? 'Searching…' : 'Refresh'}</Button>
 			</div>
 			{#each renderers as d (d.udn)}
-				{@render row(VolumeHighIcon, d.name, d.manufacturer || d.address, selected?.udn === d.udn, !!remotePlayer || switching, () => selected?.udn === d.udn ? (open = false) : selectRenderer(d.udn))}
+				{@const group = canMix && selected?.udn === d.udn}
+				{@render row(VolumeHighIcon, d.name, d.manufacturer || d.address, selected?.udn === d.udn, !!remotePlayer || switching, () => group ? toggleMixer() : selected?.udn === d.udn ? (open = false) : selectRenderer(d.udn), group)}
+				{#if group}{@render mixer()}{/if}
 			{/each}
 			{#if selected && !renderers.some((d) => d.udn === selected.udn)}
-				{@render row(VolumeHighIcon, selected.name, 'Selected DLNA output', true, true, () => {})}
-			{/if}
-			{#if canMix}
-				<div class="mx-1.5 my-1 rounded-lg border p-2.5">
-					<Button variant="ghost" size="sm" class="w-full justify-start" onclick={toggleMixer}>
-						<HugeiconsIcon icon={VolumeHighIcon} class="size-4" />
-						Individual speaker volumes
-					</Button>
-					{#if mixerOpen}
-						<p class="mb-2 text-xs text-muted-foreground">Adjust physical speakers separately. Add only speakers that are members of this group.</p>
-						{#each members as member (member.id)}
-							<div class="mb-2">
-								<div class="flex items-center justify-between gap-2 text-xs">
-									<span class="truncate" title={member.address}>{member.name}</span>
-									<span>{member.volume === null ? 'Unavailable' : member.volume + '%'}</span>
-								</div>
-								<input type="range" min="0" max="100" step="1"
-									class="w-full accent-primary"
-									aria-label={'Volume of ' + member.name}
-									value={member.volume ?? 0}
-									disabled={mixBusy || member.volume === null}
-									onchange={(e) => {
-										const value = Number(e.currentTarget.value);
-										e.currentTarget.value = String(member.volume ?? 0);
-										void setMemberVolume(member, value);
-									}} />
-							</div>
-						{/each}
-						{#if mixError}<p class="mb-2 break-words text-xs text-destructive">{mixError}</p>{/if}
-						<form class="flex gap-1" onsubmit={(e) => { e.preventDefault(); void refreshGroupVolumes(memberAddress.trim()); }}>
-							<input class="min-w-0 flex-1 rounded border bg-background px-2 text-xs"
-								aria-label="Group member IPv4 address" placeholder="Speaker IP address"
-								bind:value={memberAddress} disabled={mixBusy} />
-							<Button size="sm" variant="outline" type="submit" disabled={mixBusy || !memberAddress.trim()}>Add</Button>
-						</form>
-						<Button variant="ghost" size="sm" disabled={mixBusy} onclick={() => refreshGroupVolumes()}>
-							{mixBusy ? 'Working…' : 'Refresh volumes'}
-						</Button>
-					{/if}
-				</div>
+				{@render row(VolumeHighIcon, selected.name, 'Selected DLNA output', true, !canMix || switching, toggleMixer, canMix)}
+				{#if canMix}{@render mixer()}{/if}
 			{/if}
 			{#if !scanning && renderers.length === 0}<p class="px-2.5 text-xs text-muted-foreground">No speakers found. Wake the speaker or check its DLNA service; discovery retries while this menu is open.</p>{/if}
 			{#if scanError}<p class="break-words px-2.5 text-xs text-destructive">{scanError}</p>{/if}
