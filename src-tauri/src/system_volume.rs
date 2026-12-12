@@ -1,4 +1,4 @@
-//! Linux system volume forwarding. No changes to the local audio graph or transport.
+//! Opt-in absolute Linux system/DLNA volume mirror. No audio routing or transport changes.
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,12 +7,14 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::state::AppState;
+use anyhow::Context;
 
 const PACTL: &str = "/usr/bin/pactl";
 const WPCTL: &str = "/usr/bin/wpctl";
 const CHECK: Duration = Duration::from_millis(500);
 const RETRY: Duration = Duration::from_secs(5);
 const RECONCILE: Duration = Duration::from_secs(1);
+const REMOTE_RECONCILE: Duration = Duration::from_secs(3);
 
 pub(crate) fn available() -> bool {
     installed(WPCTL) || installed(PACTL)
@@ -55,42 +57,155 @@ fn parse_sample(sink: &str, data: &str) -> Option<Sample> {
     Some(Sample { sink: sink.to_string(), volume, muted: item["mute"].as_bool()? })
 }
 
-#[derive(Clone)]
-pub(crate) struct VolumeLink {
-    previous: Sample,
-    restore: Option<i64>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RemoteLevel {
+    pub volume: i64,
+    pub muted: Option<bool>,
 }
 
-impl VolumeLink {
-    fn new(previous: Sample) -> Self {
-        Self { previous, restore: None }
+#[derive(Debug, PartialEq, Eq)]
+enum Change {
+    None,
+    Local,
+    Remote,
+}
+
+fn change(previous: &Sample, next: &Sample, old: RemoteLevel, remote: RemoteLevel) -> Change {
+    if previous != next {
+        Change::Local
+    } else if old != remote {
+        Change::Remote
+    } else {
+        Change::None
+    }
+}
+
+fn desired(local: &Sample, remote: RemoteLevel) -> RemoteLevel {
+    RemoteLevel {
+        volume: if local.muted && remote.muted.is_none() { 0 } else { local.volume.clamp(0, 100) },
+        muted: remote.muted.map(|_| local.muted),
+    }
+}
+
+fn from_remote(local: &Sample, remote: RemoteLevel) -> Sample {
+    // With no GetMute support, a zero from an external controller is volume zero,
+    // not proof of mute. Our own zero-volume mute is retained by the echo check.
+    Sample {
+        sink: local.sink.clone(),
+        volume: remote.volume,
+        muted: remote.muted.unwrap_or(false),
+    }
+}
+
+pub(crate) struct Mirror {
+    target: u64,
+    backend: Backend,
+    saved: Sample,
+    local: Sample,
+    remote: RemoteLevel,
+}
+
+impl Mirror {
+    pub(crate) fn matches(&self, target: u64, backend: Backend, local: &Sample) -> bool {
+        self.target == target && self.backend == backend && self.saved.sink == local.sink
     }
 
-    /// Only actual changes of the same default sink can affect a selected speaker.
-    /// Relative steps avoid jumping from a quiet speaker to a loud laptop's initial level.
-    pub(crate) fn update(&mut self, next: Sample, remote: i64) -> Option<i64> {
-        let prev = std::mem::replace(&mut self.previous, next);
-        let next = &self.previous;
-        if prev.sink != next.sink {
-            self.restore = None;
-            return None;
-        }
-        let delta = next.volume - prev.volume;
-        let desired = if next.muted {
-            if prev.muted {
-                return None;
+    pub(crate) async fn start(
+        target: u64,
+        backend: Backend,
+        local: Sample,
+        renderer: &limusic_dlna::Renderer,
+    ) -> anyhow::Result<Self> {
+        let volume = remote_volume(renderer).await?;
+        let muted = tokio::time::timeout(Duration::from_secs(1), renderer.mute())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        let remote = RemoteLevel { volume, muted };
+        let next = from_remote(&local, remote);
+        let mut mirror = Self { target, backend, saved: local.clone(), local, remote };
+        // Read a fresh local value before writing so a key pressed while the speaker
+        // was queried is not silently discarded. Initialization never changes the speaker.
+        if let Err(error) = backend.write(&mirror.local, &next).await {
+            if let Err(restore) = mirror.restore().await {
+                tracing::warn!(%restore, "Could not restore local volume after mirror initialization");
             }
-            self.restore = Some(remote);
-            0
-        } else if prev.muted {
-            let restore = self.restore.take();
-            (if remote == 0 { restore.unwrap_or(remote) } else { remote }) + delta
-        } else {
-            remote + delta
+            return Err(error);
         }
-        .clamp(0, 100);
-        (desired != remote).then_some(desired)
+        mirror.local = next;
+        Ok(mirror)
     }
+
+    pub(crate) async fn sync(
+        &mut self,
+        next: Sample,
+        renderer: &limusic_dlna::Renderer,
+        read_remote: bool,
+    ) -> anyhow::Result<i64> {
+        if next != self.local {
+            // System changes have priority; don't issue a redundant remote read on key presses.
+            let want = desired(&next, self.remote);
+            let old = self.remote;
+            if want.muted == Some(true) && old.muted != want.muted {
+                remote_mute(renderer, true).await?;
+                self.remote.muted = Some(true);
+            }
+            if want.volume != old.volume {
+                tokio::time::timeout(Duration::from_secs(2), renderer.set_volume(want.volume as u8))
+                    .await??;
+                self.remote.volume = want.volume;
+            }
+            if want.muted == Some(false) && old.muted != want.muted {
+                remote_mute(renderer, false).await?;
+                self.remote.muted = Some(false);
+            }
+            // Normalize amplified output to the supported absolute range.
+            let normalized = Sample { volume: next.volume.clamp(0, 100), ..next.clone() };
+            if normalized != next {
+                self.backend.write(&next, &normalized).await?;
+            }
+            self.local = normalized;
+            tracing::info!(volume = want.volume, muted = ?want.muted, "DLNA: forwarding system volume");
+        } else if read_remote {
+            let volume = remote_volume(renderer).await?;
+            let muted = if self.remote.muted.is_some() {
+                Some(tokio::time::timeout(Duration::from_secs(1), renderer.mute()).await??)
+            } else {
+                None
+            };
+            let remote = RemoteLevel { volume, muted };
+            if change(&self.local, &next, self.remote, remote) == Change::Remote {
+                let local = from_remote(&next, remote);
+                self.backend.write(&next, &local).await?;
+                self.local = local;
+                self.remote = remote;
+                tracing::info!(volume, ?muted, "DLNA: mirroring speaker volume to system");
+            }
+        }
+        Ok(self.remote.volume)
+    }
+
+    pub(crate) async fn restore(&self) -> anyhow::Result<()> {
+        let current = self.backend.sample().await?;
+        // Never apply saved values to a different or recycled default audio output.
+        if current.sink == self.saved.sink {
+            self.backend.write(&current, &self.saved).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn volume(&self) -> i64 {
+        self.remote.volume
+    }
+}
+
+async fn remote_volume(renderer: &limusic_dlna::Renderer) -> anyhow::Result<i64> {
+    Ok(tokio::time::timeout(Duration::from_secs(2), renderer.volume()).await?? as i64)
+}
+
+async fn remote_mute(renderer: &limusic_dlna::Renderer, muted: bool) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(2), renderer.set_mute(muted)).await??;
+    Ok(())
 }
 
 async fn read(program: &str, args: &[&str]) -> anyhow::Result<String> {
@@ -156,8 +271,8 @@ async fn wireplumber_sample() -> anyhow::Result<Sample> {
     parse_wpctl(identity, &volume).ok_or_else(|| anyhow::anyhow!("Invalid WirePlumber volume"))
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Backend {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Backend {
     WirePlumber,
     PulseAudio,
 }
@@ -168,6 +283,40 @@ impl Backend {
             Self::WirePlumber => wireplumber_sample().await,
             Self::PulseAudio => pulse_sample().await,
         }
+    }
+
+    async fn write(self, expected: &Sample, next: &Sample) -> anyhow::Result<()> {
+        if expected == next {
+            return Ok(());
+        }
+        anyhow::ensure!(expected.sink == next.sink, "Audio output changed");
+        anyhow::ensure!(self.sample().await? == *expected, "Local volume changed during synchronization");
+        let (program, target) = match self {
+            Self::WirePlumber => {
+                let id = expected.sink.split(':').nth(1).context("Missing WirePlumber node ID")?;
+                (WPCTL, id)
+            }
+            Self::PulseAudio => (PACTL, expected.sink.as_str()),
+        };
+        // Mute first when reducing to silence, unmute last when restoring audible volume.
+        let mute = if next.muted { "1" } else { "0" };
+        let mute_command = if program == WPCTL { "set-mute" } else { "set-sink-mute" };
+        if next.muted && !expected.muted {
+            read(program, &[mute_command, target, mute]).await?;
+        }
+        if next.volume != expected.volume {
+            let volume = if program == WPCTL {
+                format!("{:.2}", next.volume as f64 / 100.0)
+            } else {
+                format!("{}%", next.volume)
+            };
+            let volume_command = if program == WPCTL { "set-volume" } else { "set-sink-volume" };
+            read(program, &[volume_command, target, &volume]).await?;
+        }
+        if !next.muted && expected.muted {
+            read(program, &[mute_command, target, mute]).await?;
+        }
+        Ok(())
     }
 }
 
@@ -187,7 +336,7 @@ fn relevant(event: &str) -> bool {
 
 // A working Pulse subscription is the fast path. Reconcile from the actual
 // default node every second even when no events arrive; COSMIC/PipeWire
-// changes need not be visible through PulseAudio. This only reads local state.
+// changes need not be visible through PulseAudio. Reverse reads are rate limited.
 async fn watch(state: &AppState, target: u64) -> anyhow::Result<()> {
     let mut child = if installed(PACTL) {
         command(PACTL).arg("subscribe").stdout(Stdio::piped()).spawn().ok()
@@ -196,13 +345,9 @@ async fn watch(state: &AppState, target: u64) -> anyhow::Result<()> {
     };
     let mut lines = child.as_mut().and_then(|c| c.stdout.take()).map(|s| BufReader::new(s).lines());
     let (backend, initial) = baseline().await?;
-    tracing::info!(
-        ?backend,
-        system_volume = initial.volume,
-        muted = initial.muted,
-        "DLNA system volume monitoring active"
-    );
-    let mut link = VolumeLink::new(initial);
+    tracing::info!(?backend, "DLNA absolute system volume monitoring active");
+    state.sync_system_volume(target, backend, initial, true).await?;
+    let mut remote_due = tokio::time::Instant::now() + REMOTE_RECONCILE;
     let mut check = tokio::time::interval(RECONCILE);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     check.tick().await;
@@ -236,12 +381,12 @@ async fn watch(state: &AppState, target: u64) -> anyhow::Result<()> {
         if state.system_volume_target() != Some(target) {
             return Ok(());
         }
-        // Unchanged samples never acquire the renderer/session locks or send SOAP.
-        if next == link.previous {
-            continue;
-        }
-        if let Err(error) = state.apply_system_volume(target, &mut link, next).await {
+        let read_remote = tokio::time::Instant::now() >= remote_due;
+        if let Err(error) = state.sync_system_volume(target, backend, next, read_remote).await {
             tracing::warn!(%error, "DLNA system volume update failed");
+        }
+        if read_remote {
+            remote_due = tokio::time::Instant::now() + REMOTE_RECONCILE;
         }
         // Coalesce queued events from a long local read or speaker volume request.
         check.reset();
@@ -252,6 +397,7 @@ pub(crate) fn spawn(state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
         loop {
             let Some(target) = state.system_volume_target().filter(|_| available()) else {
+                state.restore_system_volume_if_inactive().await;
                 tokio::time::sleep(CHECK).await;
                 continue;
             };
@@ -272,31 +418,29 @@ mod tests {
     }
 
     #[test]
-    fn only_real_changes_forward_relative_steps() {
-        let mut link = VolumeLink::new(s("a", 80, false));
-        assert_eq!(link.update(s("a", 80, false), 15), None);
-        assert_eq!(link.update(s("a", 85, false), 15), Some(20));
-        assert_eq!(link.update(s("a", 75, false), 20), Some(10));
-        assert_eq!(link.update(s("a", 100, false), 95), Some(100));
-        assert_eq!(link.update(s("a", 0, false), 15), Some(0));
+    fn absolute_volume_and_mute() {
+        let remote = RemoteLevel { volume: 15, muted: Some(false) };
+        assert_eq!(desired(&s("a", 65, false), remote), RemoteLevel { volume: 65, muted: Some(false) });
+        assert_eq!(desired(&s("a", 65, true), remote), RemoteLevel { volume: 65, muted: Some(true) });
+        assert_eq!(desired(&s("a", 125, false), remote).volume, 100);
+        assert_eq!(from_remote(&s("a", 80, false), remote), s("a", 15, false));
     }
 
     #[test]
-    fn mute_restores_without_unmuting_on_initial_selection() {
-        let mut link = VolumeLink::new(s("a", 80, false));
-        assert_eq!(link.update(s("a", 80, true), 25), Some(0));
-        assert_eq!(link.update(s("a", 80, true), 0), None);
-        assert_eq!(link.update(s("a", 80, false), 0), Some(25));
-        let mut already_muted = VolumeLink::new(s("a", 80, true));
-        assert_eq!(already_muted.update(s("a", 80, false), 25), None);
+    fn unsupported_mute_uses_zero_and_restores_absolute_level() {
+        let remote = RemoteLevel { volume: 30, muted: None };
+        assert_eq!(desired(&s("a", 30, true), remote), RemoteLevel { volume: 0, muted: None });
+        assert_eq!(desired(&s("a", 30, false), remote).volume, 30);
     }
 
     #[test]
-    fn default_sink_switch_rebaselines() {
-        let mut link = VolumeLink::new(s("a", 10, false));
-        assert_eq!(link.update(s("a", 10, true), 30), Some(0));
-        assert_eq!(link.update(s("b", 90, false), 0), None);
-        assert_eq!(link.update(s("b", 95, false), 0), Some(5));
+    fn unchanged_echoes_are_ignored_and_local_changes_win() {
+        let local = s("a", 30, false);
+        let remote = RemoteLevel { volume: 30, muted: Some(false) };
+        let external = RemoteLevel { volume: 50, muted: Some(false) };
+        assert_eq!(change(&local, &local, remote, remote), Change::None);
+        assert_eq!(change(&local, &local, remote, external), Change::Remote);
+        assert_eq!(change(&local, &s("a", 40, false), remote, external), Change::Local);
     }
 
     #[test]
@@ -310,13 +454,6 @@ mod tests {
         for invalid in ["Volume: NaN", "Volume: -0.5", "Volume: 0.2 unknown", ""] {
             assert_eq!(parse_wpctl("a".into(), invalid), None);
         }
-    }
-
-    #[test]
-    fn amplified_system_volume_still_produces_relative_changes() {
-        let mut link = VolumeLink::new(s("a", 125, false));
-        assert_eq!(link.update(s("a", 130, false), 20), Some(25));
-        assert_eq!(link.update(s("a", 125, false), 25), Some(20));
     }
 
     #[test]

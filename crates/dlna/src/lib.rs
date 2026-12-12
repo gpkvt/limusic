@@ -1624,6 +1624,17 @@ impl Renderer {
         .await?;
         Ok(())
     }
+    pub async fn mute(&self) -> Result<bool> {
+        let service =
+            self.rendering.as_ref().context("renderer has no RenderingControl service")?;
+        let xml = soap(service, "GetMute", &[("InstanceID", "0"), ("Channel", "Master")]).await?;
+        match response_field(&xml, "CurrentMute")?.as_str() {
+            "1" | "true" => Ok(true),
+            "0" | "false" => Ok(false),
+            _ => bail!("invalid renderer mute state"),
+        }
+    }
+
     pub async fn set_mute(&self, muted: bool) -> Result<()> {
         let service =
             self.rendering.as_ref().context("renderer has no RenderingControl service")?;

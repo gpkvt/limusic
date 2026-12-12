@@ -215,6 +215,8 @@ fn native_rows(
 struct Session {
     renderer: Option<Renderer>,
     track: Option<Track>,
+    #[cfg(target_os = "linux")]
+    volume_mirror: Option<crate::system_volume::Mirror>,
 }
 
 struct Prepared {
@@ -240,6 +242,16 @@ struct Track {
 }
 
 impl Session {
+    #[cfg(target_os = "linux")]
+    async fn restore_system_volume(&mut self) {
+        if let Some(mirror) = self.volume_mirror.take() {
+            if let Err(error) = mirror.restore().await {
+                tracing::warn!(%error, "Could not restore previous local system volume");
+                self.volume_mirror = Some(mirror);
+            }
+        }
+    }
+
     // Do not stop a different controller's stream. Always release our relay, even if a speaker
     // has disappeared or rejects Stop, so a failed handover cannot leave the HTTP listener alive.
     async fn stop_owned(&mut self) -> anyhow::Result<()> {
@@ -480,6 +492,8 @@ impl AppState {
                 std::fs::OpenOptions::new().write(true).create_new(true).open(root.join("stop"));
             anyhow::bail!("Playback superseded");
         }
+        #[cfg(target_os = "linux")]
+        session.restore_system_volume().await;
         session.renderer = None;
         self.dlna.active.store(false, Ordering::SeqCst);
         let _ = self.app.emit("dlna-output", Option::<Renderer>::None);
@@ -523,35 +537,66 @@ impl AppState {
         .then(|| self.dlna.volume_selection.load(Ordering::SeqCst))
     }
 
-    /// The selection lock pins the destination across the write. Never fall back to mpv,
-    /// query AVTransport, or send a playback command for a system volume event.
+    // The existing switch/session locks serialize mirror writes with output handover
+    // and ordinary volume controls. Background reads never wait behind a track load.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn apply_system_volume(
+    pub(crate) async fn sync_system_volume(
         &self,
         target: u64,
-        link: &mut crate::system_volume::VolumeLink,
+        backend: crate::system_volume::Backend,
         sample: crate::system_volume::Sample,
-    ) -> Result<(), String> {
-        let _switch = self.dlna.switch.lock().await;
-        let session = self.dlna.session.lock().await;
-        if self.system_volume_target() != Some(target) {
+        read_remote: bool,
+    ) -> anyhow::Result<()> {
+        let Ok(_switch) = self.dlna.switch.try_lock() else { return Ok(()) };
+        let Ok(mut session) = self.dlna.session.try_lock() else { return Ok(()) };
+        if self.system_volume_target() != Some(target) || self.current_loading() {
             return Ok(());
         }
-        let Some(renderer) = &session.renderer else { return Ok(()) };
-        let current = self.dlna.volume.load(Ordering::Relaxed);
-        let Some(volume) = link.update(sample, current) else { return Ok(()) };
-        tracing::info!(speaker = %renderer.name, previous = current, volume, "DLNA: forwarding system volume");
-        tokio::time::timeout(Duration::from_secs(3), renderer.set_volume(volume as u8))
-            .await
-            .map_err(|_| "Speaker volume request timed out".to_string())?
-            .map_err(|e| e.to_string())?;
-        self.dlna.volume.store(volume, Ordering::Relaxed);
-        if volume > 0 {
-            crate::hotkeys::LAST_NONZERO_VOLUME.store(volume, Ordering::Relaxed);
+        if session.track.as_ref().is_some_and(|track| startup_quiet(track.started.elapsed())) {
+            return Ok(());
         }
-        self.emit_own("volume", volume);
-        self.media_set_volume(volume);
+        if let Some(queue) = self.native_remote().await {
+            if startup_quiet(queue.started.elapsed()) || (queue.playing && queue.position < 3.0) {
+                return Ok(());
+            }
+        }
+        let Some(renderer) = session.renderer.clone() else { return Ok(()) };
+        let volume = if session.volume_mirror.as_ref().is_some_and(|m| m.matches(target, backend, &sample)) {
+            session.volume_mirror.as_mut().expect("checked mirror")
+                .sync(sample, &renderer, read_remote).await?
+        } else {
+            // Restore an earlier sink before adopting the current speaker. A new
+            // default sink never inherits the saved volume of an unrelated device.
+            if let Some(old) = session.volume_mirror.take() {
+                if let Err(error) = old.restore().await {
+                    session.volume_mirror = Some(old);
+                    return Err(error);
+                }
+                // Restoring may have changed the baseline; re-read on the next tick.
+                return Ok(());
+            }
+            let mirror = crate::system_volume::Mirror::start(target, backend, sample, &renderer).await?;
+            let volume = mirror.volume();
+            session.volume_mirror = Some(mirror);
+            volume
+        };
+        if self.dlna.volume.swap(volume, Ordering::Relaxed) != volume {
+            if volume > 0 {
+                crate::hotkeys::LAST_NONZERO_VOLUME.store(volume, Ordering::Relaxed);
+            }
+            self.emit_own("volume", volume);
+            self.media_set_volume(volume);
+        }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn restore_system_volume_if_inactive(&self) {
+        let Ok(_switch) = self.dlna.switch.try_lock() else { return };
+        let Ok(mut session) = self.dlna.session.try_lock() else { return };
+        if self.system_volume_target().is_none() {
+            session.restore_system_volume().await;
+        }
     }
 
     async fn mixer_renderer(&self, udn: &str) -> Result<Renderer, String> {
@@ -1552,6 +1597,8 @@ impl AppState {
                 return Err(error.to_string());
             }
         }
+        #[cfg(target_os = "linux")]
+        session.restore_system_volume().await;
         session.renderer = target;
         #[cfg(target_os = "linux")]
         self.dlna.volume_selection.fetch_add(1, Ordering::SeqCst);
@@ -2391,6 +2438,8 @@ impl AppState {
         }
         self.dlna.prepared.lock().await.take();
         let mut session = self.dlna.session.lock().await;
+        #[cfg(target_os = "linux")]
+        session.restore_system_volume().await;
         let _ = session.stop_owned().await;
     }
 }
