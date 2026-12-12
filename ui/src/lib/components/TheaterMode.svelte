@@ -740,7 +740,7 @@
 				<button
 					type="button"
 					transition:fly={{ x: 24, duration: 350, easing: cubicOut }}
-					onclick={() => transportPress('next')} aria-busy={transportPending.next}
+					onclick={() => transportPress('next')} data-dlna-transport aria-busy={transportPending.next}
 					style="bottom:{dockH + 16}px"
 					class="absolute right-8 z-20 flex w-80 cursor-pointer items-center gap-3 rounded-2xl border border-foreground/10 bg-background/80 p-2.5 pr-4 text-left transition-colors hover:bg-background xl:right-14"
 					aria-label="{t('player.up_next')}: {upNext.title}"
@@ -924,7 +924,7 @@
 				{/if}
 				<button
 					type="button"
-					onclick={() => transportPress('previous')} aria-busy={transportPending.previous}
+					onclick={() => transportPress('previous')} data-dlna-transport aria-busy={transportPending.previous}
 					class="flex cursor-pointer items-center justify-center rounded-full text-foreground/90 transition-colors hover:bg-foreground/10 hover:text-foreground {short.current
 						? 'size-10'
 						: 'size-12'}"
@@ -947,7 +947,7 @@
 					type="button"
 					data-theater-play
 					data-playing={playback.paused ? 'false' : 'true'}
-					onclick={() => transportPress('toggle')} aria-busy={transportPending.toggle}
+					onclick={() => transportPress('toggle')} data-dlna-transport aria-busy={transportPending.toggle}
 					class="mx-1 flex cursor-pointer items-center justify-center rounded-full bg-primary text-primary-foreground transition-transform duration-150 hover:scale-[1.06] active:scale-95 {short.current
 						? 'size-12'
 						: 'size-16'}"
@@ -974,7 +974,7 @@
 				{/if}
 				<button
 					type="button"
-					onclick={() => transportPress('next')} aria-busy={transportPending.next}
+					onclick={() => transportPress('next')} data-dlna-transport aria-busy={transportPending.next}
 					class="flex cursor-pointer items-center justify-center rounded-full text-foreground/90 transition-colors hover:bg-foreground/10 hover:text-foreground {short.current
 						? 'size-10'
 						: 'size-12'}"
@@ -1129,7 +1129,7 @@
 {/snippet}
 
 <style>
-	:global(button[aria-busy='true']) {
+	:global(button[data-dlna-transport][aria-busy='true']) {
 		outline: 2px solid var(--primary);
 		outline-offset: 3px;
 		cursor: progress;
