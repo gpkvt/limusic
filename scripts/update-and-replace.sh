@@ -4,9 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 usage() {
-  printf '%s\n' 'Usage: scripts/update-and-replace.sh [--repair-only|--bundle-only|--update]' \
+  printf '%s\n' 'Usage: scripts/update-and-replace.sh [--repair-only|--bundle-only|--pull-only|--update]' \
     'Default / --repair-only: fix and repack the existing AppDir, install and restart. No build or git update.' \
     '--bundle-only: redeploy the already compiled binary and restart; no compilation.' \
+    '--pull-only: fast-forward master without building.' \
     '--update: fast-forward master, build if needed, install and restart.'
 }
 
@@ -23,7 +24,7 @@ case "${1:-}" in
     [ "$#" -le 1 ] || { usage >&2; exit 2; }
     exec python3 scripts/local-appimage.py --repair-only --install --restart
     ;;
-  --update)
+  --update|--pull-only)
     [ "$#" -eq 1 ] || { usage >&2; exit 2; }
     ;;
   *)
@@ -31,6 +32,10 @@ case "${1:-}" in
     exit 2
     ;;
 esac
+
+if [ "$1" = --update ]; then
+  exec make restart
+fi
 
 if [ "$(id -u)" -eq 0 ]; then
   echo "Run as your desktop user, not root." >&2
@@ -63,4 +68,3 @@ if ! git merge-base --is-ancestor HEAD origin/master; then
   exit 1
 fi
 git merge --ff-only origin/master
-exec make restart
