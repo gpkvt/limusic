@@ -1221,7 +1221,10 @@ impl AppState {
             let volume = if position.1 == queue.index + 1
                 && position.2.as_deref().and_then(seconds).is_some_and(|p| p >= 3.0)
             {
-                queue.renderer.volume().await.ok()
+                tokio::time::timeout(Duration::from_millis(300), queue.renderer.volume())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
             } else {
                 None
             };
@@ -2357,7 +2360,7 @@ impl AppState {
         if self.current_loading() {
             return;
         }
-        let mut session = self.dlna.session.lock().await;
+        let Ok(mut session) = self.dlna.session.try_lock() else { return };
         let Some(renderer) = session.renderer.clone() else { return };
         let Some(track) = session.track.as_mut() else { return };
         let gen = track.generation;
@@ -2368,9 +2371,9 @@ impl AppState {
         if startup_quiet(track.started.elapsed()) {
             return;
         }
-        // Bound time holding the session lock: a slow speaker should not block Skip
-        // behind three sequential 12-second SOAP timeouts. Position is optional.
-        let result = match tokio::time::timeout(Duration::from_secs(4), async {
+        // Keep background reads from holding up interactive commands for several seconds.
+        // A missing sample is not evidence that playback stopped.
+        let result = match tokio::time::timeout(Duration::from_secs(2), async {
             let status = renderer.state().await?;
             let uri = renderer.current_uri().await?;
             let (pos, duration) =
