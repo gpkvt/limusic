@@ -34,7 +34,6 @@
 	const mixerTarget = $derived(open && canMix && selected ? selected.udn + ':' + selected.name + ':' + selected.address : '');
 	let mixerOpen = $state(false);
 	let members = $state<api.DlnaMemberVolume[]>([]);
-	let memberAddress = $state('');
 	let mixBusy = $state(false);
 	let mixError = $state('');
 	let mixerEpoch = 0;
@@ -45,22 +44,20 @@
 		mixerEpoch++;
 		mixerOpen = false;
 		members = [];
-		memberAddress = '';
 		mixBusy = false;
 		mixError = '';
 	});
 
-	async function refreshGroupVolumes(add?: string) {
+	async function refreshGroupVolumes() {
 		const udn = selected?.udn;
 		if (!udn || !mixerTarget || mixBusy) return;
 		const epoch = ++mixerEpoch;
 		mixBusy = true;
 		mixError = '';
 		try {
-			const rows = await api.dlnaGroupVolumes(udn, add);
+			const rows = await api.dlnaGroupVolumes(udn);
 			if (epoch !== mixerEpoch) return;
 			members = rows;
-			if (add) memberAddress = '';
 		} catch (e) {
 			if (epoch === mixerEpoch) mixError = String(e);
 		} finally {
@@ -192,13 +189,14 @@
 		{#if mixerOpen}
 			<div class="ml-8 mr-1 my-1 rounded-lg border p-2.5">
 				{#if mixBusy}<p class="mb-2 text-xs text-muted-foreground" role="status">Discovering group members and reading volumes…</p>{/if}
-					<p class="mb-2 text-xs text-muted-foreground">Adjust physical speakers separately. Add only speakers that are members of this group.</p>
+					<p class="mb-2 text-xs text-muted-foreground">Adjust physical speakers separately.</p>
 						{#each members as member (member.id)}
 							<div class="mb-2">
 								<div class="flex items-center justify-between gap-2 text-xs">
 									<span class="truncate" title={member.address}>{member.name}</span>
 									<span>{member.volume === null ? 'Unavailable' : member.volume + '%'}</span>
 								</div>
+								{#if member.error}<p class="mb-1 break-words text-xs text-muted-foreground">{member.error}</p>{/if}
 								<input type="range" min="0" max="100" step="1"
 									class="w-full accent-primary"
 									aria-label={'Volume of ' + member.name}
@@ -212,12 +210,6 @@
 							</div>
 						{/each}
 						{#if mixError}<p class="mb-2 break-words text-xs text-destructive">{mixError}</p>{/if}
-						<form class="flex gap-1" onsubmit={(e) => { e.preventDefault(); void refreshGroupVolumes(memberAddress.trim()); }}>
-							<input class="min-w-0 flex-1 rounded border bg-background px-2 text-xs"
-								aria-label="Group member IPv4 address" placeholder="Speaker IP address"
-								bind:value={memberAddress} disabled={mixBusy} />
-							<Button size="sm" variant="outline" type="submit" disabled={mixBusy || !memberAddress.trim()}>Add</Button>
-						</form>
 						<Button variant="ghost" size="sm" disabled={mixBusy} onclick={() => refreshGroupVolumes()}>
 							{mixBusy ? 'Working…' : 'Refresh volumes'}
 						</Button>
