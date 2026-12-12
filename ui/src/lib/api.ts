@@ -1963,9 +1963,10 @@ export interface DlnaMemberVolume {
 	name: string;
 	address: string;
 	volume: number | null;
+	error: string | null;
 }
-export const dlnaGroupVolumes = (udn: string, add?: string) =>
-	invoke<DlnaMemberVolume[]>('dlna_group_volumes', { udn, add: add ?? null });
+export const dlnaGroupVolumes = (udn: string) =>
+	invoke<DlnaMemberVolume[]>('dlna_group_volumes', { udn });
 export const dlnaSetMemberVolume = (udn: string, memberId: string, volume: number) =>
 	invoke<number>('dlna_set_member_volume', { udn, memberId, volume });
 export interface DlnaAutonomousStatus {
