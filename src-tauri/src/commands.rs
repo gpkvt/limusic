@@ -488,7 +488,7 @@ pub async fn set_setting(
         }
         #[cfg(target_os = "linux")]
         if value == "true" && !crate::system_volume::available() {
-            return Err("System volume synchronization requires pactl (pulseaudio-utils)".into());
+            return Err("System volume synchronization requires wpctl (wireplumber) or pactl (pulseaudio-utils)".into());
         }
         #[cfg(not(target_os = "linux"))]
         if value == "true" {
