@@ -71,9 +71,9 @@ fn parse_volume(value: &str) -> Option<u8> {
 
 // Libratone announces physical devices separately from DLNA, including their ZoneID.
 // Reference: https://loxwiki.atlassian.net/wiki/spaces/LOX/pages/1579648173
-fn zone_member(data: &[u8], peer: IpAddr, zone: &str) -> Option<Ipv4Addr> {
+fn zone_announcement(data: &[u8], peer: IpAddr) -> Option<(Ipv4Addr, String)> {
     let IpAddr::V4(ip) = peer else { return None };
-    if !lan_address(ip) || zone.is_empty() {
+    if !lan_address(ip) {
         return None;
     }
     let text = std::str::from_utf8(data).ok()?;
@@ -96,31 +96,48 @@ fn zone_member(data: &[u8], peer: IpAddr, zone: &str) -> Option<Ipv4Addr> {
             _ => {}
         }
     }
-    (alive && port && advertised == Some(ip) && group == Some(zone)).then_some(ip)
+    let group = group.filter(|value| !value.is_empty() && value.len() <= 256)?;
+    (alive && port && advertised == Some(ip)).then(|| (ip, group.to_owned()))
 }
 
-async fn discover_zone(local: Ipv4Addr, zone: &str) -> Result<Vec<Ipv4Addr>> {
+fn zone_members(
+    announcements: &std::collections::BTreeMap<Ipv4Addr, String>,
+    leader: Ipv4Addr,
+) -> Vec<Ipv4Addr> {
+    let Some(zone) = announcements.get(&leader) else { return Vec::new() };
+    std::iter::once(leader)
+        .chain(
+            announcements
+                .iter()
+                .filter(|(ip, group)| **ip != leader && *group == zone)
+                .map(|(ip, _)| *ip),
+        )
+        .take(LIMIT)
+        .collect()
+}
+
+async fn discover_zone(local: Ipv4Addr, leader: Ipv4Addr) -> Result<Vec<Ipv4Addr>> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
     socket.bind(&std::net::SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, ZONE_PORT).into())?;
     socket.join_multicast_v4(&ZONE_MULTICAST, &local)?;
     socket.set_nonblocking(true)?;
     let socket = UdpSocket::from_std(socket.into())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut members = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut announcements = std::collections::BTreeMap::new();
     let mut buf = [0; 4096];
     while let Ok(result) = timeout_at(deadline, socket.recv_from(&mut buf)).await {
         let (len, peer) = result?;
-        if let Some(ip) = zone_member(&buf[..len], peer.ip(), zone) {
-            if ip != local && !members.contains(&ip) {
-                members.push(ip);
-                if members.len() >= LIMIT {
-                    break;
-                }
+        if let Some((ip, zone)) = zone_announcement(&buf[..len], peer.ip()) {
+            if ip != local
+                && local_for(ip).ok() == Some(local)
+                && (announcements.len() < 128 || announcements.contains_key(&ip) || ip == leader)
+            {
+                announcements.insert(ip, zone);
             }
         }
     }
-    Ok(members)
+    Ok(zone_members(&announcements, leader))
 }
 
 fn local_for(ip: Ipv4Addr) -> Result<Ipv4Addr> {
@@ -295,8 +312,8 @@ impl Mixer {
             self.add(self.leader).await?;
         }
         // Listen only while the mixer is being refreshed; never scan arbitrary LAN hosts.
-        // Match the exact advertised group name and verify each physical speaker over UDP.
-        if let Ok(addresses) = discover_zone(self.local, &self.name).await {
+        // Match the leader's full advertised ZoneID and verify each physical speaker over UDP.
+        if let Ok(addresses) = discover_zone(self.local, self.leader).await {
             if addresses.contains(&self.leader) {
                 // A fresh leader announcement confirms that this discovery window is useful.
                 // Keep manual entries; automatically discovered members must announce this zone.
@@ -348,14 +365,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zone_announcements_require_exact_group_and_source() {
-        let ip = Ipv4Addr::new(192, 168, 1, 42);
-        let frame = b"NOTIFY * HTTP/1.1\r\nNTS: ssdp-alive\r\nPORT: 7777\r\nZoneID: LINK Room\r\nIPAddr: 192.168.1.42\r\n";
-        assert_eq!(zone_member(frame, ip.into(), "LINK Room"), Some(ip));
-        assert_eq!(zone_member(frame, ip.into(), "LINK Other"), None);
-        assert_eq!(zone_member(frame, Ipv4Addr::new(192, 168, 1, 43).into(), "LINK Room"), None);
-        assert_eq!(zone_member(frame, ip.into(), ""), None);
-        assert_eq!(zone_member(b"garbage", ip.into(), "LINK Room"), None);
+    fn zone_announcements_match_full_leader_id_in_any_order() {
+        let leader = Ipv4Addr::new(192, 168, 1, 42);
+        let member = Ipv4Addr::new(192, 168, 1, 43);
+        let other = Ipv4Addr::new(192, 168, 1, 44);
+        let zone = "LINK Room_0000-X0000000-00-00000-2002_1234567890";
+        let frame = format!(
+            "NOTIFY * HTTP/1.1\r\nNTS: ssdp-alive\r\nPORT: 7777\r\nZoneID: {zone}\r\nIPAddr: {member}\r\n"
+        );
+        let mut announcements = std::collections::BTreeMap::new();
+        let (ip, group) = zone_announcement(frame.as_bytes(), member.into()).unwrap();
+        announcements.insert(ip, group);
+        assert!(zone_members(&announcements, leader).is_empty());
+        announcements.insert(other, "LINK Room_other".to_owned());
+        announcements.insert(leader, zone.to_owned());
+        assert_eq!(zone_members(&announcements, leader), vec![leader, member]);
+        assert_eq!(zone_announcement(frame.as_bytes(), other.into()), None);
+        assert_eq!(zone_announcement(b"garbage", leader.into()), None);
     }
 
     #[test]
