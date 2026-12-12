@@ -2667,11 +2667,11 @@ mod tests {
 
     #[test]
     fn transition_retry_is_specific_to_the_rejected_command() {
-        assert!!(transport_701(
+        assert!(transport_701(
             "Play",
             "Play: HTTP 500 Internal Server Error, 701 Transition not available"
         ));
-        assert!!(transport_701(
+        assert!(transport_701(
             "Stop",
             "Stop: HTTP 500 Internal Server Error, 701 Transition not available"
         ));
