@@ -540,6 +540,7 @@ impl AppState {
         let Some(renderer) = &session.renderer else { return Ok(()) };
         let current = self.dlna.volume.load(Ordering::Relaxed);
         let Some(volume) = link.update(sample, current) else { return Ok(()) };
+        tracing::info!(speaker = %renderer.name, previous = current, volume, "DLNA: forwarding system volume");
         tokio::time::timeout(Duration::from_secs(3), renderer.set_volume(volume as u8))
             .await
             .map_err(|_| "Speaker volume request timed out".to_string())?
