@@ -291,9 +291,8 @@ fn import_playlists(db: &Db, sources: &[PathBuf], tracks: &[LocalTrack]) {
                 source.file_stem().and_then(|s| s.to_str()).unwrap_or("Playlist")
             );
             let cover = folder_cover(source.parent()).or_else(|| {
-                rows.iter().find_map(|(_, json)| {
-                    serde_json::from_str::<SongItem>(json).ok()?.thumbnail
-                })
+                rows.iter()
+                    .find_map(|(_, json)| serde_json::from_str::<SongItem>(json).ok()?.thumbnail)
             });
             db.sync_m3u_playlist(
                 &canonical.to_string_lossy(),
@@ -998,7 +997,8 @@ mod tests {
     #[test]
     fn imported_playlist_uses_art_from_a_later_track() {
         let db = Db::open(Path::new(":memory:")).unwrap();
-        let dir = std::env::temp_dir().join(format!("limusic-m3u-art-{:016x}", rand::random::<u64>()));
+        let dir =
+            std::env::temp_dir().join(format!("limusic-m3u-art-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(dir.join("plain")).unwrap();
         std::fs::create_dir_all(dir.join("art")).unwrap();
         std::fs::write(dir.join("plain/a.mp3"), b"test").unwrap();
@@ -1008,13 +1008,17 @@ mod tests {
         add_folder(&db, dir.to_string_lossy().into_owned());
         scan(&db, &dir.join("cache"));
         let playlist = db.local_playlists().pop().unwrap();
-        assert_eq!(db.m3u_cover(playlist.id), Some(dir.join("art/cover.png").to_string_lossy().into_owned()));
+        assert_eq!(
+            db.m3u_cover(playlist.id),
+            Some(dir.join("art/cover.png").to_string_lossy().into_owned())
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn missing_cached_cover_is_reparsed() {
-        let dir = std::env::temp_dir().join(format!("limusic-missing-cover-{:016x}", rand::random::<u64>()));
+        let dir =
+            std::env::temp_dir().join(format!("limusic-missing-cover-{:016x}", rand::random::<u64>()));
         let cached = dir.join("cache/album.jpg");
         assert!(folder_cover_changed(&dir.join("track.mp3"), cached.to_str(), &dir.join("cache")));
     }
