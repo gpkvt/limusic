@@ -1017,8 +1017,8 @@ mod tests {
 
     #[test]
     fn missing_cached_cover_is_reparsed() {
-        let dir =
-            std::env::temp_dir().join(format!("limusic-missing-cover-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir()
+            .join(format!("limusic-missing-cover-{:016x}", rand::random::<u64>()));
         let cached = dir.join("cache/album.jpg");
         assert!(folder_cover_changed(&dir.join("track.mp3"), cached.to_str(), &dir.join("cache")));
     }

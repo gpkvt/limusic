@@ -2732,10 +2732,11 @@ fn local_playlist_card(state: &Arc<AppState>, p: &crate::db::LocalPlaylist) -> B
     let id = format!("{LOCAL_PLAYLIST_PREFIX}{}", p.id);
     // A cover the user picked, else the first track's art, which is what YouTube shows for a
     // playlist too short for its four-track collage.
-    let thumbnail = custom_cover(state, &id).or_else(|| imported_cover(state, p.id)).or_else(|| {
-        let first = p.first_song.as_deref()?;
-        serde_json::from_str::<SongItem>(first).ok()?.thumbnail
-    });
+    let thumbnail =
+        custom_cover(state, &id).or_else(|| imported_cover(state, p.id)).or_else(|| {
+            let first = p.first_song.as_deref()?;
+            serde_json::from_str::<SongItem>(first).ok()?.thumbnail
+        });
     BrowseItem {
         kind: "playlist",
         id,
@@ -2805,10 +2806,7 @@ pub async fn local_playlists(state: St<'_>) -> Result<Vec<LibraryCard>, String> 
         .db
         .local_playlists()
         .iter()
-        .map(|p| LibraryCard {
-            item: local_playlist_card(&state, p),
-            imported_m3u: p.imported_m3u,
-        })
+        .map(|p| LibraryCard { item: local_playlist_card(&state, p), imported_m3u: p.imported_m3u })
         .collect())
 }
 
