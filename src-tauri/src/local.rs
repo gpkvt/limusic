@@ -1010,7 +1010,7 @@ mod tests {
         let playlist = db.local_playlists().pop().unwrap();
         assert_eq!(
             db.m3u_cover(playlist.id),
-            Some(dir.join("art/cover.png").to_string_lossy().into_owned())
+            Some(dir.join("art").join("cover.png").to_string_lossy().into_owned())
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
