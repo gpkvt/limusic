@@ -1376,8 +1376,18 @@ pub async fn comment_delete(state: St<'_>, comment_id: String) -> Result<(), Com
     Ok(())
 }
 
+/// Library-only display metadata. The underlying item stays a playlist for all playback,
+/// navigation and editing operations.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryCard {
+    #[serde(flatten)]
+    item: BrowseItem,
+    imported_m3u: bool,
+}
+
 #[tauri::command]
-pub async fn get_library(state: St<'_>) -> Result<Vec<BrowseItem>, String> {
+pub async fn get_library(state: St<'_>) -> Result<Vec<LibraryCard>, String> {
     let client = metadata_client(&state)?;
     // Signed out there is no YouTube library to ask for (the browse would come back as a sign-in
     // shell), but On Repeat is built from this machine's play history and is still real.
@@ -1410,16 +1420,23 @@ pub async fn get_library(state: St<'_>) -> Result<Vec<BrowseItem>, String> {
     }
     // The playlists on this machine next, signed in or not: they belong to no account.
     let at = usize::from(items.first().is_some_and(|i| i.id == ON_REPEAT_ID));
-    let local: Vec<BrowseItem> =
-        state.db.local_playlists().iter().map(|p| local_playlist_card(&state, p)).collect();
-    items.splice(at..at, local);
+    let local = state.db.local_playlists();
+    let imported: std::collections::HashSet<String> = local
+        .iter()
+        .filter(|p| p.imported_m3u)
+        .map(|p| format!("{LOCAL_PLAYLIST_PREFIX}{}", p.id))
+        .collect();
+    items.splice(at..at, local.iter().map(|p| local_playlist_card(&state, p)));
     // A card has nowhere to put two images, so a custom cover simply is the artwork here.
     for item in &mut items {
         if let Some(cover) = custom_cover(&state, &item.id) {
             item.thumbnail = Some(cover);
         }
     }
-    Ok(items)
+    Ok(items
+        .into_iter()
+        .map(|item| LibraryCard { imported_m3u: imported.contains(&item.id), item })
+        .collect())
 }
 
 /// Empty rather than an error when signed out: the Library page merges the user's local saves into
@@ -2697,13 +2714,25 @@ pub(crate) fn db_err(e: rusqlite::Error) -> String {
     }
 }
 
+// An M3U may sit in a folder with no audio tracks of its own. Its artwork is not necessarily
+// covered by the scan's song-thumbnail grants, especially just after adding a watched folder.
+fn imported_cover(state: &Arc<AppState>, key: i64) -> Option<String> {
+    let path = state.db.m3u_cover(key)?;
+    let scope = state.app.asset_protocol_scope();
+    scope.allow_file(&path).ok()?;
+    if let Ok(real) = std::path::Path::new(&path).canonicalize() {
+        scope.allow_file(real).ok()?;
+    }
+    Some(path)
+}
+
 /// The library card. The subtitle is English on purpose: Rust never learns the UI language, so
 /// `api.ts` rewords it on the way in, the same as On Repeat's.
 fn local_playlist_card(state: &Arc<AppState>, p: &crate::db::LocalPlaylist) -> BrowseItem {
     let id = format!("{LOCAL_PLAYLIST_PREFIX}{}", p.id);
     // A cover the user picked, else the first track's art, which is what YouTube shows for a
     // playlist too short for its four-track collage.
-    let thumbnail = custom_cover(state, &id).or_else(|| state.db.m3u_cover(p.id)).or_else(|| {
+    let thumbnail = custom_cover(state, &id).or_else(|| imported_cover(state, p.id)).or_else(|| {
         let first = p.first_song.as_deref()?;
         serde_json::from_str::<SongItem>(first).ok()?.thumbnail
     });
@@ -2743,7 +2772,7 @@ fn local_playlist_page(state: &Arc<AppState>, id: &str) -> Result<PlaylistPage, 
         thumbnail: items.first().and_then(|s| s.thumbnail.clone()),
         description: (!p.description.is_empty()).then_some(p.description),
         privacy: None,
-        cover: custom_cover(state, id).or_else(|| state.db.m3u_cover(key)),
+        cover: custom_cover(state, id).or_else(|| imported_cover(state, key)),
         items,
         continuation: None, // it is all here: nothing to page through
         owned: true,
@@ -2771,8 +2800,16 @@ fn remove_local_rows(state: &Arc<AppState>, playlist_id: &str, rows: &[i64]) -> 
 /// (the count and the artwork follow the tracks), and falls back on them when the account's
 /// library can't be fetched, since these need no network.
 #[tauri::command]
-pub async fn local_playlists(state: St<'_>) -> Result<Vec<BrowseItem>, String> {
-    Ok(state.db.local_playlists().iter().map(|p| local_playlist_card(&state, p)).collect())
+pub async fn local_playlists(state: St<'_>) -> Result<Vec<LibraryCard>, String> {
+    Ok(state
+        .db
+        .local_playlists()
+        .iter()
+        .map(|p| LibraryCard {
+            item: local_playlist_card(&state, p),
+            imported_m3u: p.imported_m3u,
+        })
+        .collect())
 }
 
 /// Add tracks to a playlist on this machine, answering per track whether it went in (`false`: it

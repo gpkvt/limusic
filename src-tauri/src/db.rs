@@ -1482,7 +1482,8 @@ impl Db {
             "SELECT p.id, p.title, p.description,
                     (SELECT COUNT(*) FROM local_playlist_tracks t WHERE t.playlist_id = p.id),
                     (SELECT song_json FROM local_playlist_tracks t WHERE t.playlist_id = p.id
-                     ORDER BY t.pos, t.id LIMIT 1)
+                     ORDER BY t.pos, t.id LIMIT 1),
+                    EXISTS(SELECT 1 FROM local_m3u_sources s WHERE s.playlist_id = p.id)
              FROM local_playlists p {}
              ORDER BY p.updated_at DESC, p.id DESC",
             if id.is_some() { "WHERE p.id = ?1" } else { "" }
@@ -1494,6 +1495,7 @@ impl Db {
                 description: r.get(2)?,
                 count: r.get(3)?,
                 first_song: r.get(4)?,
+                imported_m3u: r.get(5)?,
             })
         };
         let mut out = Vec::new();
@@ -1989,6 +1991,8 @@ pub struct LocalPlaylist {
     pub count: i64,
     /// The first track's stored `SongItem`, whose artwork stands in for a cover nobody picked.
     pub first_song: Option<String>,
+    /// Source provenance, not inferred from the editable playlist title.
+    pub imported_m3u: bool,
 }
 
 #[cfg(test)]

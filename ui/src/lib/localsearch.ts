@@ -8,6 +8,11 @@
 // plain strings once per library change, and each keystroke scans those instead.
 import type { BrowseItem, SongItem } from './api';
 
+/** A library placement rule; never change the card's kind or playback ID. */
+export function importedAlbum(item: BrowseItem): boolean {
+	return item.kind === 'playlist' && item.importedM3u === true;
+}
+
 /** A list prepared for scanning: `name[i]` and `hay[i]` are the lowercased text of `items[i]`. */
 export interface Indexed<T> {
 	items: T[];

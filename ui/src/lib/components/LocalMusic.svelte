@@ -21,11 +21,12 @@
 	import TrackFilter from './TrackFilter.svelte';
 	import TrackRow from './TrackRow.svelte';
 	import * as api from '$lib/api';
-	import { indexCards, indexSongs, match } from '$lib/localsearch';
+	import { importedAlbum, indexCards, indexSongs, match } from '$lib/localsearch';
 	import { t } from '$lib/i18n.svelte';
 	import {
 		addLocalFolder,
 		local,
+		library,
 		openAddToPlaylist,
 		openPlayer,
 		playback,
@@ -53,14 +54,15 @@
 	// strings once per library change and each keystroke scans those. Reading `ix` at all is behind
 	// the empty-query check below, so a library nobody searches never pays for the pass.
 	let query = $state('');
+	const albumCards = $derived([...local.albums, ...library.items.filter(importedAlbum)]);
 	const ix = $derived({
 		songs: indexSongs(local.songs),
-		albums: indexCards(local.albums),
+		albums: indexCards(albumCards),
 		artists: indexCards(local.artists)
 	});
 	const q = $derived(query.trim());
 	const songs = $derived(q ? match(ix.songs, q) : local.songs);
-	const albums = $derived(q ? match(ix.albums, q) : local.albums);
+	const albums = $derived(q ? match(ix.albums, q) : albumCards);
 	const artists = $derived(q ? match(ix.artists, q) : local.artists);
 
 	$effect(() => {
@@ -158,7 +160,7 @@
 				<MediaCardSkeleton />
 			{/each}
 		</div>
-	{:else if local.songs.length}
+	{:else if local.songs.length || albumCards.length}
 		<Tabs.Root bind:value={view}>
 			<!-- Above the tabs, so they are there on Albums and Artists too (#95): Local opens on Albums. -->
 			<div class="mb-3 flex gap-2">
