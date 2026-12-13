@@ -290,7 +290,10 @@ fn import_playlists(db: &Db, sources: &[PathBuf], tracks: &[LocalTrack]) {
                 "local: {}",
                 source.file_stem().and_then(|s| s.to_str()).unwrap_or("Playlist")
             );
-            let cover = folder_cover(source.parent());
+            let cover = folder_cover(source.parent()).or_else(|| {
+                rows.iter()
+                    .find_map(|(_, json)| serde_json::from_str::<SongItem>(json).ok()?.thumbnail)
+            });
             db.sync_m3u_playlist(
                 &canonical.to_string_lossy(),
                 &title,
@@ -607,7 +610,10 @@ fn folder_cover_changed(file: &Path, old: Option<&str>, covers_dir: &Path) -> bo
     let current = folder_cover(file.parent());
     match current.as_deref() {
         Some(cover) => old != Some(cover),
-        None => old.is_some_and(|p| !Path::new(p).starts_with(covers_dir)),
+        None => old.is_some_and(|p| {
+            let path = Path::new(p);
+            !path.starts_with(covers_dir) || !path.is_file()
+        }),
     }
 }
 
@@ -968,11 +974,15 @@ mod tests {
             .ends_with("artist.png")));
         let playlist = db.local_playlists().pop().unwrap();
         assert_eq!(playlist.title, "local: Mix");
+        assert!(playlist.imported_m3u);
+        assert!(db.m3u_cover(playlist.id).unwrap().ends_with("cover.png"));
+        let manual = db.create_local_playlist("local: manually named", 0).unwrap();
+        assert!(!db.local_playlist(manual).unwrap().imported_m3u);
         let first = db.local_playlist_tracks(playlist.id);
         assert_eq!(first.len(), 2);
         assert!(first[0].1.contains("b.mp3"));
         scan(&db, &dir.join("cache"));
-        assert_eq!(db.local_playlists().len(), 1);
+        assert_eq!(db.local_playlists().len(), 2);
         assert_eq!(db.local_playlist_tracks(playlist.id), first);
         std::fs::write(dir.join("Mix.m3u8"), "a.mp3\nb.mp3\n").unwrap();
         scan(&db, &dir.join("cache"));
@@ -982,6 +992,35 @@ mod tests {
         scan(&db, &dir.join("cache"));
         assert_eq!(db.local_playlist_tracks(playlist.id), second);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn imported_playlist_uses_art_from_a_later_track() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("limusic-m3u-art-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(dir.join("plain")).unwrap();
+        std::fs::create_dir_all(dir.join("art")).unwrap();
+        std::fs::write(dir.join("plain/a.mp3"), b"test").unwrap();
+        std::fs::write(dir.join("art/b.mp3"), b"test").unwrap();
+        std::fs::write(dir.join("art/cover.png"), b"test").unwrap();
+        std::fs::write(dir.join("Mix.m3u"), "plain/a.mp3\nart/b.mp3\n").unwrap();
+        add_folder(&db, dir.to_string_lossy().into_owned());
+        scan(&db, &dir.join("cache"));
+        let playlist = db.local_playlists().pop().unwrap();
+        assert_eq!(
+            db.m3u_cover(playlist.id),
+            Some(dir.join("art").join("cover.png").to_string_lossy().into_owned())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_cached_cover_is_reparsed() {
+        let dir = std::env::temp_dir()
+            .join(format!("limusic-missing-cover-{:016x}", rand::random::<u64>()));
+        let cached = dir.join("cache/album.jpg");
+        assert!(folder_cover_changed(&dir.join("track.mp3"), cached.to_str(), &dir.join("cache")));
     }
 
     #[test]

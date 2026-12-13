@@ -158,6 +158,8 @@ export interface SavedAccount {
 
 export interface BrowseItem {
 	kind: 'song' | 'playlist' | 'album' | 'artist';
+	/** Imported from a watched M3U/M3U8 file; displayed with albums, still a playlist. */
+	importedM3u?: boolean;
 	/** videoId (song) or browseId (playlist/album/artist). */
 	id: string;
 	title: string;

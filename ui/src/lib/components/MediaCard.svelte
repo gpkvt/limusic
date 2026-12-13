@@ -6,7 +6,7 @@
 	import { ON_REPEAT_ID, isDlnaPlaylist } from '$lib/api';
 	import { generatedDlnaCover } from '$lib/dlna-cover';
 	import type { BrowseItem } from '$lib/api';
-	import { thumb } from '$lib/thumb';
+	import { originalThumb, thumb } from '$lib/thumb';
 	import { setDragItem } from '$lib/dnd';
 	import { openItem, playItem } from '$lib/browse';
 	import ItemMenu from './ItemMenu.svelte';
@@ -41,11 +41,12 @@
 	const srcset = $derived(
 		attempt === 0 && small && sized && small !== sized ? `${small} 1x, ${sized} 2x` : undefined
 	);
-	const src = $derived(attempt === 0 ? sized : item.thumbnail);
+	const original = $derived(originalThumb(item.thumbnail));
+	const src = $derived(attempt === 0 ? sized : original);
 	const generated = $derived(isDlnaPlaylist(item.id) && (!item.thumbnail || attempt >= 2)
 		? generatedDlnaCover(item.id, item.title) : undefined);
 	// Skip the retry when `thumb` left the URL untouched — it would refetch the same dead URL.
-	const imgFailed = () => (attempt = attempt === 0 && sized !== item.thumbnail ? 1 : 2);
+	const imgFailed = () => (attempt = attempt === 0 && sized !== original ? 1 : 2);
 
 	let playing = $state(false); // in-flight guard for the fetch-then-play path
 
