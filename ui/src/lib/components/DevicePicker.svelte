@@ -1,3 +1,10 @@
+<script module lang="ts">
+	import type { DlnaMemberVolume } from '$lib/api';
+	import { groupMixerState, selectGroup, refreshGroup, needsGroupRefresh } from '$lib/group-mixer';
+
+	const mixerState = $state(groupMixerState<DlnaMemberVolume>());
+</script>
+
 <script lang="ts">
 	// Where the music plays, Spotify Connect style: this desktop or a linked device. Picking one
 	// moves what plays there, where it is (src-tauri/src/devicelink.rs).
@@ -31,60 +38,53 @@
 		!!selected && !link.remote && selected.manufacturer.toLowerCase().includes('libratone')
 			&& /^LINK\s/i.test(selected.name)
 	);
-	const mixerTarget = $derived(open && canMix && selected ? selected.udn + ':' + selected.name + ':' + selected.address : '');
+	const mixerTarget = $derived(canMix && selected ? selected.udn + ':' + selected.name + ':' + selected.address : '');
 	let mixerOpen = $state(false);
-	let members = $state<api.DlnaMemberVolume[]>([]);
-	let mixBusy = $state(false);
-	let mixError = $state('');
-	let mixerEpoch = 0;
+	const members = $derived(mixerState.rows);
+	const mixBusy = $derived(mixerState.busy);
+	const mixError = $derived(mixerState.error);
 
 	$effect(() => {
-		// Invalidate outstanding requests on closing or changing the selected output.
-		mixerTarget;
-		mixerEpoch++;
-		mixerOpen = false;
-		members = [];
-		mixBusy = false;
-		mixError = '';
+		const target = mixerTarget;
+		const udn = selected?.udn ?? '';
+		// Preload on startup restore and output changes, even with the popup closed.
+		// Multiple picker instances share the same in-flight request and results.
+		untrack(() => {
+			mixerOpen = false;
+			void selectGroup(mixerState, target, () => api.dlnaGroupVolumes(udn));
+		});
+	});
+
+	$effect(() => {
+		if (!open) mixerOpen = false;
 	});
 
 	async function refreshGroupVolumes() {
 		const udn = selected?.udn;
-		if (!udn || !mixerTarget || mixBusy) return;
-		const epoch = ++mixerEpoch;
-		mixBusy = true;
-		mixError = '';
-		try {
-			const rows = await api.dlnaGroupVolumes(udn);
-			if (epoch !== mixerEpoch) return;
-			members = rows;
-		} catch (e) {
-			if (epoch === mixerEpoch) mixError = String(e);
-		} finally {
-			if (epoch === mixerEpoch) mixBusy = false;
-		}
+		if (!udn) return;
+		await refreshGroup(mixerState, mixerTarget, () => api.dlnaGroupVolumes(udn));
 	}
 
 	function toggleMixer() {
 		mixerOpen = !mixerOpen;
-		if (mixerOpen) void refreshGroupVolumes();
+		if (mixerOpen && needsGroupRefresh(mixerState)) void refreshGroupVolumes();
 	}
 
 	async function setMemberVolume(member: api.DlnaMemberVolume, value: number) {
 		const udn = selected?.udn;
-		if (!udn || !mixerTarget || mixBusy || member.volume === null) return;
-		const epoch = ++mixerEpoch;
-		mixBusy = true;
-		mixError = '';
+		if (!udn || !mixerTarget || mixerTarget !== mixerState.target || mixBusy || member.volume === null) return;
+		const epoch = ++mixerState.epoch;
+		mixerState.busy = true;
+		mixerState.error = '';
 		try {
 			const confirmed = await api.dlnaSetMemberVolume(udn, member.id, value);
-			if (epoch === mixerEpoch) {
-				members = members.map((m) => m.id === member.id ? { ...m, volume: confirmed } : m);
+			if (epoch === mixerState.epoch) {
+				mixerState.rows = members.map((m) => m.id === member.id ? { ...m, volume: confirmed } : m);
 			}
 		} catch (e) {
-			if (epoch === mixerEpoch) mixError = String(e);
+			if (epoch === mixerState.epoch) mixerState.error = String(e);
 		} finally {
-			if (epoch === mixerEpoch) mixBusy = false;
+			if (epoch === mixerState.epoch) mixerState.busy = false;
 		}
 	}
 
