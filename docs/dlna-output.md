@@ -30,7 +30,17 @@ Select a Libratone group (advertised as `LINK …`) and open the device picker a
 
 Volume writes use the physical device's serial-number identity and revalidate the advertised group and selected LAN interface before sending only the vendor volume command. They read back the reported volume rather than optimistically claiming success. No transport, mute, grouping, or ungrouping commands are sent. The existing main volume slider continues to control the selected DLNA output as before. If the speaker doesn't respond, its individual control is unavailable; the group playback path is unaffected.
 
-The protocol framing, name, serial number and volume commands are documented by the independent [python_libratone_zipp project](https://github.com/Chouffy/python_libratone_zipp). No external library or daemon is needed. Automatic group discovery additionally needs incoming UDP 1800 on the selected LAN interface. The mixer needs LAN UDP access to port 7777 on the physical speakers and replies to local UDP 7778 and notifications to UDP 3333 (acknowledged on speaker UDP 3334); it does not change firewall rules. Actual individual-volume behavior on grouped Zipp hardware requires validation.
+The protocol framing, name, serial number and volume commands are documented by the independent [python_libratone_zipp project](https://github.com/Chouffy/python_libratone_zipp). No external library or daemon is needed. Automatic group discovery additionally needs incoming UDP 1800 on the selected LAN interface. The mixer needs LAN UDP access to port 7777 on the physical speakers and replies to local UDP 7778 and notifications to UDP 3333 (acknowledged on speaker UDP 3334); it does not change firewall rules. Discovery and individual volume reads have been verified with three grouped Zipp speakers after allowing the incoming LAN ports below. Individual volume writes on grouped hardware still require validation.
+
+For UFW, allow incoming UDP 1800 (announcements), 7778 (responses), and 3333 (notifications) from your trusted speaker subnet on the actual LAN interface. For example, replace the example interface and subnet with your own:
+
+```sh
+sudo ufw allow in on wlan0 from 192.168.1.0/24 to any port 1800 proto udp
+sudo ufw allow in on wlan0 from 192.168.1.0/24 to any port 7778 proto udp
+sudo ufw allow in on wlan0 from 192.168.1.0/24 to any port 3333 proto udp
+```
+
+Keep the firewall enabled; do not expose these ports to the internet. Check rule ordering if an earlier deny rule matches. A packet capture may see announcements that the firewall prevents the application from receiving. If only the leader appears, check UDP 1800; if individual speakers time out, check UDP 7778 and 3333 for every group member. The normal DLNA relay and discovery rules above remain separate.
 
 ## Playback and group discovery diagnostics
 
