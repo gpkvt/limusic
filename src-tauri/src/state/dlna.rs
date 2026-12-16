@@ -64,6 +64,20 @@ impl Default for Output {
 }
 
 impl Output {
+    // A queue change or rapid skip can request a new preparation while the old
+    // one is still resolving or shutting down FFmpeg. Don't lose the new request.
+    async fn prime_turn(
+        &self,
+        generation: &AtomicU64,
+        gen: u64,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if generation.load(Ordering::SeqCst) != gen {
+            return None;
+        }
+        let turn = self.preparing.lock().await;
+        (generation.load(Ordering::SeqCst) == gen).then_some(turn)
+    }
+
     fn claim_retry(&self, gen: u64) -> bool {
         self.retried_generation
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
@@ -1851,7 +1865,7 @@ impl AppState {
 
     /// One bounded, private next-track conversion. Never enqueues in mpv or sends a SOAP command.
     pub(super) async fn dlna_prime(self: &Arc<Self>, gen: u64) {
-        let Ok(_turn) = self.dlna.preparing.try_lock() else { return };
+        let Some(_turn) = self.dlna.prime_turn(&self.generation, gen).await else { return };
         if !self.dlna_active()
             || self.generation.load(Ordering::SeqCst) != gen
             || self.current_loading()
@@ -2793,6 +2807,23 @@ mod tests {
         // A short track can genuinely finish before the startup grace interval ends.
         assert!(interruption_confirmed(Duration::from_secs(4), true, true));
         assert!(!interruption_confirmed(Duration::from_secs(4), false, true));
+    }
+
+    #[tokio::test]
+    async fn next_preparation_waits_for_previous_generation_and_rechecks_identity() {
+        let output = Output::default();
+        let generation = AtomicU64::new(1);
+        let old = output.prime_turn(&generation, 1).await.unwrap();
+        generation.store(2, Ordering::SeqCst);
+        let next = output.prime_turn(&generation, 2);
+        tokio::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        drop(old);
+        let turn = next.await.unwrap();
+        generation.store(3, Ordering::SeqCst);
+        assert!(output.prime_turn(&generation, 2).await.is_none());
+        drop(turn);
+        assert!(output.prime_turn(&generation, 3).await.is_some());
     }
 
     #[test]
