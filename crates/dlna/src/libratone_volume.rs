@@ -239,7 +239,6 @@ impl Client {
     async fn volume(&self) -> Result<u8> {
         parse_volume(&self.get(VOLUME).await?).context("Invalid speaker volume")
     }
-
 }
 
 #[derive(Clone, Serialize)]
@@ -357,7 +356,8 @@ impl Mixer {
         ensure!(volume <= 100, "Volume must be between 0 and 100");
         let member = self.members.iter_mut().find(|m| m.row.id == id).context("Unknown speaker")?;
         let client = Client::open(member.row.address, self.local).await?;
-        let serial = member.serial.as_deref().context("Speaker identity unavailable; refresh first")?;
+        let serial =
+            member.serial.as_deref().context("Speaker identity unavailable; refresh first")?;
         ensure!(client.get(SERIAL).await? == serial, "Speaker identity changed");
         // No transport commands: only a physical-device volume write.
         client.send(VOLUME, true, volume.to_string().as_bytes()).await?;
