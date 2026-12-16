@@ -2817,12 +2817,24 @@ mod tests {
         generation.store(2, Ordering::SeqCst);
         let next = output.prime_turn(&generation, 2);
         tokio::pin!(next);
-        assert!(futures_util::poll!(&mut next).is_pending());
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("preparation must wait for the previous worker"),
+            _ = std::future::ready(()) => {}
+        }
         drop(old);
         let turn = next.await.unwrap();
+        let stale = output.prime_turn(&generation, 2);
+        tokio::pin!(stale);
+        tokio::select! {
+            biased;
+            _ = &mut stale => panic!("preparation must wait for the previous worker"),
+            _ = std::future::ready(()) => {}
+        }
         generation.store(3, Ordering::SeqCst);
-        assert!(output.prime_turn(&generation, 2).await.is_none());
         drop(turn);
+        assert!(stale.await.is_none());
+        assert!(output.prime_turn(&generation, 2).await.is_none());
         assert!(output.prime_turn(&generation, 3).await.is_some());
     }
 
