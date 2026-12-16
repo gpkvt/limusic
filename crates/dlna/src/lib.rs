@@ -731,7 +731,8 @@ async fn soap(service: &Service, action: &str, arguments: &[(&str, &str)]) -> Re
         r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"{encoding}><s:Body><u:{action} xmlns:u="{}">{fields}</u:{action}></s:Body></s:Envelope>"#,
         service.kind
     );
-    let response = soap_client().await?
+    let client = soap_client().await?;
+    let response = client
         .post(service.control.clone())
         .header("Content-Type", "text/xml; charset=utf-8")
         .header("SOAPAction", format!("\"{}#{action}\"", service.kind))
@@ -1766,7 +1767,6 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
-
     #[tokio::test]
     async fn soap_requests_share_the_lan_client() {
         let first = super::soap_client().await.unwrap();
