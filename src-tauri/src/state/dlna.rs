@@ -334,6 +334,30 @@ fn startup_ready(state: &str, current_uri: &str, requested_uri: &str) -> Option<
     }
 }
 
+// SetAVTransportURI can briefly report the requested URI as idle before
+// firmware starts it automatically. Never send Play on that first idle sample.
+#[derive(Default)]
+struct StartupReadiness {
+    idle_samples: u8,
+}
+
+impl StartupReadiness {
+    fn observe(&mut self, state: &str, current_uri: &str, requested_uri: &str) -> Option<bool> {
+        match startup_ready(state, current_uri, requested_uri) {
+            Some(true) => {
+                self.idle_samples = 0;
+                Some(true)
+            }
+            Some(false) if confirmed(&mut self.idle_samples, true) => Some(false),
+            Some(false) => None,
+            None => {
+                self.idle_samples = 0;
+                None
+            }
+        }
+    }
+}
+
 fn transport_701(action: &str, error: &str) -> bool {
     error.starts_with(&format!("{action}: HTTP 500 ")) && error.contains(", 701 ")
 }
@@ -2147,12 +2171,19 @@ impl AppState {
     ) -> anyhow::Result<()> {
         for attempt in 0..2 {
             let already_playing = tokio::time::timeout(Duration::from_secs(4), async {
+                let mut readiness = StartupReadiness::default();
                 loop {
                     tokio::time::sleep(Duration::from_millis(350)).await;
                     anyhow::ensure!(self.dlna_wants_playback(gen), "Playback superseded");
                     let state = renderer.state().await?;
                     let current_uri = renderer.current_uri().await?;
-                    if let Some(playing) = startup_ready(&state, &current_uri, uri) {
+                    tracing::debug!(
+                        generation = gen,
+                        %state,
+                        owns_uri = current_uri == uri,
+                        "DLNA: startup readiness sample"
+                    );
+                    if let Some(playing) = readiness.observe(&state, &current_uri, uri) {
                         return Ok::<_, anyhow::Error>(playing);
                     }
                 }
@@ -2167,6 +2198,7 @@ impl AppState {
                 );
                 return Ok(());
             }
+            tracing::info!(generation = gen, attempt = attempt + 1, "DLNA: sending Play");
             match renderer.play().await {
                 Err(error) if attempt == 0 && transport_701("Play", &error.to_string()) => {
                     tracing::debug!(
@@ -2753,6 +2785,25 @@ mod tests {
         assert_eq!(startup_ready("STOPPED", "other", uri), None);
         assert_eq!(startup_ready("STOPPED", "", uri), None);
         assert_eq!(startup_ready("STOPPED", "", ""), None);
+    }
+
+    #[test]
+    fn startup_waits_for_stable_idle_and_detects_automatic_playback() {
+        let uri = "http://speaker-test/track.mp3";
+        let mut readiness = StartupReadiness::default();
+        assert_eq!(readiness.observe("STOPPED", uri, uri), None);
+        assert_eq!(readiness.observe("PLAYING", uri, uri), Some(true));
+
+        assert_eq!(readiness.observe("STOPPED", uri, uri), None);
+        assert_eq!(readiness.observe("TRANSITIONING", uri, uri), None);
+        assert_eq!(readiness.observe("STOPPED", uri, uri), None);
+        assert_eq!(readiness.observe("STOPPED", "old", uri), None);
+        assert_eq!(readiness.observe("STOPPED", uri, uri), None);
+        assert_eq!(readiness.observe("STOPPED", uri, uri), Some(false));
+
+        let mut paused = StartupReadiness::default();
+        assert_eq!(paused.observe("PAUSED_PLAYBACK", uri, uri), None);
+        assert_eq!(paused.observe("PAUSED_PLAYBACK", uri, uri), Some(false));
     }
 
     #[test]
