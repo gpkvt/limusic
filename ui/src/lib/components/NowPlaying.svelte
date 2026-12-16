@@ -27,6 +27,7 @@
 		openAddToPlaylist,
 		pageCover,
 		playback,
+		transportPress,
 		prefs,
 		toggleNowPlayingRating,
 		ui,
@@ -163,7 +164,7 @@
 		flash = playback.paused ? 'play' : 'pause';
 		clearTimeout(flashTimer);
 		flashTimer = setTimeout(() => (flash = null), 220);
-		api.togglePause();
+		void transportPress('toggle');
 	}
 
 	// Scrolling the artwork is the volume, same step as the slider. The level only draws while the

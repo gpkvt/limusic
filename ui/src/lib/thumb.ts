@@ -1,5 +1,12 @@
 import { convertFileSrc } from '@tauri-apps/api/core';
 
+/** Original artwork URL, including local paths that need Tauri's asset protocol. */
+export function originalThumb(url: string | undefined | null): string | undefined {
+	if (!url) return undefined;
+	if (url.startsWith('/') || /^[A-Za-z]:[\\/]/.test(url)) return convertFileSrc(url);
+	return url;
+}
+
 // Rewrite a Google image URL to (about) the pixel size a slot actually renders, so WebKitGTK
 // doesn't decode a 544px (or 1080p) image for a 40px row. Only lh3/yt3 googleusercontent-style
 // URLs carry the size in the URL (`=w544-h544` / `=s576` suffixes). A video's i.ytimg thumb has its

@@ -5040,7 +5040,11 @@ impl AppState {
             return;
         }
         // A linked phone already playing keeps the music; routed, this index would land on its queue.
-        if !enabled() || !self.player.is_idle() || self.showing_remote() || self.lt.is_guest().await
+        if !enabled()
+            || self.generation.load(Ordering::SeqCst) != 0
+            || !self.player.is_idle()
+            || self.showing_remote()
+            || self.lt.is_guest().await
         {
             return;
         }

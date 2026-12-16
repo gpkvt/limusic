@@ -1415,7 +1415,9 @@ pub fn run() {
                 let st = app_state.clone();
                 tauri::async_runtime::spawn(async move {
                     st.restore_queue().await;
-                    st.play_on_start().await;
+                    if st.restore_dlna_output().await {
+                        st.play_on_start().await;
+                    }
                 });
             }
 

@@ -4,6 +4,7 @@
 	import { onMount, untrack } from 'svelte';
 	import { HugeiconsIcon } from '@hugeicons/svelte';
 	import {
+		ArrowDown01Icon,
 		ComputerIcon,
 		ComputerPhoneSyncIcon,
 		PlusSignIcon,
@@ -24,7 +25,6 @@
 	let renderers = $state<api.DlnaRenderer[]>([]);
 	let scanning = $state(false);
 	let scanError = $state('');
-	let manualLocation = $state('');
 	let switching = $state(false);
 	const selected = $derived(playback.dlna);
 	const canMix = $derived(
@@ -34,7 +34,6 @@
 	const mixerTarget = $derived(open && canMix && selected ? selected.udn + ':' + selected.name + ':' + selected.address : '');
 	let mixerOpen = $state(false);
 	let members = $state<api.DlnaMemberVolume[]>([]);
-	let memberAddress = $state('');
 	let mixBusy = $state(false);
 	let mixError = $state('');
 	let mixerEpoch = 0;
@@ -45,22 +44,20 @@
 		mixerEpoch++;
 		mixerOpen = false;
 		members = [];
-		memberAddress = '';
 		mixBusy = false;
 		mixError = '';
 	});
 
-	async function refreshGroupVolumes(add?: string) {
+	async function refreshGroupVolumes() {
 		const udn = selected?.udn;
 		if (!udn || !mixerTarget || mixBusy) return;
 		const epoch = ++mixerEpoch;
 		mixBusy = true;
 		mixError = '';
 		try {
-			const rows = await api.dlnaGroupVolumes(udn, add);
+			const rows = await api.dlnaGroupVolumes(udn);
 			if (epoch !== mixerEpoch) return;
 			members = rows;
-			if (add) memberAddress = '';
 		} catch (e) {
 			if (epoch === mixerEpoch) mixError = String(e);
 		} finally {
@@ -123,7 +120,7 @@
 		untrack(() => { void refreshRenderers(); });
 		// Speakers can wake or rejoin a native group while the picker is open.
 		const timer = setInterval(() => {
-			if (!manualLocation.trim()) void refreshRenderers();
+			if (!mixerOpen) void refreshRenderers();
 		}, 15000);
 		return () => clearInterval(timer);
 	});
@@ -135,18 +132,6 @@
 		try { await api.dlnaSelect(udn); }
 		catch (e) { toast.error(String(e)); }
 		finally { switching = false; }
-	}
-
-	async function addRenderer() {
-		if (!manualLocation.trim() || scanning) return;
-		scanning = true;
-		try {
-			const d = await api.dlnaAddRenderer(manualLocation.trim());
-			renderers = [...renderers.filter((r) => r.udn !== d.udn), d];
-			manualLocation = '';
-			scanError = '';
-		} catch (e) { scanError = String(e); }
-		finally { scanning = false; }
 	}
 
 	async function playOn(deviceId: string) {
@@ -175,13 +160,14 @@
 	};
 </script>
 
-	{#snippet row(icon: typeof ComputerIcon, name: string, status: string, active: boolean, disabled: boolean, pick: () => void)}
+	{#snippet row(icon: typeof ComputerIcon, name: string, status: string, active: boolean, disabled: boolean, pick: () => void, expandable = false)}
 		<button
 			class="flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition enabled:cursor-pointer disabled:opacity-50 {active
 				? 'bg-primary/10'
 				: 'enabled:hover:bg-foreground/10'}"
 			{disabled}
 			aria-current={active}
+			aria-expanded={expandable ? mixerOpen : undefined}
 			onclick={pick}
 		>
 			<span
@@ -195,8 +181,40 @@
 				<span class="block truncate text-sm font-medium {active ? 'text-primary' : ''}">{name}</span>
 				<span class="block truncate text-xs text-muted-foreground">{status}</span>
 			</span>
-			{#if active}<HugeiconsIcon icon={VolumeHighIcon} class="size-4 shrink-0 text-primary" />{/if}
+			{#if expandable}<HugeiconsIcon icon={ArrowDown01Icon} class="size-4 shrink-0 text-primary {mixerOpen ? 'rotate-180' : ''}" />{:else if active}<HugeiconsIcon icon={VolumeHighIcon} class="size-4 shrink-0 text-primary" />{/if}
 		</button>
+	{/snippet}
+
+	{#snippet mixer()}
+		{#if mixerOpen}
+			<div class="ml-8 mr-1 my-1 rounded-lg border p-2.5">
+				{#if mixBusy}<p class="mb-2 text-xs text-muted-foreground" role="status">Discovering group members and reading volumes…</p>{/if}
+					<p class="mb-2 text-xs text-muted-foreground">Adjust physical speakers separately.</p>
+						{#each members as member (member.id)}
+							<div class="mb-2">
+								<div class="flex items-center justify-between gap-2 text-xs">
+									<span class="truncate" title={member.address}>{member.name}</span>
+									<span>{member.volume === null ? 'Unavailable' : member.volume + '%'}</span>
+								</div>
+								{#if member.error}<p class="mb-1 break-words text-xs text-muted-foreground">{member.error}</p>{/if}
+								<input type="range" min="0" max="100" step="1"
+									class="w-full accent-primary"
+									aria-label={'Volume of ' + member.name}
+									value={member.volume ?? 0}
+									disabled={mixBusy || member.volume === null}
+									onchange={(e) => {
+										const value = Number(e.currentTarget.value);
+										e.currentTarget.value = String(member.volume ?? 0);
+										void setMemberVolume(member, value);
+									}} />
+							</div>
+						{/each}
+						{#if mixError}<p class="mb-2 break-words text-xs text-destructive">{mixError}</p>{/if}
+						<Button variant="ghost" size="sm" disabled={mixBusy} onclick={() => refreshGroupVolumes()}>
+							{mixBusy ? 'Working…' : 'Refresh volumes'}
+						</Button>
+			</div>
+		{/if}
 	{/snippet}
 
 <Popover.Root bind:open>
@@ -207,14 +225,18 @@
 	     No title: on Hyprland and niri the GTK tooltip opens under the pointer at the bottom
 	     edge, the hover drops, the tooltip hides, and it loops into a flicker. -->
 	<Popover.Trigger
-		class={remotePlayer || selected || library
+		class={switching || remotePlayer || selected || library
 			? 'inline-flex h-8 max-w-44 cursor-pointer items-center gap-1.5 rounded-full bg-primary/15 px-3 text-xs font-medium text-primary transition hover:bg-primary/25'
 			: `inline-flex size-8 cursor-pointer items-center justify-center rounded-md transition hover:bg-muted ${here
 					? 'text-muted-foreground hover:text-foreground'
 					: 'text-primary'}`}
-		aria-label={library && !selected && !remotePlayer ? 'Select speaker' : label}
+		aria-label={switching ? t('common.loading') : library && !selected && !remotePlayer ? 'Select speaker' : label}
+		aria-busy={switching}
 	>
-		{#if selected}
+		{#if switching}
+			<span class="size-4 shrink-0 rounded-full border-2 border-current border-r-transparent animate-spin motion-reduce:animate-none" aria-hidden="true"></span>
+			<span class="truncate" role="status">{t('common.loading')}</span>
+		{:else if selected}
 			<HugeiconsIcon icon={VolumeHighIcon} class="size-4 shrink-0" />
 			<span class="truncate">{selected.name}</span>
 		{:else if remotePlayer}
@@ -258,7 +280,7 @@
 					: t('player.devices_this_computer_hint'),
 				here,
 				switching,
-				() => (here ? (open = false) : playOn(''))
+				() => playOn('')
 			)}
 			{#each link.devices as d (d.id)}
 				{@render row(
@@ -275,56 +297,16 @@
 				<Button variant="ghost" size="sm" disabled={scanning} onclick={refreshRenderers}>{scanning ? 'Searching…' : 'Refresh'}</Button>
 			</div>
 			{#each renderers as d (d.udn)}
-				{@render row(VolumeHighIcon, d.name, d.manufacturer || d.address, selected?.udn === d.udn, !!remotePlayer || switching, () => selected?.udn === d.udn ? (open = false) : selectRenderer(d.udn))}
+				{@const group = canMix && selected?.udn === d.udn}
+				{@render row(VolumeHighIcon, d.name, d.manufacturer || d.address, selected?.udn === d.udn, !!remotePlayer || switching, () => group ? toggleMixer() : selected?.udn === d.udn ? (open = false) : selectRenderer(d.udn), group)}
+				{#if group}{@render mixer()}{/if}
 			{/each}
 			{#if selected && !renderers.some((d) => d.udn === selected.udn)}
-				{@render row(VolumeHighIcon, selected.name, 'Selected DLNA output', true, true, () => {})}
-			{/if}
-			{#if canMix}
-				<div class="mx-1.5 my-1 rounded-lg border p-2.5">
-					<Button variant="ghost" size="sm" class="w-full justify-start" onclick={toggleMixer}>
-						<HugeiconsIcon icon={VolumeHighIcon} class="size-4" />
-						Individual speaker volumes
-					</Button>
-					{#if mixerOpen}
-						<p class="mb-2 text-xs text-muted-foreground">Adjust physical speakers separately. Add only speakers that are members of this group.</p>
-						{#each members as member (member.id)}
-							<div class="mb-2">
-								<div class="flex items-center justify-between gap-2 text-xs">
-									<span class="truncate" title={member.address}>{member.name}</span>
-									<span>{member.volume === null ? 'Unavailable' : member.volume + '%'}</span>
-								</div>
-								<input type="range" min="0" max="100" step="1"
-									class="w-full accent-primary"
-									aria-label={'Volume of ' + member.name}
-									value={member.volume ?? 0}
-									disabled={mixBusy || member.volume === null}
-									onchange={(e) => {
-										const value = Number(e.currentTarget.value);
-										e.currentTarget.value = String(member.volume ?? 0);
-										void setMemberVolume(member, value);
-									}} />
-							</div>
-						{/each}
-						{#if mixError}<p class="mb-2 break-words text-xs text-destructive">{mixError}</p>{/if}
-						<form class="flex gap-1" onsubmit={(e) => { e.preventDefault(); void refreshGroupVolumes(memberAddress.trim()); }}>
-							<input class="min-w-0 flex-1 rounded border bg-background px-2 text-xs"
-								aria-label="Group member IPv4 address" placeholder="Speaker IP address"
-								bind:value={memberAddress} disabled={mixBusy} />
-							<Button size="sm" variant="outline" type="submit" disabled={mixBusy || !memberAddress.trim()}>Add</Button>
-						</form>
-						<Button variant="ghost" size="sm" disabled={mixBusy} onclick={() => refreshGroupVolumes()}>
-							{mixBusy ? 'Working…' : 'Refresh volumes'}
-						</Button>
-					{/if}
-				</div>
+				{@render row(VolumeHighIcon, selected.name, 'Selected DLNA output', true, !canMix || switching, toggleMixer, canMix)}
+				{#if canMix}{@render mixer()}{/if}
 			{/if}
 			{#if !scanning && renderers.length === 0}<p class="px-2.5 text-xs text-muted-foreground">No speakers found. Wake the speaker or check its DLNA service; discovery retries while this menu is open.</p>{/if}
 			{#if scanError}<p class="break-words px-2.5 text-xs text-destructive">{scanError}</p>{/if}
-			<form class="flex gap-1 px-2.5 py-1" onsubmit={(e) => { e.preventDefault(); void addRenderer(); }}>
-				<input class="min-w-0 flex-1 rounded border bg-background px-2 text-xs" aria-label="DLNA device description URL" placeholder="http://speaker/description.xml" bind:value={manualLocation} />
-				<Button size="sm" variant="outline" type="submit" disabled={scanning || !manualLocation.trim()}>Add</Button>
-			</form>
 
 		</div>
 		<div class="border-t p-1.5">

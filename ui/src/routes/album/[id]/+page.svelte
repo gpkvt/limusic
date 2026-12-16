@@ -302,7 +302,7 @@
                             >
                                 {#if album.artistThumbnail}
                                     <img
-                                        src={album.artistThumbnail}
+                                        src={thumb(album.artistThumbnail, 96)}
                                         alt=""
                                         class="h-5 w-5 rounded-full object-cover"
                                     />

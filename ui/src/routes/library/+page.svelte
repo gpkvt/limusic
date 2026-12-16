@@ -43,6 +43,7 @@
 		syncSavedToYouTube
 	} from '$lib/player.svelte';
 	import { mergeSaved, unsynced } from '$lib/personal';
+	import { importedAlbum } from '$lib/localsearch';
 	import { reveal } from '$lib/reveal.svelte';
 	import { t } from '$lib/i18n.svelte';
 	import { openImport } from '$lib/import.svelte';
@@ -65,8 +66,12 @@
 	// Everything here lives in the shared `library` store, so a revisit renders the cached grid
 	// immediately and the forced refresh below swaps in fresh data behind it. What was saved on this
 	// machine merges in per tab (`mergeSaved`), which is the whole library when signed out.
-	const playlists = $derived(mergeSaved(personal, library.items, 'playlist'));
-	const albums = $derived(mergeSaved(personal, library.albums, 'album'));
+	const playlistCards = $derived(mergeSaved(personal, library.items, 'playlist'));
+	const playlists = $derived(playlistCards.filter((item) => !importedAlbum(item)));
+	const albums = $derived([
+		...playlistCards.filter(importedAlbum),
+		...mergeSaved(personal, library.albums, 'album')
+	]);
 	const artists = $derived(mergeSaved(personal, library.artists, 'artist'));
 	const subscriptions = $derived(mergeSaved(personal, library.subscriptions, 'artist'));
 	const all = $derived([...playlists, ...albums, ...artists]);

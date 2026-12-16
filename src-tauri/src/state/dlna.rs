@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicI64;
 
 pub(super) struct Output {
     active: AtomicBool,
+    restore_cancelled: AtomicBool,
     group_mixer: Mutex<Option<limusic_dlna::libratone_volume::Mixer>>,
     #[cfg(target_os = "linux")]
     volume_selection: AtomicU64,
@@ -17,6 +18,7 @@ pub(super) struct Output {
     servers: Mutex<Vec<MediaServer>>,
     scan: Mutex<()>,
     switch: Mutex<()>,
+    poll_interrupt: tokio::sync::Notify,
     prepared: Mutex<Option<Prepared>>,
     preparing: Mutex<()>,
     native_queue: Mutex<Option<NativeQueueRemote>>,
@@ -36,6 +38,7 @@ impl Default for Output {
     fn default() -> Self {
         Self {
             active: AtomicBool::new(false),
+            restore_cancelled: AtomicBool::new(false),
             group_mixer: Mutex::new(None),
             #[cfg(target_os = "linux")]
             volume_selection: AtomicU64::new(0),
@@ -47,6 +50,7 @@ impl Default for Output {
             servers: Mutex::new(Vec::new()),
             scan: Mutex::new(()),
             switch: Mutex::new(()),
+            poll_interrupt: tokio::sync::Notify::new(),
             prepared: Mutex::new(None),
             preparing: Mutex::new(()),
             native_queue: Mutex::new(None),
@@ -258,7 +262,17 @@ impl Session {
         let Some(track) = self.track.take() else { return Ok(()) };
         let result = if let Some(renderer) = &self.renderer {
             match renderer.current_uri().await {
-                Ok(uri) if uri == track.relay.url() => renderer.stop().await,
+                Ok(uri) if uri == track.relay.url() => match renderer.stop().await {
+                    Err(error) if transport_701("Stop", &error.to_string()) => {
+                        // At EOF the renderer may retain its URI but reject Stop because
+                        // it is already idle. Do not abort the next track in that case.
+                        match renderer.state().await {
+                            Ok(state) if idle_transport(&state) => Ok(()),
+                            _ => Err(error),
+                        }
+                    }
+                    result => result,
+                },
                 Ok(_) => Ok(()),
                 Err(error) => Err(error),
             }
@@ -272,10 +286,55 @@ impl Session {
 
 const MANUAL: &str = "dlna_manual_locations";
 const KNOWN: &str = "dlna_known_renderers";
+const LAST_OUTPUT: &str = "dlna_last_output";
 const MAX_KNOWN: usize = 16;
 const MAX_MP3: u64 = 128 * 1024 * 1024;
 const STARTUP_QUIET: Duration = Duration::from_secs(3);
 const STARTUP_SETTLE: Duration = Duration::from_secs(8);
+
+fn saved_output(value: Option<&str>) -> Option<(String, String)> {
+    let (udn, location): (String, String) = serde_json::from_str(value?).ok()?;
+    (!udn.is_empty() && !location.is_empty()).then_some((udn, location))
+}
+
+fn startup_already_playing(state: &str, current_uri: &str, requested_uri: &str) -> bool {
+    state == "PLAYING" && !requested_uri.is_empty() && current_uri == requested_uri
+}
+
+fn idle_transport(state: &str) -> bool {
+    matches!(state, "STOPPED" | "NO_MEDIA_PRESENT")
+}
+
+// Some renderers report the previous URI or TRANSITIONING while opening a new resource.
+// Only command a renderer that has adopted our URI and is ready to accept Play.
+fn startup_ready(state: &str, current_uri: &str, requested_uri: &str) -> Option<bool> {
+    if startup_already_playing(state, current_uri, requested_uri) {
+        Some(true)
+    } else if !requested_uri.is_empty()
+        && current_uri == requested_uri
+        && (idle_transport(state) || state == "PAUSED_PLAYBACK")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn transport_701(action: &str, error: &str) -> bool {
+    error.starts_with(&format!("{action}: HTTP 500 ")) && error.contains(", 701 ")
+}
+
+// Cancel only read-only background requests; never cancel or replay a transport write.
+async fn interruptible_poll<T>(
+    interrupt: impl std::future::Future<Output = ()>,
+    poll: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = interrupt => None,
+        result = poll => Some(result),
+    }
+}
 
 fn startup_quiet(elapsed: Duration) -> bool {
     elapsed < STARTUP_QUIET
@@ -312,7 +371,7 @@ fn seconds(value: &str) -> Option<f64> {
 // UPnP error 701 (Transition not available) is reported by Libratone as "Seek not
 // allowed" during startup. Only this specific SOAP fault merits a retry.
 fn startup_seek_retryable(error: &str) -> bool {
-    error.starts_with("Seek: HTTP 500 ") && error.contains(", 701 ")
+    transport_701("Seek", error)
 }
 
 fn ended(playing_seen: bool, previous: f64, duration: f64) -> bool {
@@ -492,6 +551,8 @@ impl AppState {
                 std::fs::OpenOptions::new().write(true).create_new(true).open(root.join("stop"));
             anyhow::bail!("Playback superseded");
         }
+        // A successful detached handoff also counts as the last chosen remote speaker.
+        self.remember_dlna_output(Some(&renderer));
         #[cfg(target_os = "linux")]
         session.restore_system_volume().await;
         session.renderer = None;
@@ -621,7 +682,6 @@ impl AppState {
     pub(crate) async fn dlna_group_volumes(
         &self,
         udn: &str,
-        add: Option<&str>,
     ) -> Result<Vec<limusic_dlna::libratone_volume::MemberVolume>, String> {
         let mut slot = self.dlna.group_mixer.lock().await;
         let renderer = self.mixer_renderer(udn).await?;
@@ -632,12 +692,6 @@ impl AppState {
         }
         let mixer = slot.as_mut().expect("mixer initialized");
         mixer.validate_group(&renderer).await.map_err(|e| e.to_string())?;
-        if let Some(address) = add {
-            mixer
-                .add(address.parse::<Ipv4Addr>().map_err(|_| "Enter a LAN IPv4 address")?)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
         let rows = mixer.refresh().await.map_err(|e| e.to_string())?;
         let current = self.mixer_renderer(udn).await?;
         if !mixer.matches(&current) {
@@ -661,6 +715,7 @@ impl AppState {
     }
 
     pub(crate) async fn set_output_volume(&self, volume: i64) -> Result<(), String> {
+        self.dlna.poll_interrupt.notify_waiters();
         let volume = volume.clamp(0, 100);
         if let Some(result) = self.native_control("volume", Some(volume as u32)).await {
             return result;
@@ -1252,24 +1307,28 @@ impl AppState {
     }
 
     async fn poll_native(&self) {
+        let interrupt = self.dlna.poll_interrupt.notified();
         let Ok(_switch) = self.dlna.switch.try_lock() else { return };
         let Some(mut queue) = self.native_remote().await else { return };
         if startup_quiet(queue.started.elapsed()) {
             return;
         }
-        let sample = tokio::time::timeout(Duration::from_secs(5), async {
+        let poll = tokio::time::timeout(Duration::from_secs(5), async {
             let position = queue.renderer.native_queue_position(&queue.uri).await?;
             // Avoid extra RenderingControl traffic while the decoder starts a track.
             let volume = if position.1 == queue.index + 1
                 && position.2.as_deref().and_then(seconds).is_some_and(|p| p >= 3.0)
             {
-                queue.renderer.volume().await.ok()
+                tokio::time::timeout(Duration::from_millis(300), queue.renderer.volume())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
             } else {
                 None
             };
             Ok::<_, anyhow::Error>((position, volume))
-        })
-        .await;
+        });
+        let Some(sample) = interruptible_poll(interrupt, poll).await else { return };
         let old_index = queue.index;
         let mut observation = None;
         match sample {
@@ -1370,6 +1429,7 @@ impl AppState {
         action: &str,
         value: Option<u32>,
     ) -> Result<(), String> {
+        self.dlna.poll_interrupt.notify_waiters();
         let _switch = self.dlna.switch.lock().await;
         let queue = self
             .native_remote()
@@ -1542,6 +1602,110 @@ impl AppState {
         Ok(device)
     }
 
+    fn remember_dlna_output(&self, renderer: Option<&Renderer>) {
+        let value = renderer
+            .and_then(|r| serde_json::to_string(&(&r.udn, r.description_url())).ok())
+            .unwrap_or_default();
+        if let Err(error) = self.db.try_set_setting(LAST_OUTPUT, &value) {
+            tracing::warn!(%error, "Could not remember DLNA output");
+        }
+    }
+
+    pub(crate) fn cancel_dlna_restore(&self) {
+        self.dlna.restore_cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn forget_dlna_output(&self) {
+        self.cancel_dlna_restore();
+        self.remember_dlna_output(None);
+    }
+
+    fn can_restore_dlna(&self) -> bool {
+        !self.dlna.restore_cancelled.load(Ordering::SeqCst)
+            && self.generation.load(Ordering::SeqCst) == 0
+            && !self.dlna_active()
+            && !self.showing_remote()
+            && !self.current_loading()
+            && self.player.is_idle()
+    }
+
+    /// Restore the selected endpoint, not the speaker's playback session. Returning false
+    /// suppresses startup autoplay if the remembered destination is unavailable or in use.
+    pub(crate) async fn restore_dlna_output(&self) -> bool {
+        let Some((udn, location)) = saved_output(self.db.get_setting(LAST_OUTPUT).as_deref())
+        else {
+            return self.can_restore_dlna();
+        };
+        if !self.can_restore_dlna() {
+            return false;
+        }
+        let direct =
+            tokio::time::timeout(Duration::from_secs(3), limusic_dlna::renderer_at(&location))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .filter(|r| r.udn == udn);
+        let renderer = match direct {
+            Some(renderer) => Some(renderer),
+            None if self.can_restore_dlna() => {
+                tokio::time::timeout(Duration::from_secs(8), self.dlna_discover())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(|d| d.renderers.into_iter().find(|r| r.udn == udn))
+            }
+            None => None,
+        };
+        let Some(renderer) = renderer else {
+            tracing::info!("Remembered DLNA output unavailable; leaving local playback selected");
+            return false;
+        };
+        // Query only RenderingControl, and AVTransport state for the existing opt-in autoplay.
+        // Never stop, start, or replace a stream during reconnection.
+        let volume = tokio::time::timeout(Duration::from_secs(2), renderer.volume())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(50);
+        let idle = if self.db.get_setting("play_on_start").as_deref() == Some("true") {
+            tokio::time::timeout(Duration::from_secs(2), renderer.state())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|s| matches!(s.as_str(), "STOPPED" | "NO_MEDIA_PRESENT"))
+        } else {
+            false
+        };
+        let _switch = self.dlna.switch.lock().await;
+        let _reload = self.reload_mutex.lock().await;
+        if !self.can_restore_dlna() || self.lt.in_room().await {
+            return false;
+        }
+        let (speed, semitones, reverb) = self.player.playback_params();
+        if speed != 1.0 || semitones != 0 || reverb.enabled || self.karaoke_active() {
+            return false;
+        }
+        let mut session = self.dlna.session.lock().await;
+        if !self.can_restore_dlna() || session.renderer.is_some() {
+            return false;
+        }
+        session.renderer = Some(renderer.clone());
+        self.dlna.active.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        self.dlna.volume_selection.fetch_add(1, Ordering::SeqCst);
+        self.dlna.volume.store(volume as i64, Ordering::Relaxed);
+        self.remember_dlna_output(Some(&renderer));
+        let _ = self.app.emit("dlna-output", session.renderer.clone());
+        let _ = self.app.emit("volume", self.output_volume());
+        drop(session);
+        let mut devices = self.dlna.devices.lock().await;
+        if !devices.iter().any(|r| r.udn == renderer.udn) {
+            devices.push(renderer.clone());
+        }
+        tracing::info!(speaker = %renderer.name, "Restored last DLNA output");
+        idle
+    }
+
     /// The device picker hands over the queue, not its contents. A paused queue stays paused.
     /// No new local audio starts unless the old relay has been released.
     pub(crate) async fn dlna_select(
@@ -1549,6 +1713,8 @@ impl AppState {
         udn: Option<&str>,
         resume: bool,
     ) -> Result<(), String> {
+        self.cancel_dlna_restore();
+        self.dlna.poll_interrupt.notify_waiters();
         let _switch = self.dlna.switch.lock().await;
         let target = match udn {
             Some(id) => {
@@ -1573,6 +1739,9 @@ impl AppState {
             None => None,
         };
         if self.dlna_selected().await.as_ref().map(|r| r.udn.as_str()) == udn {
+            if udn.is_none() {
+                self.remember_dlna_output(None);
+            }
             return Ok(());
         }
         // The independent relay may hold the fixed LAN port. Stop it explicitly before
@@ -1614,6 +1783,7 @@ impl AppState {
         #[cfg(target_os = "linux")]
         self.dlna.volume_selection.fetch_add(1, Ordering::SeqCst);
         self.dlna.active.store(session.renderer.is_some(), Ordering::SeqCst);
+        self.remember_dlna_output(session.renderer.as_ref());
         if let Some(renderer) = &session.renderer {
             // Never push the computer's volume to a newly selected speaker.
             let volume = renderer.volume().await.unwrap_or(50);
@@ -1656,6 +1826,7 @@ impl AppState {
     }
 
     pub(crate) async fn dlna_before_load(&self, gen: u64) -> bool {
+        self.dlna.poll_interrupt.notify_waiters();
         let mut session = self.dlna.session.lock().await;
         if self.generation.load(Ordering::SeqCst) != gen {
             return false;
@@ -1952,6 +2123,49 @@ impl AppState {
         true
     }
 
+    // Wait for the loaded URI to settle before Play. Retry only an explicit transition
+    // rejection, never an accepted Play or a network timeout with an unknown outcome.
+    async fn dlna_play_loaded(
+        &self,
+        renderer: &Renderer,
+        uri: &str,
+        gen: u64,
+    ) -> anyhow::Result<()> {
+        for attempt in 0..2 {
+            let already_playing = tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    anyhow::ensure!(self.dlna_wants_playback(gen), "Playback superseded");
+                    let state = renderer.state().await?;
+                    let current_uri = renderer.current_uri().await?;
+                    if let Some(playing) = startup_ready(&state, &current_uri, uri) {
+                        return Ok::<_, anyhow::Error>(playing);
+                    }
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("Speaker did not become ready for the loaded track"))??;
+            anyhow::ensure!(self.dlna_wants_playback(gen), "Playback superseded");
+            if already_playing {
+                tracing::info!(
+                    generation = gen,
+                    "DLNA: renderer already playing loaded URI; skipping Play"
+                );
+                return Ok(());
+            }
+            match renderer.play().await {
+                Err(error) if attempt == 0 && transport_701("Play", &error.to_string()) => {
+                    tracing::debug!(
+                        generation = gen,
+                        "DLNA: waiting after Play transition rejection"
+                    );
+                }
+                result => return result,
+            }
+        }
+        unreachable!("second Play attempt always returns")
+    }
+
     async fn dlna_load(
         &self,
         gen: u64,
@@ -2029,7 +2243,8 @@ impl AppState {
             relay.shutdown().await;
             anyhow::bail!("Playback superseded");
         }
-        if let Err(error) = renderer.play().await {
+        let play_result = self.dlna_play_loaded(&renderer, relay.url(), gen).await;
+        if let Err(error) = play_result {
             // Some renderers accept the URI without metadata but reject Play (716).
             // Retry only for that explicit resource rejection and only while we own the URI.
             let retry = error.to_string().contains("716")
@@ -2037,8 +2252,8 @@ impl AppState {
                 && renderer.current_uri().await.ok().as_deref() == Some(relay.url());
             let result = if retry {
                 match renderer.load_mp3(relay.url()).await {
-                    Ok(()) if self.generation.load(Ordering::SeqCst) == gen => {
-                        renderer.play().await
+                    Ok(()) if self.dlna_wants_playback(gen) => {
+                        self.dlna_play_loaded(&renderer, relay.url(), gen).await
                     }
                     Ok(()) => Err(anyhow::anyhow!("Playback superseded")),
                     Err(error) => Err(error),
@@ -2127,6 +2342,7 @@ impl AppState {
     }
 
     pub(crate) async fn dlna_toggle(self: &Arc<Self>) {
+        self.dlna.poll_interrupt.notify_waiters();
         if let Some(result) = self.native_control("toggle", None).await {
             if let Err(e) = result {
                 self.emit_notice(&e);
@@ -2179,6 +2395,7 @@ impl AppState {
     }
 
     pub(crate) async fn pause_output(&self) {
+        self.dlna.poll_interrupt.notify_waiters();
         if let Some(result) = self.native_control("pause", None).await {
             if let Err(e) = result {
                 self.emit_notice(&e);
@@ -2217,6 +2434,7 @@ impl AppState {
     }
 
     pub(crate) async fn dlna_seek(&self, position: f64) -> Result<(), String> {
+        self.dlna.poll_interrupt.notify_waiters();
         if !position.is_finite() {
             return Err("Invalid seek position".into());
         }
@@ -2262,10 +2480,11 @@ impl AppState {
     }
 
     async fn dlna_poll(self: &Arc<Self>) {
+        let interrupt = self.dlna.poll_interrupt.notified();
         if self.current_loading() {
             return;
         }
-        let mut session = self.dlna.session.lock().await;
+        let Ok(mut session) = self.dlna.session.try_lock() else { return };
         let Some(renderer) = session.renderer.clone() else { return };
         let Some(track) = session.track.as_mut() else { return };
         let gen = track.generation;
@@ -2276,9 +2495,9 @@ impl AppState {
         if startup_quiet(track.started.elapsed()) {
             return;
         }
-        // Bound time holding the session lock: a slow speaker should not block Skip
-        // behind three sequential 12-second SOAP timeouts. Position is optional.
-        let result = match tokio::time::timeout(Duration::from_secs(4), async {
+        // Keep background reads from holding up interactive commands for several seconds.
+        // A missing sample is not evidence that playback stopped.
+        let poll = tokio::time::timeout(Duration::from_secs(2), async {
             let status = renderer.state().await?;
             let uri = renderer.current_uri().await?;
             let (pos, duration) =
@@ -2293,9 +2512,9 @@ impl AppState {
                 duration.as_deref().and_then(seconds).filter(|duration| *duration > 0.0),
                 uri,
             ))
-        })
-        .await
-        {
+        });
+        let Some(sample) = interruptible_poll(interrupt, poll).await else { return };
+        let result = match sample {
             Ok(result) => result,
             Err(_) => Err(anyhow::anyhow!("DLNA status timeout")),
         };
@@ -2483,6 +2702,78 @@ mod tests {
         assert!(clock.observe(2, true, Some(0.0), at(25)));
         assert!(clock.observe(0, true, None, at(26))); // replay
         assert_eq!(clock.heard, 0.0);
+    }
+
+    #[test]
+    fn remembered_output_requires_a_complete_identity() {
+        assert_eq!(saved_output(None), None);
+        assert_eq!(saved_output(Some("")), None);
+        assert_eq!(saved_output(Some(r#"["uuid:a",""]"#)), None);
+        assert_eq!(saved_output(Some(r#"["","http://192.168.1.2/desc"]"#)), None);
+        assert_eq!(
+            saved_output(Some(r#"["uuid:a","http://192.168.1.2/desc"]"#)),
+            Some(("uuid:a".into(), "http://192.168.1.2/desc".into()))
+        );
+    }
+
+    #[test]
+    fn startup_skips_play_only_for_the_loaded_playing_uri() {
+        let uri = "http://speaker-test/track.mp3";
+        assert!(startup_already_playing("PLAYING", uri, uri));
+        assert!(!startup_already_playing("STOPPED", uri, uri));
+        assert!(!startup_already_playing("TRANSITIONING", uri, uri));
+        assert!(!startup_already_playing("PLAYING", "", uri));
+        assert!(!startup_already_playing("PLAYING", "other", uri));
+        assert!(!startup_already_playing("PLAYING", "", ""));
+    }
+
+    #[test]
+    fn startup_waits_for_the_owned_uri_and_ready_transport() {
+        let uri = "http://speaker-test/track.mp3";
+        assert_eq!(startup_ready("PLAYING", uri, uri), Some(true));
+        assert_eq!(startup_ready("STOPPED", uri, uri), Some(false));
+        assert_eq!(startup_ready("NO_MEDIA_PRESENT", uri, uri), Some(false));
+        assert_eq!(startup_ready("PAUSED_PLAYBACK", uri, uri), Some(false));
+        assert_eq!(startup_ready("TRANSITIONING", uri, uri), None);
+        assert_eq!(startup_ready("PLAYING", "other", uri), None);
+        assert_eq!(startup_ready("STOPPED", "other", uri), None);
+        assert_eq!(startup_ready("STOPPED", "", uri), None);
+        assert_eq!(startup_ready("STOPPED", "", ""), None);
+    }
+
+    #[test]
+    fn transition_retry_is_specific_to_the_rejected_command() {
+        assert!(transport_701(
+            "Play",
+            "Play: HTTP 500 Internal Server Error, 701 Transition not available"
+        ));
+        assert!(transport_701(
+            "Stop",
+            "Stop: HTTP 500 Internal Server Error, 701 Transition not available"
+        ));
+        assert!(!transport_701(
+            "Play",
+            "Stop: HTTP 500 Internal Server Error, 701 Transition not available"
+        ));
+        assert!(!transport_701(
+            "Play",
+            "Play: HTTP 500 Internal Server Error, 716 Resource not found"
+        ));
+        assert!(!transport_701("Play", "Play to speaker failed: timeout"));
+        assert!(idle_transport("STOPPED"));
+        assert!(idle_transport("NO_MEDIA_PRESENT"));
+        assert!(!idle_transport("TRANSITIONING"));
+        assert!(!idle_transport("PLAYING"));
+    }
+
+    #[tokio::test]
+    async fn interactive_command_preempts_background_poll() {
+        let notify = tokio::sync::Notify::new();
+        let interrupt = notify.notified();
+        notify.notify_waiters();
+        assert_eq!(interruptible_poll(interrupt, std::future::ready(42)).await, None);
+        let sample = interruptible_poll(notify.notified(), std::future::ready(42)).await;
+        assert_eq!(sample, Some(42));
     }
 
     #[test]

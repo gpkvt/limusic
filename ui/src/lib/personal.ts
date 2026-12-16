@@ -348,6 +348,11 @@ export function togglePin(p: Personal, id: string): 'pinned' | 'unpinned' | 'ful
  * the backend's order). Pinned ids are resolved through the live list and excluded from the tail,
  * so a playlist can never appear twice and a pin left over from a deleted playlist just vanishes.
  */
+/** The local: naming convention is an offline-only sidebar shortcut, not a library mutation. */
+export function sidebarVisible(item: BrowseItem, reachable: boolean | null): boolean {
+	return reachable === false || !/^local:/i.test(item.title);
+}
+
 export function orderLibrary(items: BrowseItem[], p: Personal): BrowseItem[] {
 	const byId = new Map(items.map((i) => [i.id, i]));
 	const pinned = p.pins.map((id) => byId.get(id)).filter((i): i is BrowseItem => !!i);

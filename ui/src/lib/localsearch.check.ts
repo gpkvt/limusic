@@ -7,7 +7,7 @@
 // search page depends on: every term has to be found somewhere (so a query that names artist and
 // title still matches), matching is case-insensitive, and the title match sorts above the rest.
 import type { BrowseItem, SongItem } from './api.ts';
-import { indexCards, indexSongs, match } from './localsearch.ts';
+import { importedAlbum, indexCards, indexSongs, match } from './localsearch.ts';
 
 function ok(cond: boolean, what: string): void {
 	if (!cond) throw new Error(`FAIL: ${what}`);
@@ -47,6 +47,14 @@ const card = (id: string, title: string, subtitle?: string): BrowseItem =>
 	({ kind: 'album', id, title, subtitle }) as BrowseItem;
 const cards = indexCards([card('1', 'Revolver', 'The Beatles'), card('2', 'Parachutes', 'Coldplay')]);
 ok(match(cards, 'beatles').map((c) => c.id).join('') === '1', 'a card matches on its subtitle');
+
+// Imported playlists are album cards by placement only, not a different navigation kind.
+const imported: BrowseItem = { kind: 'playlist', id: 'LOCALPLAYLIST:1', title: 'Renamed mix', importedM3u: true };
+const ordinary: BrowseItem = { kind: 'playlist', id: 'LOCALPLAYLIST:2', title: 'local: manually named' };
+ok(importedAlbum(imported), 'source provenance survives renaming');
+ok(!importedAlbum(ordinary), 'a title prefix alone does not move a manual playlist');
+ok(!importedAlbum(card('a', 'Album')), 'ordinary albums are not imported playlists');
+ok(imported.kind === 'playlist', 'placement does not change playlist navigation');
 
 // --- the index is a plain snapshot --------------------------------------------------------------
 // The page rebuilds it when the library changes; a stale index must not blow up on a shorter list.

@@ -30,6 +30,7 @@ import {
 	noteSearch,
 	MAX_SEARCHES,
 	orderLibrary,
+	sidebarVisible,
 	placePick,
 	recentItems,
 	removePick,
@@ -465,3 +466,15 @@ const qs = (x: { searches: { q: string }[] }) => x.searches.map((s) => s.q).join
 }
 
 console.log('ok');
+
+// Offline-only sidebar names must not change ordinary local playlists or other library rows.
+{
+	const named = { ...item('LOCALPLAYLIST:1'), title: 'local: Favorites' };
+	const ordinary = { ...item('LOCALPLAYLIST:2'), title: 'Favorites' };
+	ok(!sidebarVisible(named, true), 'local: title hidden online');
+	ok(!sidebarVisible(named, null), 'local: title hidden while reachability is unknown');
+	ok(sidebarVisible(named, false), 'local: title visible offline');
+	ok(!sidebarVisible({ ...named, title: 'LOCAL: Favorites' }, true), 'prefix ignores case');
+	ok(sidebarVisible(ordinary, true), 'ordinary local playlist remains visible');
+	ok(sidebarVisible({ ...named, title: 'My local: Favorites' }, true), 'only a leading prefix matches');
+}
