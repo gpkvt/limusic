@@ -557,7 +557,8 @@ impl AppState {
         }
         if self.dlna.native_queue.lock().await.as_ref().is_some_and(|queue| {
             queue.generation == self.generation.load(Ordering::SeqCst)
-                && (startup_quiet(queue.started.elapsed()) || (queue.playing && queue.position < 3.0))
+                && (startup_quiet(queue.started.elapsed())
+                    || (queue.playing && queue.position < 3.0))
         }) {
             return Ok(());
         }
