@@ -417,6 +417,101 @@ fn neighbor_candidates(table: &str, local: Ipv4Addr) -> Vec<Ipv4Addr> {
     peers
 }
 
+// Native Zipp announcements are independent of SSDP and may have no ZoneID
+// when the speaker is not grouped. They are hints, not playable renderer identities.
+#[cfg(target_os = "linux")]
+fn libratone_announcement(packet: &[u8], peer: Ipv4Addr) -> Option<Ipv4Addr> {
+    if !lan_address(peer) {
+        return None;
+    }
+    let mut lines = packet.split(|byte| *byte == b'\n');
+    if std::str::from_utf8(lines.next()?).ok()?.trim() != "NOTIFY * HTTP/1.1" {
+        return None;
+    }
+    let mut address = None;
+    let mut alive = false;
+    let mut port = false;
+    let mut device = false;
+    for line in lines {
+        let Ok(line) = std::str::from_utf8(line) else { continue };
+        let Some((key, value)) = line.split_once(':') else { continue };
+        let value = value.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        match key.trim().to_ascii_lowercase().as_str() {
+            "ipaddr" => address = value.parse::<Ipv4Addr>().ok(),
+            "nts" => alive = value.eq_ignore_ascii_case("ssdp-alive"),
+            "port" => port = value == "7777",
+            "deviceid" => device = !value.is_empty() && value.len() <= 128,
+            _ => {}
+        }
+    }
+    (alive && port && device && address == Some(peer)).then_some(peer)
+}
+
+#[cfg(target_os = "linux")]
+fn libratone_lan_route(ip: Ipv4Addr, local: Ipv4Addr) -> bool {
+    if ip == local || !lan_address(ip) {
+        return false;
+    }
+    let Ok(route) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+        return false;
+    };
+    route.connect((ip, 1900)).is_ok()
+        && route.local_addr().ok().map(|addr| addr.ip()) == Some(std::net::IpAddr::V4(local))
+}
+
+#[cfg(target_os = "linux")]
+async fn libratone_announced(local: Ipv4Addr, verbose: bool) -> Result<Vec<Renderer>> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1800).into())?;
+    socket.join_multicast_v4(&Ipv4Addr::new(239, 255, 255, 250), &local)?;
+    socket.set_nonblocking(true)?;
+    let socket = UdpSocket::from_std(socket.into())?;
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .local_address(std::net::IpAddr::V4(local))
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut buffer = [0; 4096];
+    let mut seen = HashSet::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    while let Ok(result) = timeout_at(deadline, socket.recv_from(&mut buffer)).await {
+        let (size, peer) = result?;
+        let std::net::IpAddr::V4(ip) = peer.ip() else { continue };
+        if libratone_announcement(&buffer[..size], ip).is_none()
+            || !libratone_lan_route(ip, local)
+            || seen.len() >= 16
+            || !seen.insert(ip)
+        {
+            continue;
+        }
+        let url = Url::parse(&format!("http://{ip}:49152/description.xml"))?;
+        let client = client.clone();
+        tasks.spawn(async move { (ip, fetch_renderer(&client, url, ip).await) });
+    }
+    let mut devices = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok((_, Ok(device)))
+                if device.manufacturer.to_ascii_lowercase().contains("libratone") =>
+            {
+                if verbose {
+                    eprintln!("DLNA announced Libratone: {} ({})", device.name, device.address);
+                }
+                devices.push(device);
+            }
+            Ok((ip, Err(error))) if verbose => {
+                eprintln!("Libratone announcement from {ip}: no usable renderer: {error:#}");
+            }
+            _ => {}
+        }
+    }
+    Ok(devices)
+}
+
 #[cfg(target_os = "linux")]
 async fn libratone_neighbors(local: Ipv4Addr, verbose: bool) -> Vec<Renderer> {
     let Ok(table) = std::fs::read_to_string("/proc/net/arp") else {
@@ -435,12 +530,7 @@ async fn libratone_neighbors(local: Ipv4Addr, verbose: bool) -> Vec<Renderer> {
     let mut tasks = tokio::task::JoinSet::new();
     for ip in neighbor_candidates(&table, local) {
         // Only peers reached from this LAN interface, never the default VPN route.
-        let Ok(route) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
-            continue;
-        };
-        if route.connect((ip, 1900)).is_err()
-            || route.local_addr().ok().map(|addr| addr.ip()) != Some(std::net::IpAddr::V4(local))
-        {
+        if !libratone_lan_route(ip, local) {
             continue;
         }
         if tasks.len() >= 16 {
@@ -513,6 +603,8 @@ async fn discover_on(
     let client = client()?;
     #[cfg(target_os = "linux")]
     let neighbors = interface.map(|ip| tokio::spawn(libratone_neighbors(ip, verbose)));
+    #[cfg(target_os = "linux")]
+    let announced = interface.map(|ip| tokio::spawn(libratone_announced(ip, verbose)));
     let mut packets = 0usize;
     while let Ok(result) = timeout_at(end, socket.recv_from(&mut buffer)).await {
         let (size, peer) = result?;
@@ -582,6 +674,19 @@ async fn discover_on(
             for device in found {
                 devices.entry(device.udn.clone()).or_insert(device);
             }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(announced) = announced {
+        match announced.await {
+            Ok(Ok(found)) => {
+                for device in found {
+                    devices.entry(device.udn.clone()).or_insert(device);
+                }
+            }
+            Ok(Err(error)) if verbose => eprintln!("Libratone announcement discovery: {error:#}"),
+            Err(error) if verbose => eprintln!("Libratone announcement task: {error}"),
+            _ => {}
         }
     }
     Ok(Discovery {
@@ -1874,6 +1979,25 @@ mod tests {
     fn neighbor_candidates_ignore_incomplete_and_duplicate_entries() {
         let table = "IP address HW type Flags HW address Mask Device\n192.168.42.131 0x1 0x2 aa:bb:cc:dd:ee:ff * wlan0\n192.168.42.132 0x1 0x0 00:00:00:00:00:00 * wlan0\n192.168.42.131 0x1 0x2 aa:bb:cc:dd:ee:ff * wlan0\n192.168.42.127 0x1 0x2 aa:bb:cc:dd:ee:ff * wlan0\n8.8.8.8 0x1 0x2 aa:bb:cc:dd:ee:ff * wlan0";
         assert_eq!(neighbor_candidates(table, Ipv4Addr::new(192, 168, 42, 127)), vec![addr()]);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn libratone_announcements_do_not_require_a_group() {
+        let standalone = "NOTIFY * HTTP/1.1\r\nNTS: ssdp-alive\r\nDeviceName: Links\r\nDeviceID: c467b53903ac\r\nPORT: 7777\r\nIPAddr: 192.168.42.131\r\n";
+        assert_eq!(libratone_announcement(standalone.as_bytes(), addr()), Some(addr()));
+        let group = format!("{standalone}ZoneID: LINK Links_1234\r\n");
+        assert_eq!(libratone_announcement(group.as_bytes(), addr()), Some(addr()));
+        let empty_zone = format!("{standalone}ZoneID: \r\n");
+        assert_eq!(libratone_announcement(empty_zone.as_bytes(), addr()), Some(addr()));
+        assert!(libratone_announcement(standalone.as_bytes(), Ipv4Addr::new(192, 168, 42, 132))
+            .is_none());
+        for packet in [
+            standalone.replace("ssdp-alive", "ssdp-byebye"),
+            standalone.replace("7777", "1900"),
+            standalone.replace("DeviceID:", "Unknown:"),
+        ] {
+            assert!(libratone_announcement(packet.as_bytes(), addr()).is_none());
+        }
     }
     #[test]
     fn mp3_metadata_is_valid_and_preserves_resource_uri() {
