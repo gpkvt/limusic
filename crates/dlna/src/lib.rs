@@ -117,6 +117,13 @@ fn client() -> Result<Client> {
         .build()?)
 }
 
+// Reuse the LAN SOAP connection pool across transport requests. The same
+// no-proxy, no-redirect and timeout policy applies to every request.
+async fn soap_client() -> Result<&'static Client> {
+    static CLIENT: tokio::sync::OnceCell<Client> = tokio::sync::OnceCell::const_new();
+    CLIENT.get_or_try_init(|| async { client() }).await
+}
+
 fn lan_address(ip: Ipv4Addr) -> bool {
     ip.is_private() || ip.is_link_local()
 }
@@ -724,7 +731,8 @@ async fn soap(service: &Service, action: &str, arguments: &[(&str, &str)]) -> Re
         r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"{encoding}><s:Body><u:{action} xmlns:u="{}">{fields}</u:{action}></s:Body></s:Envelope>"#,
         service.kind
     );
-    let response = client()?
+    let client = soap_client().await?;
+    let response = client
         .post(service.control.clone())
         .header("Content-Type", "text/xml; charset=utf-8")
         .header("SOAPAction", format!("\"{}#{action}\"", service.kind))
@@ -1759,6 +1767,12 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn soap_requests_share_the_lan_client() {
+        let first = super::soap_client().await.unwrap();
+        let second = super::soap_client().await.unwrap();
+        assert!(std::ptr::eq(first, second));
+    }
 
     #[test]
     fn original_m3u_preserves_order_duplicates_and_rejects_external_paths() {
