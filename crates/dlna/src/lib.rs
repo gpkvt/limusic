@@ -495,7 +495,9 @@ async fn libratone_announced(local: Ipv4Addr, verbose: bool) -> Result<Vec<Rende
     let mut devices = Vec::new();
     while let Some(result) = tasks.join_next().await {
         match result {
-            Ok((_, Ok(device))) if device.manufacturer.to_ascii_lowercase().contains("libratone") => {
+            Ok((_, Ok(device)))
+                if device.manufacturer.to_ascii_lowercase().contains("libratone") =>
+            {
                 if verbose {
                     eprintln!("DLNA announced Libratone: {} ({})", device.name, device.address);
                 }
