@@ -26,11 +26,13 @@
 	import { goto } from '$app/navigation';
 	import { Button } from '$lib/components/ui/button';
 	import * as api from '$lib/api';
+	import { pendingPlaybackAction, pendingDlnaAction } from '$lib/api';
 	import {
 		np,
 		playback,
 		transportPress,
 		transportPending,
+		seekTo,
 		commitVolume,
 		cycleRepeat,
 		dragVolume,
@@ -144,9 +146,8 @@
 	}
 	function onSeekCommit(e: Event) {
 		const v = Number((e.target as HTMLInputElement).value) * playback.speed;
-		playback.position = v;
 		seekDrag = null;
-		api.seek(v);
+		seekTo(v);
 	}
 
 	const onVolume = (e: Event) => dragVolume(Number((e.target as HTMLInputElement).value));
@@ -172,6 +173,7 @@
 		if (!appearance.emptyClickTogglesPlayer || pressedControl || isControl(e.target)) return;
 		np.open = !np.open;
 	}
+	const remotePending = $derived($pendingDlnaAction || (!!playback.dlna && $pendingPlaybackAction));
 </script>
 
 <!-- The chevron button below is the keyboard equivalent of clicking the bar, so the bar itself
@@ -320,6 +322,7 @@
 
 	<!-- Transport -->
 	<div class="flex flex-[1.5] flex-col items-center gap-1">
+		<span class="sr-only" role="status">{remotePending ? t('common.loading') : ''}</span>
 		<div class="flex items-center gap-1">
 			{#if episode}
 				<SpeedPicker
@@ -342,7 +345,11 @@
 				</Button>
 			{/if}
 			<Button variant="ghost" size="icon-sm" onclick={() => transportPress('previous')} data-dlna-transport aria-busy={transportPending.previous} aria-label={t('player.previous')}>
-				<HugeiconsIcon icon={PreviousIcon} class="h-5 w-5" />
+				{#if transportPending.previous}
+					<span class="size-5 rounded-full border-2 border-current border-r-transparent animate-spin motion-reduce:animate-none" aria-hidden="true"></span>
+				{:else}
+					<HugeiconsIcon icon={PreviousIcon} class="h-5 w-5" />
+				{/if}
 			</Button>
 			{#if episode}
 				<Button
@@ -359,17 +366,21 @@
 				size="icon"
 				data-play-button
 				class="rounded-full"
-				onclick={() => transportPress('toggle')} data-dlna-transport aria-busy={transportPending.toggle}
+				onclick={() => transportPress('toggle')} data-dlna-transport aria-busy={transportPending.toggle || remotePending}
 				aria-label={playback.paused ? t('player.play') : t('player.pause')}
 			>
 				<!-- HugeiconsIcon only re-renders `altIcon`/`showAlt`, not `icon` (frozen at mount) —
 			     so toggle via showAlt, not a ternary on `icon`. -->
-			<HugeiconsIcon
-				icon={PauseIcon}
-				altIcon={PlayIcon}
-				showAlt={playback.paused}
-				class="h-5 w-5"
-			/>
+				{#if remotePending}
+					<span class="size-5 rounded-full border-2 border-current border-r-transparent animate-spin motion-reduce:animate-none" aria-hidden="true"></span>
+				{:else}
+					<HugeiconsIcon
+						icon={PauseIcon}
+						altIcon={PlayIcon}
+						showAlt={playback.paused}
+						class="h-5 w-5"
+					/>
+				{/if}
 			</Button>
 			{#if episode}
 				<Button
@@ -382,7 +393,11 @@
 				</Button>
 			{/if}
 			<Button variant="ghost" size="icon-sm" onclick={() => transportPress('next')} data-dlna-transport aria-busy={transportPending.next} aria-label={t('player.next')}>
-				<HugeiconsIcon icon={NextIcon} class="h-5 w-5" />
+				{#if transportPending.next}
+					<span class="size-5 rounded-full border-2 border-current border-r-transparent animate-spin motion-reduce:animate-none" aria-hidden="true"></span>
+				{:else}
+					<HugeiconsIcon icon={NextIcon} class="h-5 w-5" />
+				{/if}
 			</Button>
 			<Button
 				variant="ghost"

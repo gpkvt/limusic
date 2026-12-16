@@ -18,6 +18,7 @@ pub(super) struct Output {
     servers: Mutex<Vec<MediaServer>>,
     scan: Mutex<()>,
     switch: Mutex<()>,
+    poll_interrupt: tokio::sync::Notify,
     prepared: Mutex<Option<Prepared>>,
     preparing: Mutex<()>,
     native_queue: Mutex<Option<NativeQueueRemote>>,
@@ -49,6 +50,7 @@ impl Default for Output {
             servers: Mutex::new(Vec::new()),
             scan: Mutex::new(()),
             switch: Mutex::new(()),
+            poll_interrupt: tokio::sync::Notify::new(),
             prepared: Mutex::new(None),
             preparing: Mutex::new(()),
             native_queue: Mutex::new(None),
@@ -308,6 +310,18 @@ fn startup_ready(state: &str, current_uri: &str, requested_uri: &str) -> Option<
 
 fn transport_701(action: &str, error: &str) -> bool {
     error.starts_with(&format!("{action}: HTTP 500 ")) && error.contains(", 701 ")
+}
+
+// Cancel only read-only background requests; never cancel or replay a transport write.
+async fn interruptible_poll<T>(
+    interrupt: impl std::future::Future<Output = ()>,
+    poll: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = interrupt => None,
+        result = poll => Some(result),
+    }
 }
 
 fn startup_quiet(elapsed: Duration) -> bool {
@@ -645,6 +659,7 @@ impl AppState {
     }
 
     pub(crate) async fn set_output_volume(&self, volume: i64) -> Result<(), String> {
+        self.dlna.poll_interrupt.notify_waiters();
         let volume = volume.clamp(0, 100);
         if let Some(result) = self.native_control("volume", Some(volume as u32)).await {
             return result;
@@ -1236,12 +1251,13 @@ impl AppState {
     }
 
     async fn poll_native(&self) {
+        let interrupt = self.dlna.poll_interrupt.notified();
         let Ok(_switch) = self.dlna.switch.try_lock() else { return };
         let Some(mut queue) = self.native_remote().await else { return };
         if startup_quiet(queue.started.elapsed()) {
             return;
         }
-        let sample = tokio::time::timeout(Duration::from_secs(5), async {
+        let poll = tokio::time::timeout(Duration::from_secs(5), async {
             let position = queue.renderer.native_queue_position(&queue.uri).await?;
             // Avoid extra RenderingControl traffic while the decoder starts a track.
             let volume = if position.1 == queue.index + 1
@@ -1255,8 +1271,8 @@ impl AppState {
                 None
             };
             Ok::<_, anyhow::Error>((position, volume))
-        })
-        .await;
+        });
+        let Some(sample) = interruptible_poll(interrupt, poll).await else { return };
         let old_index = queue.index;
         let mut observation = None;
         match sample {
@@ -1357,6 +1373,7 @@ impl AppState {
         action: &str,
         value: Option<u32>,
     ) -> Result<(), String> {
+        self.dlna.poll_interrupt.notify_waiters();
         let _switch = self.dlna.switch.lock().await;
         let queue = self
             .native_remote()
@@ -1641,6 +1658,7 @@ impl AppState {
         resume: bool,
     ) -> Result<(), String> {
         self.cancel_dlna_restore();
+        self.dlna.poll_interrupt.notify_waiters();
         let _switch = self.dlna.switch.lock().await;
         let target = match udn {
             Some(id) => {
@@ -1750,6 +1768,7 @@ impl AppState {
     }
 
     pub(crate) async fn dlna_before_load(&self, gen: u64) -> bool {
+        self.dlna.poll_interrupt.notify_waiters();
         let mut session = self.dlna.session.lock().await;
         if self.generation.load(Ordering::SeqCst) != gen {
             return false;
@@ -2265,6 +2284,7 @@ impl AppState {
     }
 
     pub(crate) async fn dlna_toggle(self: &Arc<Self>) {
+        self.dlna.poll_interrupt.notify_waiters();
         if let Some(result) = self.native_control("toggle", None).await {
             if let Err(e) = result {
                 self.emit_notice(&e);
@@ -2317,6 +2337,7 @@ impl AppState {
     }
 
     pub(crate) async fn pause_output(&self) {
+        self.dlna.poll_interrupt.notify_waiters();
         if let Some(result) = self.native_control("pause", None).await {
             if let Err(e) = result {
                 self.emit_notice(&e);
@@ -2355,6 +2376,7 @@ impl AppState {
     }
 
     pub(crate) async fn dlna_seek(&self, position: f64) -> Result<(), String> {
+        self.dlna.poll_interrupt.notify_waiters();
         if !position.is_finite() {
             return Err("Invalid seek position".into());
         }
@@ -2400,6 +2422,7 @@ impl AppState {
     }
 
     async fn dlna_poll(self: &Arc<Self>) {
+        let interrupt = self.dlna.poll_interrupt.notified();
         if self.current_loading() {
             return;
         }
@@ -2416,7 +2439,7 @@ impl AppState {
         }
         // Keep background reads from holding up interactive commands for several seconds.
         // A missing sample is not evidence that playback stopped.
-        let result = match tokio::time::timeout(Duration::from_secs(2), async {
+        let poll = tokio::time::timeout(Duration::from_secs(2), async {
             let status = renderer.state().await?;
             let uri = renderer.current_uri().await?;
             let (pos, duration) =
@@ -2431,9 +2454,9 @@ impl AppState {
                 duration.as_deref().and_then(seconds).filter(|duration| *duration > 0.0),
                 uri,
             ))
-        })
-        .await
-        {
+        });
+        let Some(sample) = interruptible_poll(interrupt, poll).await else { return };
+        let result = match sample {
             Ok(result) => result,
             Err(_) => Err(anyhow::anyhow!("DLNA status timeout")),
         };
@@ -2681,6 +2704,16 @@ mod tests {
         assert!(idle_transport("NO_MEDIA_PRESENT"));
         assert!(!idle_transport("TRANSITIONING"));
         assert!(!idle_transport("PLAYING"));
+    }
+
+    #[tokio::test]
+    async fn interactive_command_preempts_background_poll() {
+        let notify = tokio::sync::Notify::new();
+        let interrupt = notify.notified();
+        notify.notify_waiters();
+        assert_eq!(interruptible_poll(interrupt, std::future::ready(42)).await, None);
+        let sample = interruptible_poll(notify.notified(), std::future::ready(42)).await;
+        assert_eq!(sample, Some(42));
     }
 
     #[test]
