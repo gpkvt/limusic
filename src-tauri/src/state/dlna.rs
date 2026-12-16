@@ -612,7 +612,6 @@ impl AppState {
     pub(crate) async fn dlna_group_volumes(
         &self,
         udn: &str,
-        add: Option<&str>,
     ) -> Result<Vec<limusic_dlna::libratone_volume::MemberVolume>, String> {
         let mut slot = self.dlna.group_mixer.lock().await;
         let renderer = self.mixer_renderer(udn).await?;
@@ -623,12 +622,6 @@ impl AppState {
         }
         let mixer = slot.as_mut().expect("mixer initialized");
         mixer.validate_group(&renderer).await.map_err(|e| e.to_string())?;
-        if let Some(address) = add {
-            mixer
-                .add(address.parse::<Ipv4Addr>().map_err(|_| "Enter a LAN IPv4 address")?)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
         let rows = mixer.refresh().await.map_err(|e| e.to_string())?;
         let current = self.mixer_renderer(udn).await?;
         if !mixer.matches(&current) {

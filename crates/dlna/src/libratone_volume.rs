@@ -71,73 +71,89 @@ fn parse_volume(value: &str) -> Option<u8> {
 
 // Libratone announces physical devices separately from DLNA, including their ZoneID.
 // Reference: https://loxwiki.atlassian.net/wiki/spaces/LOX/pages/1579648173
-fn zone_announcement(data: &[u8], peer: IpAddr) -> Option<(Ipv4Addr, String)> {
+fn zone_announcement(data: &[u8], peer: IpAddr) -> Option<(Ipv4Addr, String, String)> {
     let IpAddr::V4(ip) = peer else { return None };
     if !lan_address(ip) {
         return None;
     }
-    let text = std::str::from_utf8(data).ok()?;
-    let mut lines = text.lines();
-    if lines.next()?.trim() != "NOTIFY * HTTP/1.1" {
+    let mut lines = data.split(|byte| *byte == b'\n');
+    if std::str::from_utf8(lines.next()?).ok()?.trim() != "NOTIFY * HTTP/1.1" {
         return None;
     }
     let mut advertised = None;
     let mut group = None;
+    let mut name = None;
     let mut alive = false;
     let mut port = false;
     for line in lines {
+        let Ok(line) = std::str::from_utf8(line) else { continue };
         let Some((key, value)) = line.split_once(':') else { continue };
-        let value = value.trim();
+        let value = value.trim_matches(|c: char| c.is_whitespace() || c == '\0');
         match key.trim().to_ascii_lowercase().as_str() {
             "ipaddr" => advertised = value.parse::<Ipv4Addr>().ok(),
             "zoneid" => group = Some(value),
+            "devicename" => name = Some(value),
             "nts" => alive = value.eq_ignore_ascii_case("ssdp-alive"),
             "port" => port = value == "7777",
             _ => {}
         }
     }
     let group = group.filter(|value| !value.is_empty() && value.len() <= 256)?;
-    (alive && port && advertised == Some(ip)).then(|| (ip, group.to_owned()))
+    let name = name.filter(|value| !value.is_empty() && value.len() <= 256);
+    (alive && port && advertised == Some(ip))
+        .then(|| (ip, group.to_owned(), name.unwrap_or("Libratone speaker").to_owned()))
 }
 
 fn zone_members(
-    announcements: &std::collections::BTreeMap<Ipv4Addr, String>,
+    announcements: &std::collections::BTreeMap<Ipv4Addr, (String, String)>,
     leader: Ipv4Addr,
-) -> Vec<Ipv4Addr> {
-    let Some(zone) = announcements.get(&leader) else { return Vec::new() };
-    std::iter::once(leader)
+) -> Vec<(Ipv4Addr, String)> {
+    let Some((zone, name)) = announcements.get(&leader) else { return Vec::new() };
+    std::iter::once((leader, name.clone()))
         .chain(
             announcements
                 .iter()
-                .filter(|(ip, group)| **ip != leader && *group == zone)
-                .map(|(ip, _)| *ip),
+                .filter(|(ip, (group, _))| **ip != leader && group == zone)
+                .map(|(ip, (_, name))| (*ip, name.clone())),
         )
         .take(LIMIT)
         .collect()
 }
 
-async fn discover_zone(local: Ipv4Addr, leader: Ipv4Addr) -> Result<Vec<Ipv4Addr>> {
+async fn discover_zone(local: Ipv4Addr, leader: Ipv4Addr) -> Result<Vec<(Ipv4Addr, String)>> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
-    socket.bind(&std::net::SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, ZONE_PORT).into())?;
-    socket.join_multicast_v4(&ZONE_MULTICAST, &local)?;
+    socket
+        .bind(&std::net::SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, ZONE_PORT).into())
+        .context("Cannot listen on Libratone UDP port 1800")?;
+    // Broadcast works even when joining multicast fails on a VPN-routed host.
+    let multicast = socket.join_multicast_v4(&ZONE_MULTICAST, &local);
     socket.set_nonblocking(true)?;
     let socket = UdpSocket::from_std(socket.into())?;
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut announcements = std::collections::BTreeMap::new();
     let mut buf = [0; 4096];
+    let mut received = 0usize;
     while let Ok(result) = timeout_at(deadline, socket.recv_from(&mut buf)).await {
         let (len, peer) = result?;
-        if let Some((ip, zone)) = zone_announcement(&buf[..len], peer.ip()) {
+        received += 1;
+        if let Some((ip, zone, name)) = zone_announcement(&buf[..len], peer.ip()) {
             if ip != local
                 && local_for(ip).ok() == Some(local)
                 && (announcements.len() < 128 || announcements.contains_key(&ip) || ip == leader)
             {
-                announcements.insert(ip, zone);
+                announcements.insert(ip, (zone, name));
             }
         }
     }
-    Ok(zone_members(&announcements, leader))
+    let members = zone_members(&announcements, leader);
+    ensure!(
+        !members.is_empty(),
+        "No leader announcement on UDP 1800 ({received} datagrams, {} accepted devices; multicast: {}); check incoming LAN firewall rules for UDP 1800",
+        announcements.len(),
+        if multicast.is_ok() { "joined" } else { "join failed" }
+    );
+    Ok(members)
 }
 
 fn local_for(ip: Ipv4Addr) -> Result<Ipv4Addr> {
@@ -197,7 +213,7 @@ impl Client {
             .await
             .with_context(|| {
                 format!(
-                    "Libratone {} did not answer {} ({} packets from speaker; check LAN UDP 7778/3333)",
+                    "Libratone {} did not answer {} ({} packets from speaker; allow incoming LAN UDP 7778/3333)",
                     self.ip, command_name(command), received
                 )
             })??;
@@ -223,12 +239,6 @@ impl Client {
     async fn volume(&self) -> Result<u8> {
         parse_volume(&self.get(VOLUME).await?).context("Invalid speaker volume")
     }
-
-    async fn identify(&self) -> Result<(String, String)> {
-        let serial = self.get(SERIAL).await?;
-        let name = self.get(NAME).await?;
-        Ok((serial, name))
-    }
 }
 
 #[derive(Clone, Serialize)]
@@ -237,12 +247,12 @@ pub struct MemberVolume {
     pub name: String,
     pub address: Ipv4Addr,
     pub volume: Option<u8>,
+    pub error: Option<String>,
 }
 
 struct Member {
     row: MemberVolume,
-    serial: String,
-    automatic: bool,
+    serial: Option<String>,
 }
 
 pub struct Mixer {
@@ -287,57 +297,57 @@ impl Mixer {
         Ok(())
     }
 
-    pub async fn add(&mut self, ip: Ipv4Addr) -> Result<()> {
-        if self.members.iter().any(|m| m.row.address == ip) {
-            return Ok(());
-        }
-        ensure!(self.members.len() < LIMIT, "Maximum eight physical speakers");
-        let client = Client::open(ip, self.local).await?;
-        let (serial, name) = client.identify().await?;
-        ensure!(
-            !self.members.iter().any(|m| m.serial == serial),
-            "This speaker is already in the mixer"
-        );
-        let volume = client.volume().await?;
-        self.members.push(Member {
-            row: MemberVolume { id: ip.to_string(), name, address: ip, volume: Some(volume) },
-            serial,
-            automatic: false,
-        });
-        Ok(())
-    }
-
     pub async fn refresh(&mut self) -> Result<Vec<MemberVolume>> {
-        if !self.members.iter().any(|m| m.row.address == self.leader) {
-            self.add(self.leader).await?;
-        }
-        // Listen only while the mixer is being refreshed; never scan arbitrary LAN hosts.
-        // Match the leader's full advertised ZoneID and verify each physical speaker over UDP.
-        if let Ok(addresses) = discover_zone(self.local, self.leader).await {
-            if addresses.contains(&self.leader) {
-                // A fresh leader announcement confirms that this discovery window is useful.
-                // Keep manual entries; automatically discovered members must announce this zone.
-                self.members.retain(|m| !m.automatic || addresses.contains(&m.row.address));
+        let (addresses, discovery_error) = match discover_zone(self.local, self.leader).await {
+            Ok(addresses) => {
+                let warning = (addresses.len() == 1).then(|| {
+                    "Only the leader announced this zone; check incoming LAN UDP 1800 and refresh".to_owned()
+                });
+                (addresses, warning)
             }
-            for address in addresses {
-                if self.members.iter().any(|m| m.row.address == address) {
-                    continue;
-                }
-                if self.add(address).await.is_ok() {
-                    if let Some(member) = self.members.last_mut() {
-                        member.automatic = true;
-                    }
-                }
-            }
-        }
-        for member in &mut self.members {
+            Err(error) => (vec![(self.leader, self.name.clone())], Some(error.to_string())),
+        };
+        // Keep every advertised member visible, even if its control protocol is unavailable.
+        // Rebuild the list from fresh announcements, not stale or manually entered addresses.
+        self.members.clear();
+        for (ip, advertised_name) in addresses {
+            let mut member = Member {
+                row: MemberVolume {
+                    id: ip.to_string(),
+                    name: advertised_name,
+                    address: ip,
+                    volume: None,
+                    error: None,
+                },
+                serial: None,
+            };
             let result = async {
-                let client = Client::open(member.row.address, self.local).await?;
-                ensure!(client.get(SERIAL).await? == member.serial, "Speaker identity changed");
-                client.volume().await
+                let client = Client::open(ip, self.local).await?;
+                let serial = client.get(SERIAL).await?;
+                ensure!(
+                    !self.members.iter().any(|m| m.serial.as_deref() == Some(serial.as_str())),
+                    "Duplicate speaker identity"
+                );
+                member.serial = Some(serial);
+                if let Ok(name) = client.get(NAME).await {
+                    member.row.name = name;
+                }
+                member.row.volume = Some(client.volume().await?);
+                Ok::<(), anyhow::Error>(())
             }
             .await;
-            member.row.volume = result.ok();
+            if let Err(error) = result {
+                member.row.error = Some(error.to_string());
+            }
+            if ip == self.leader {
+                if let Some(warning) = &discovery_error {
+                    member.row.error = Some(match member.row.error.take() {
+                        Some(error) => format!("{warning}; {error}"),
+                        None => warning.clone(),
+                    });
+                }
+            }
+            self.members.push(member);
         }
         Ok(self.members.iter().map(|m| m.row.clone()).collect())
     }
@@ -346,7 +356,9 @@ impl Mixer {
         ensure!(volume <= 100, "Volume must be between 0 and 100");
         let member = self.members.iter_mut().find(|m| m.row.id == id).context("Unknown speaker")?;
         let client = Client::open(member.row.address, self.local).await?;
-        ensure!(client.get(SERIAL).await? == member.serial, "Speaker identity changed");
+        let serial =
+            member.serial.as_deref().context("Speaker identity unavailable; refresh first")?;
+        ensure!(client.get(SERIAL).await? == serial, "Speaker identity changed");
         // No transport commands: only a physical-device volume write.
         client.send(VOLUME, true, volume.to_string().as_bytes()).await?;
         // Drop the reply socket so an immediate write acknowledgment cannot masquerade
@@ -374,12 +386,15 @@ mod tests {
             "NOTIFY * HTTP/1.1\r\nNTS: ssdp-alive\r\nPORT: 7777\r\nZoneID: {zone}\r\nIPAddr: {member}\r\n"
         );
         let mut announcements = std::collections::BTreeMap::new();
-        let (ip, group) = zone_announcement(frame.as_bytes(), member.into()).unwrap();
-        announcements.insert(ip, group);
+        let (ip, group, name) = zone_announcement(frame.as_bytes(), member.into()).unwrap();
+        announcements.insert(ip, (group, name.clone()));
         assert!(zone_members(&announcements, leader).is_empty());
-        announcements.insert(other, "LINK Room_other".to_owned());
-        announcements.insert(leader, zone.to_owned());
-        assert_eq!(zone_members(&announcements, leader), vec![leader, member]);
+        announcements.insert(other, ("LINK Room_other".to_owned(), "Other".to_owned()));
+        announcements.insert(leader, (zone.to_owned(), "Leader".to_owned()));
+        assert_eq!(
+            zone_members(&announcements, leader),
+            vec![(leader, "Leader".to_owned()), (member, name)]
+        );
         assert_eq!(zone_announcement(frame.as_bytes(), other.into()), None);
         assert_eq!(zone_announcement(b"garbage", leader.into()), None);
     }
