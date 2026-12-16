@@ -149,7 +149,7 @@ async fn discover_zone(local: Ipv4Addr, leader: Ipv4Addr) -> Result<Vec<(Ipv4Add
     let members = zone_members(&announcements, leader);
     ensure!(
         !members.is_empty(),
-        "No leader announcement on UDP 1800 ({received} datagrams, {} accepted devices; multicast: {})",
+        "No leader announcement on UDP 1800 ({received} datagrams, {} accepted devices; multicast: {}); check incoming LAN firewall rules for UDP 1800",
         announcements.len(),
         if multicast.is_ok() { "joined" } else { "join failed" }
     );
@@ -213,7 +213,7 @@ impl Client {
             .await
             .with_context(|| {
                 format!(
-                    "Libratone {} did not answer {} ({} packets from speaker; check LAN UDP 7778/3333)",
+                    "Libratone {} did not answer {} ({} packets from speaker; allow incoming LAN UDP 7778/3333)",
                     self.ip, command_name(command), received
                 )
             })??;
@@ -301,7 +301,7 @@ impl Mixer {
         let (addresses, discovery_error) = match discover_zone(self.local, self.leader).await {
             Ok(addresses) => {
                 let warning = (addresses.len() == 1).then(|| {
-                    "Only the leader announced this zone on UDP 1800; refresh to retry".to_owned()
+                    "Only the leader announced this zone; check incoming LAN UDP 1800 and refresh".to_owned()
                 });
                 (addresses, warning)
             }
