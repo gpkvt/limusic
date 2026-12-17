@@ -115,11 +115,12 @@ fn client() -> Result<Client> {
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(12))
+        .pool_max_idle_per_host(0)
         .build()?)
 }
 
-// Reuse the LAN SOAP connection pool across transport requests. The same
-// no-proxy, no-redirect and timeout policy applies to every request.
+// Reuse the client configuration, not its TCP connections. Older renderer
+// HTTP implementations can misbehave with persistent control connections.
 async fn soap_client() -> Result<&'static Client> {
     static CLIENT: tokio::sync::OnceCell<Client> = tokio::sync::OnceCell::const_new();
     CLIENT.get_or_try_init(|| async { client() }).await
@@ -271,13 +272,16 @@ async fn fetch_description(client: &Client, url: &Url, ip: Ipv4Addr) -> Result<S
     validate_url(url, ip)?;
     let response = client
         .get(url.clone())
+        .header(reqwest::header::CONNECTION, "close")
         .timeout(DESCRIPTION_TIMEOUT)
         .send()
         .await
         .map_err(|error| anyhow!("description request to {ip} failed: {}", error.without_url()))?
         .error_for_status()
         .map_err(|error| anyhow!("description request to {ip} failed: {}", error.without_url()))?;
-    limited_text(response).await
+    limited_text(response)
+        .await
+        .with_context(|| format!("description response body from {ip}"))
 }
 
 /// Fresh SSDP scan, replacing the previous snapshot. IPv4 LAN only.
@@ -735,6 +739,7 @@ async fn soap(service: &Service, action: &str, arguments: &[(&str, &str)]) -> Re
     let client = soap_client().await?;
     let response = client
         .post(service.control.clone())
+        .header(reqwest::header::CONNECTION, "close")
         .header("Content-Type", "text/xml; charset=utf-8")
         .header("SOAPAction", format!("\"{}#{action}\"", service.kind))
         .body(body)
@@ -749,7 +754,9 @@ async fn soap(service: &Service, action: &str, arguments: &[(&str, &str)]) -> Re
             )
         })?;
     let status = response.status();
-    let xml = limited_text(response).await?;
+    let xml = limited_text(response)
+        .await
+        .with_context(|| format!("{action}: SOAP response body"))?;
     let document = Document::parse(&xml).context("invalid SOAP response")?;
     if let Some(fault) =
         document.descendants().find(|n| n.is_element() && n.tag_name().name() == "Fault")
@@ -1769,10 +1776,66 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
-    async fn soap_requests_share_the_lan_client() {
-        let first = super::soap_client().await.unwrap();
-        let second = super::soap_client().await.unwrap();
-        assert!(std::ptr::eq(first, second));
+    async fn soap_requests_close_each_control_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                // Consume the headers and SOAP body before replying.
+                loop {
+                    let mut buf = [0; 1024];
+                    let n = stream.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                    assert!(request.len() < 8192);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        assert!(headers.lines().any(|line| line == "connection: close"));
+                        let length: usize = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .unwrap()
+                            .trim()
+                            .parse()
+                            .unwrap();
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let xml = "<Envelope><Body><GetTransportInfoResponse/></Body></Envelope>";
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{xml}",
+                            xml.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                // A renderer may leave the socket open; the client must close it.
+                let mut buf = [0; 1];
+                assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+            }
+        });
+        let service = super::Service {
+            kind: "urn:schemas-upnp-org:service:AVTransport:1".into(),
+            control: Url::parse(&format!("http://{address}/control")).unwrap(),
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..2 {
+                super::soap(&service, "GetTransportInfo", &[("InstanceID", "0")])
+                    .await
+                    .unwrap();
+            }
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
