@@ -278,11 +278,16 @@ impl Session {
         let result = if let Some(renderer) = &self.renderer {
             match renderer.current_uri().await {
                 Ok(uri) if uri == track.relay.url() => match renderer.stop().await {
-                    Err(error) if transport_701("Stop", &error.to_string()) => {
-                        // At EOF the renderer may retain its URI but reject Stop because
-                        // it is already idle. Do not abort the next track in that case.
-                        match renderer.state().await {
-                            Ok(state) if idle_transport(&state) => Ok(()),
+                    Err(error) => {
+                        // A rejected or lost Stop response doesn't prove playback
+                        // continued. Reconcile before aborting the next track.
+                        match transport_snapshot(renderer).await {
+                            Ok((state, uri))
+                                if idle_transport(&state)
+                                    || (!uri.is_empty() && uri != track.relay.url()) =>
+                            {
+                                Ok(())
+                            }
                             _ => Err(error),
                         }
                     }
@@ -2318,12 +2323,25 @@ impl AppState {
         tracing::info!(speaker = %renderer.name, generation = gen, "DLNA: loading relay");
         if let Err(error) = renderer.load(relay.url()).await {
             if !error.to_string().contains("HTTP 500") {
-                relay.shutdown().await;
-                return Err(error);
-            }
-            if let Err(error) = renderer.load_mp3(relay.url()).await {
-                relay.shutdown().await;
-                return Err(error);
+                // A lost response can hide an accepted URI. Continue only on
+                // positive readback, never repeat an ambiguous transport write.
+                if !transport_snapshot(&renderer)
+                    .await
+                    .is_ok_and(|(_, uri)| uri == relay.url())
+                {
+                    relay.shutdown().await;
+                    return Err(error);
+                }
+                tracing::info!(generation = gen, "DLNA: URI load confirmed by readback");
+            } else {
+                if !self.dlna_wants_playback(gen) {
+                    relay.shutdown().await;
+                    anyhow::bail!("Playback superseded");
+                }
+                if let Err(error) = renderer.load_mp3(relay.url()).await {
+                    relay.shutdown().await;
+                    return Err(error);
+                }
             }
         }
         if self.generation.load(Ordering::SeqCst) != gen {
