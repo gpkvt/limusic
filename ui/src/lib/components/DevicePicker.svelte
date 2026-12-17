@@ -1,6 +1,6 @@
 <script module lang="ts">
 	import type { DlnaMemberVolume } from '$lib/api';
-	import { groupMixerState, selectGroup, refreshGroup, needsGroupRefresh } from '$lib/group-mixer';
+	import { groupMixerState, selectGroup, refreshGroup, needsGroupRefresh, shownVolume, previewVolume, commitVolume } from '$lib/group-mixer';
 
 	const mixerState = $state(groupMixerState<DlnaMemberVolume>());
 </script>
@@ -43,6 +43,7 @@
 	const members = $derived(mixerState.rows);
 	const mixBusy = $derived(mixerState.busy);
 	const mixError = $derived(mixerState.error);
+	const mixWriting = $derived(!!mixerState.writing);
 
 	$effect(() => {
 		const target = mixerTarget;
@@ -72,20 +73,9 @@
 
 	async function setMemberVolume(member: api.DlnaMemberVolume, value: number) {
 		const udn = selected?.udn;
-		if (!udn || !mixerTarget || mixerTarget !== mixerState.target || mixBusy || member.volume === null) return;
-		const epoch = ++mixerState.epoch;
-		mixerState.busy = true;
-		mixerState.error = '';
-		try {
-			const confirmed = await api.dlnaSetMemberVolume(udn, member.id, value);
-			if (epoch === mixerState.epoch) {
-				mixerState.rows = members.map((m) => m.id === member.id ? { ...m, volume: confirmed } : m);
-			}
-		} catch (e) {
-			if (epoch === mixerState.epoch) mixerState.error = String(e);
-		} finally {
-			if (epoch === mixerState.epoch) mixerState.busy = false;
-		}
+		if (!udn) return;
+		await commitVolume(mixerState, mixerTarget, member.id, value,
+			(id, desired) => api.dlnaSetMemberVolume(udn, id, desired));
 	}
 
 	const here = $derived(!link.remote && !selected);
@@ -191,26 +181,26 @@
 				{#if mixBusy}<p class="mb-2 text-xs text-muted-foreground" role="status">Discovering group members and reading volumes…</p>{/if}
 					<p class="mb-2 text-xs text-muted-foreground">Adjust physical speakers separately.</p>
 						{#each members as member (member.id)}
+							{@const displayed = shownVolume(mixerState, member)}
+							{@const pending = mixerState.writing?.id === member.id || mixerState.queued[member.id] !== undefined}
 							<div class="mb-2">
 								<div class="flex items-center justify-between gap-2 text-xs">
 									<span class="truncate" title={member.address}>{member.name}</span>
-									<span>{member.volume === null ? 'Unavailable' : member.volume + '%'}</span>
+									<span aria-live="off">{displayed === null ? 'Unavailable' : displayed + '%'}{#if pending} <span class="text-muted-foreground" role="status">Applying…</span>{/if}</span>
 								</div>
 								{#if member.error}<p class="mb-1 break-words text-xs text-muted-foreground">{member.error}</p>{/if}
 								<input type="range" min="0" max="100" step="1"
 									class="w-full accent-primary"
 									aria-label={'Volume of ' + member.name}
-									value={member.volume ?? 0}
+									value={displayed ?? 0}
 									disabled={mixBusy || member.volume === null}
-									onchange={(e) => {
-										const value = Number(e.currentTarget.value);
-										e.currentTarget.value = String(member.volume ?? 0);
-										void setMemberVolume(member, value);
-									}} />
+									oninput={(e) => previewVolume(mixerState, mixerTarget, member.id, Number(e.currentTarget.value))}
+									onchange={(e) => void setMemberVolume(member, Number(e.currentTarget.value))}
+									onblur={() => { delete mixerState.draft[member.id]; }} />
 							</div>
 						{/each}
 						{#if mixError}<p class="mb-2 break-words text-xs text-destructive">{mixError}</p>{/if}
-						<Button variant="ghost" size="sm" disabled={mixBusy} onclick={() => refreshGroupVolumes()}>
+						<Button variant="ghost" size="sm" disabled={mixBusy || mixWriting || Object.keys(mixerState.draft).length > 0} onclick={() => refreshGroupVolumes()}>
 							{mixBusy ? 'Working…' : 'Refresh volumes'}
 						</Button>
 			</div>
