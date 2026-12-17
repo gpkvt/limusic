@@ -2347,10 +2347,7 @@ impl AppState {
             if !error.to_string().contains("HTTP 500") {
                 // A lost response can hide an accepted URI. Continue only on
                 // positive readback, never repeat an ambiguous transport write.
-                if !transport_snapshot(&renderer)
-                    .await
-                    .is_ok_and(|(_, uri)| uri == relay.url())
-                {
+                if !transport_snapshot(&renderer).await.is_ok_and(|(_, uri)| uri == relay.url()) {
                     relay.shutdown().await;
                     return Err(error);
                 }

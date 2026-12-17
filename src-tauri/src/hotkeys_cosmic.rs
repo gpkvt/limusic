@@ -58,7 +58,8 @@ fn owned(key: &Binding, value: &RawValue) -> bool {
     };
     let Ok(Action::Spawn(command)) = value.into_rust() else { return false };
     let args = ["--hotkey".to_owned(), name.to_owned()];
-    command.ends_with(&format!(" --hotkey {name}")) && super::action_from_args(&args) == Some(action)
+    command.ends_with(&format!(" --hotkey {name}"))
+        && super::action_from_args(&args) == Some(action)
 }
 
 fn normalized_key(key: &str) -> String {
@@ -183,17 +184,13 @@ fn plan(
             .as_str()
             .ok_or("Invalid shortcut action")?
             .to_owned();
-        let modifiers = binding
-            .modifiers
-            .iter()
-            .map(|m| format!("{m:?}"))
-            .collect::<Vec<_>>()
-            .join(",");
+        let modifiers =
+            binding.modifiers.iter().map(|m| format!("{m:?}")).collect::<Vec<_>>().join(",");
         let key = ron::to_string(&binding.key.as_deref().unwrap_or_default())
             .map_err(|e| e.to_string())?;
         let description = ron::to_string(&format!("{PREFIX}{name}")).map_err(|e| e.to_string())?;
-        let command = ron::to_string(&format!("{program} --hotkey {name}"))
-            .map_err(|e| e.to_string())?;
+        let command =
+            ron::to_string(&format!("{program} --hotkey {name}")).map_err(|e| e.to_string())?;
         custom.insert(
             raw(format!("(modifiers:[{modifiers}],key:{key},description:Some({description}))"))?,
             raw(format!("Spawn({command})"))?,

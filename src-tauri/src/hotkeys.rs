@@ -143,11 +143,7 @@ impl HotkeysManager {
                 Ok(errors) => {
                     self.registered.lock().unwrap().clear();
                     *self.config.lock().unwrap() = new_config.clone();
-                    HotkeyRegisterResult {
-                        success: errors.is_empty(),
-                        config: new_config,
-                        errors,
-                    }
+                    HotkeyRegisterResult { success: errors.is_empty(), config: new_config, errors }
                 }
                 Err(error) => {
                     tracing::warn!(%error, "COSMIC native shortcut registration failed");

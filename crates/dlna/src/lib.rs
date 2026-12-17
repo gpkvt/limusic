@@ -281,9 +281,7 @@ async fn fetch_description(client: &Client, url: &Url, ip: Ipv4Addr) -> Result<S
         .map_err(|error| anyhow!("description request to {ip} failed: {}", error.without_url()))?
         .error_for_status()
         .map_err(|error| anyhow!("description request to {ip} failed: {}", error.without_url()))?;
-    limited_text(response)
-        .await
-        .with_context(|| format!("description response body from {ip}"))
+    limited_text(response).await.with_context(|| format!("description response body from {ip}"))
 }
 
 /// Fresh SSDP scan, replacing the previous snapshot. IPv4 LAN only.
@@ -622,8 +620,12 @@ async fn discover_on(
     // Search targeted types twice for lossy WLANs. Broad queries are a
     // compatibility fallback, not another six-response burst per device.
     for targets in [
-        &[TARGET, MEDIA_SERVER, "urn:schemas-upnp-org:service:AVTransport:1",
-            "urn:schemas-upnp-org:service:ContentDirectory:1"][..],
+        &[
+            TARGET,
+            MEDIA_SERVER,
+            "urn:schemas-upnp-org:service:AVTransport:1",
+            "urn:schemas-upnp-org:service:ContentDirectory:1",
+        ][..],
         &[TARGET, MEDIA_SERVER, "upnp:rootdevice", "ssdp:all"][..],
     ] {
         for target in targets {
@@ -786,9 +788,8 @@ async fn soap(service: &Service, action: &str, arguments: &[(&str, &str)]) -> Re
             )
         })?;
     let status = response.status();
-    let xml = limited_text(response)
-        .await
-        .with_context(|| format!("{action}: SOAP response body"))?;
+    let xml =
+        limited_text(response).await.with_context(|| format!("{action}: SOAP response body"))?;
     let document = Document::parse(&xml).context("invalid SOAP response")?;
     if let Some(fault) =
         document.descendants().find(|n| n.is_element() && n.tag_name().name() == "Fault")
@@ -1841,11 +1842,8 @@ mod tests {
                 let xml = "<Envelope><Body><GetTransportInfoResponse/></Body></Envelope>";
                 stream
                     .write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{xml}",
-                            xml.len()
-                        )
-                        .as_bytes(),
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{xml}", xml.len())
+                            .as_bytes(),
                     )
                     .await
                     .unwrap();
@@ -1860,9 +1858,7 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(5), async {
             for _ in 0..2 {
-                super::soap(&service, "GetTransportInfo", &[("InstanceID", "0")])
-                    .await
-                    .unwrap();
+                super::soap(&service, "GetTransportInfo", &[("InstanceID", "0")]).await.unwrap();
             }
             server.await.unwrap();
         })
