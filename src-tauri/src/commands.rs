@@ -623,7 +623,10 @@ pub struct HotkeyCommand {
 /// on to XWayland (KDE Plasma does, GNOME does not). The GDK backend doesn't matter, the session does.
 #[tauri::command]
 pub fn global_hotkeys_on_wayland() -> Option<HotkeyCommand> {
-    if !cfg!(target_os = "linux") || std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if !cfg!(target_os = "linux")
+        || std::env::var_os("WAYLAND_DISPLAY").is_none()
+        || crate::hotkeys::cosmic_native()
+    {
         return None;
     }
     let program = std::env::var("APPIMAGE")
