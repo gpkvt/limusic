@@ -256,6 +256,7 @@ struct Track {
     stopped_samples: u8,
     paused_samples: u8,
     foreign_samples: u8,
+    recovery_attempted: bool,
     started: std::time::Instant,
 }
 
@@ -277,11 +278,16 @@ impl Session {
         let result = if let Some(renderer) = &self.renderer {
             match renderer.current_uri().await {
                 Ok(uri) if uri == track.relay.url() => match renderer.stop().await {
-                    Err(error) if transport_701("Stop", &error.to_string()) => {
-                        // At EOF the renderer may retain its URI but reject Stop because
-                        // it is already idle. Do not abort the next track in that case.
-                        match renderer.state().await {
-                            Ok(state) if idle_transport(&state) => Ok(()),
+                    Err(error) => {
+                        // A rejected or lost Stop response doesn't prove playback
+                        // continued. Reconcile before aborting the next track.
+                        match transport_snapshot(renderer).await {
+                            Ok((state, uri))
+                                if idle_transport(&state)
+                                    || (!uri.is_empty() && uri != track.relay.url()) =>
+                            {
+                                Ok(())
+                            }
                             _ => Err(error),
                         }
                     }
@@ -410,6 +416,36 @@ fn seconds(value: &str) -> Option<f64> {
 // allowed" during startup. Only this specific SOAP fault merits a retry.
 fn startup_seek_retryable(error: &str) -> bool {
     transport_701("Seek", error)
+}
+
+// Never replay a transient startup sample, a paused session, or another
+// controller's resource. A confirmed owned stop gets one attempt per track.
+fn recoverable_stop(
+    status: &str,
+    owned: bool,
+    wanted: bool,
+    attempted: bool,
+    elapsed: Duration,
+) -> bool {
+    idle_transport(status) && owned && wanted && !attempted && elapsed >= STARTUP_SETTLE
+}
+
+fn recovery_seek_offset(previous: f64, actual: Option<f64>, duration: f64) -> Option<u64> {
+    (previous.is_finite()
+        && previous >= 1.0
+        && previous < duration
+        && actual.is_some_and(|position| position + 3.0 < previous))
+    .then_some(previous as u64)
+}
+
+// Keep the essential state and ownership reads separate from optional position
+// information: a slow GetPositionInfo must not discard a valid STOPPED sample.
+async fn transport_snapshot(renderer: &Renderer) -> anyhow::Result<(String, String)> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        Ok::<_, anyhow::Error>((renderer.state().await?, renderer.current_uri().await?))
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("DLNA status timeout"))?
 }
 
 fn ended(playing_seen: bool, previous: f64, duration: f64) -> bool {
@@ -2200,13 +2236,26 @@ impl AppState {
             }
             tracing::info!(generation = gen, attempt = attempt + 1, "DLNA: sending Play");
             match renderer.play().await {
-                Err(error) if attempt == 0 && transport_701("Play", &error.to_string()) => {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    // A SOAP response can be lost even though the renderer started.
+                    // Confirm ownership and playback before retrying or tearing down the relay.
+                    if self.dlna_wants_playback(gen)
+                        && transport_snapshot(renderer).await.is_ok_and(|(state, current_uri)| {
+                            startup_already_playing(&state, &current_uri, uri)
+                        })
+                    {
+                        tracing::info!(generation = gen, "DLNA: Play confirmed by readback");
+                        return Ok(());
+                    }
+                    if attempt != 0 || !transport_701("Play", &error.to_string()) {
+                        return Err(error);
+                    }
                     tracing::debug!(
                         generation = gen,
                         "DLNA: waiting after Play transition rejection"
                     );
                 }
-                result => return result,
             }
         }
         unreachable!("second Play attempt always returns")
@@ -2274,12 +2323,25 @@ impl AppState {
         tracing::info!(speaker = %renderer.name, generation = gen, "DLNA: loading relay");
         if let Err(error) = renderer.load(relay.url()).await {
             if !error.to_string().contains("HTTP 500") {
-                relay.shutdown().await;
-                return Err(error);
-            }
-            if let Err(error) = renderer.load_mp3(relay.url()).await {
-                relay.shutdown().await;
-                return Err(error);
+                // A lost response can hide an accepted URI. Continue only on
+                // positive readback, never repeat an ambiguous transport write.
+                if !transport_snapshot(&renderer)
+                    .await
+                    .is_ok_and(|(_, uri)| uri == relay.url())
+                {
+                    relay.shutdown().await;
+                    return Err(error);
+                }
+                tracing::info!(generation = gen, "DLNA: URI load confirmed by readback");
+            } else {
+                if !self.dlna_wants_playback(gen) {
+                    relay.shutdown().await;
+                    anyhow::bail!("Playback superseded");
+                }
+                if let Err(error) = renderer.load_mp3(relay.url()).await {
+                    relay.shutdown().await;
+                    return Err(error);
+                }
             }
         }
         if self.generation.load(Ordering::SeqCst) != gen {
@@ -2378,6 +2440,7 @@ impl AppState {
             stopped_samples: 0,
             paused_samples: 0,
             foreign_samples: 0,
+            recovery_attempted: false,
             started: std::time::Instant::now(),
         });
         if self.generation.load(Ordering::SeqCst) != gen {
@@ -2525,6 +2588,75 @@ impl AppState {
         });
     }
 
+    // The existing relay is still valid. Recheck the transport just before
+    // issuing a single Play; don't reload the URI, reconvert, or create a new play.
+    async fn dlna_recover_stopped(&self, renderer: &Renderer, track: &mut Track, previous: f64) {
+        let gen = track.generation;
+        let interrupt = self.dlna.poll_interrupt.notified();
+        let Some(Ok((state, uri))) =
+            interruptible_poll(interrupt, transport_snapshot(renderer)).await
+        else {
+            return;
+        };
+        if !self.dlna_wants_playback(gen) || !idle_transport(&state) || uri != track.relay.url() {
+            return;
+        }
+        track.recovery_attempted = true;
+        track.stopped_samples = 0;
+        track.paused_samples = 0;
+        track.started = std::time::Instant::now();
+        track.seen_playing = false;
+        tracing::info!(generation = gen, position = previous, "DLNA: recovering confirmed stop");
+        self.emit_notice("DLNA speaker stopped unexpectedly; attempting to resume");
+        let interrupt = self.dlna.poll_interrupt.notified();
+        let result = renderer.play().await;
+        track.started = std::time::Instant::now();
+        if let Err(error) = result {
+            // The write may have succeeded despite a lost response. Keep the
+            // relay until subsequent observations establish what happened.
+            tracing::warn!(generation = gen, %error, "DLNA: recovery Play response failed");
+            return;
+        }
+        // Some renderers resume in place, others restart from zero. Seek only
+        // after positive readback, and only when the playhead actually reset.
+        let ready = interruptible_poll(interrupt, async {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    if !self.dlna_wants_playback(gen) {
+                        return None;
+                    }
+                    let (state, uri) = transport_snapshot(renderer).await.ok()?;
+                    if !uri.is_empty() && uri != track.relay.url() {
+                        return None;
+                    }
+                    if startup_already_playing(&state, &uri, track.relay.url()) {
+                        let actual = renderer.position().await.ok().as_deref().and_then(seconds);
+                        let offset = recovery_seek_offset(previous, actual, track.duration)?;
+                        // Check ownership again before writing; never seek another stream.
+                        return transport_snapshot(renderer)
+                            .await
+                            .is_ok_and(|(state, uri)| {
+                                startup_already_playing(&state, &uri, track.relay.url())
+                            })
+                            .then_some(offset);
+                    }
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+        .await
+        .flatten();
+        if let Some(offset) = ready.filter(|_| self.dlna_wants_playback(gen)) {
+            if let Err(error) = renderer.seek(offset).await {
+                tracing::warn!(generation = gen, %error, "DLNA: recovery seek failed");
+            }
+        }
+        // The regular monitor confirms the actual position and playback state.
+    }
+
     async fn dlna_poll(self: &Arc<Self>) {
         let interrupt = self.dlna.poll_interrupt.notified();
         if self.current_loading() {
@@ -2543,9 +2675,8 @@ impl AppState {
         }
         // Keep background reads from holding up interactive commands for several seconds.
         // A missing sample is not evidence that playback stopped.
-        let poll = tokio::time::timeout(Duration::from_secs(2), async {
-            let status = renderer.state().await?;
-            let uri = renderer.current_uri().await?;
+        let poll = async {
+            let (status, uri) = transport_snapshot(&renderer).await?;
             let (pos, duration) =
                 tokio::time::timeout(Duration::from_millis(700), renderer.position_and_duration())
                     .await
@@ -2558,12 +2689,8 @@ impl AppState {
                 duration.as_deref().and_then(seconds).filter(|duration| *duration > 0.0),
                 uri,
             ))
-        });
-        let Some(sample) = interruptible_poll(interrupt, poll).await else { return };
-        let result = match sample {
-            Ok(result) => result,
-            Err(_) => Err(anyhow::anyhow!("DLNA status timeout")),
         };
+        let Some(result) = interruptible_poll(interrupt, poll).await else { return };
         if self.generation.load(Ordering::SeqCst) != gen {
             return;
         }
@@ -2625,16 +2752,27 @@ impl AppState {
             ) {
                 return;
             }
-            // Play already succeeded. An unexpected transport sample must never reload this
-            // track, restart its HTTP relay, or issue another Play. Preserve explicit controls
-            // and genuine EOF advancement; recovery after an accepted Play is manual.
+            // EOF advances normally. Only a settled, positively owned stop can
+            // recover, and only once on this relay. Never recover an external pause.
+            if !finished
+                && recoverable_stop(
+                    &status,
+                    uri == track.relay.url(),
+                    track.playing && self.dlna_wants_playback(gen),
+                    track.recovery_attempted,
+                    track.started.elapsed(),
+                )
+            {
+                self.dlna_recover_stopped(&renderer, track, previous).await;
+                return;
+            }
             if !finished && track.playing {
                 tracing::info!(
                     speaker = %renderer.name,
                     generation = gen,
                     %status,
                     position = previous,
-                    "DLNA: confirmed interruption; no automatic replay"
+                    "DLNA: confirmed interruption; automatic recovery unavailable or exhausted"
                 );
             }
             if unexpected_pause {
@@ -2685,6 +2823,9 @@ impl AppState {
         if playing {
             track.seen_playing = true;
         }
+        // A transitional response can reset RelTime to zero even though the
+        // preceding track is about to report EOF. Retain the last real playhead.
+        let pos = pos.filter(|_| matches!(status.as_str(), "PLAYING" | "PAUSED_PLAYBACK"));
         if let Some(pos) = pos {
             track.position = pos;
             self.emit_own("position", serde_json::json!({"position": pos}));
@@ -2912,6 +3053,29 @@ mod tests {
         assert!(!startup_seek_retryable(
             "Seek to 192.168.42.132:49152 failed: error sending request"
         ));
+    }
+
+    #[test]
+    fn recovery_requires_a_settled_owned_stop_and_is_bounded() {
+        let ready = Duration::from_secs(8);
+        assert!(recoverable_stop("STOPPED", true, true, false, ready));
+        assert!(recoverable_stop("NO_MEDIA_PRESENT", true, true, false, ready));
+        assert!(!recoverable_stop("STOPPED", false, true, false, ready));
+        assert!(!recoverable_stop("STOPPED", true, false, false, ready));
+        assert!(!recoverable_stop("STOPPED", true, true, true, ready));
+        assert!(!recoverable_stop("STOPPED", true, true, false, Duration::from_secs(7)));
+        assert!(!recoverable_stop("PAUSED_PLAYBACK", true, true, false, ready));
+        assert!(!recoverable_stop("TRANSITIONING", true, true, false, ready));
+        assert!(!recoverable_stop("PLAYING", true, true, false, ready));
+    }
+
+    #[test]
+    fn recovery_seeks_only_when_the_renderer_playhead_reset() {
+        assert_eq!(recovery_seek_offset(40.0, Some(0.0), 100.0), Some(40));
+        assert_eq!(recovery_seek_offset(40.0, Some(39.0), 100.0), None);
+        assert_eq!(recovery_seek_offset(40.0, Some(42.0), 100.0), None);
+        assert_eq!(recovery_seek_offset(40.0, None, 100.0), None);
+        assert_eq!(recovery_seek_offset(100.0, Some(0.0), 100.0), None);
     }
 
     #[test]
