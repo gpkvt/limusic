@@ -2592,7 +2592,12 @@ impl AppState {
     // issuing a single Play; don't reload the URI, reconvert, or create a new play.
     async fn dlna_recover_stopped(&self, renderer: &Renderer, track: &mut Track, previous: f64) {
         let gen = track.generation;
-        let Ok((state, uri)) = transport_snapshot(renderer).await else { return };
+        let interrupt = self.dlna.poll_interrupt.notified();
+        let Some(Ok((state, uri))) =
+            interruptible_poll(interrupt, transport_snapshot(renderer)).await
+        else {
+            return;
+        };
         if !self.dlna_wants_playback(gen) || !idle_transport(&state) || uri != track.relay.url() {
             return;
         }
@@ -2603,7 +2608,10 @@ impl AppState {
         track.seen_playing = false;
         tracing::info!(generation = gen, position = previous, "DLNA: recovering confirmed stop");
         self.emit_notice("DLNA speaker stopped unexpectedly; attempting to resume");
-        if let Err(error) = renderer.play().await {
+        let interrupt = self.dlna.poll_interrupt.notified();
+        let result = renderer.play().await;
+        track.started = std::time::Instant::now();
+        if let Err(error) = result {
             // The write may have succeeded despite a lost response. Keep the
             // relay until subsequent observations establish what happened.
             tracing::warn!(generation = gen, %error, "DLNA: recovery Play response failed");
@@ -2611,35 +2619,39 @@ impl AppState {
         }
         // Some renderers resume in place, others restart from zero. Seek only
         // after positive readback, and only when the playhead actually reset.
-        let ready = tokio::time::timeout(Duration::from_secs(4), async {
-            loop {
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                if !self.dlna_wants_playback(gen) {
-                    return None;
-                }
-                let (state, uri) = transport_snapshot(renderer).await.ok()?;
-                if !uri.is_empty() && uri != track.relay.url() {
-                    return None;
-                }
-                if startup_already_playing(&state, &uri, track.relay.url()) {
-                    return renderer.position().await.ok().as_deref().and_then(seconds);
-                }
-            }
-        })
-        .await
-        .ok()
-        .flatten();
-        if self.dlna_wants_playback(gen) {
-            if let Some(offset) = recovery_seek_offset(previous, ready, track.duration) {
-                // Check ownership again before writing; never seek someone else's stream.
-                if transport_snapshot(renderer).await.is_ok_and(|(state, uri)| {
-                    startup_already_playing(&state, &uri, track.relay.url())
-                }) && self.dlna_wants_playback(gen)
-                {
-                    if let Err(error) = renderer.seek(offset).await {
-                        tracing::warn!(generation = gen, %error, "DLNA: recovery seek failed");
+        let ready = interruptible_poll(interrupt, async {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    if !self.dlna_wants_playback(gen) {
+                        return None;
+                    }
+                    let (state, uri) = transport_snapshot(renderer).await.ok()?;
+                    if !uri.is_empty() && uri != track.relay.url() {
+                        return None;
+                    }
+                    if startup_already_playing(&state, &uri, track.relay.url()) {
+                        let actual = renderer.position().await.ok().as_deref().and_then(seconds);
+                        let offset = recovery_seek_offset(previous, actual, track.duration)?;
+                        // Check ownership again before writing; never seek another stream.
+                        return transport_snapshot(renderer)
+                            .await
+                            .is_ok_and(|(state, uri)| {
+                                startup_already_playing(&state, &uri, track.relay.url())
+                            })
+                            .then_some(offset);
                     }
                 }
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+        .await
+        .flatten();
+        if let Some(offset) = ready.filter(|_| self.dlna_wants_playback(gen)) {
+            if let Err(error) = renderer.seek(offset).await {
+                tracing::warn!(generation = gen, %error, "DLNA: recovery seek failed");
             }
         }
         // The regular monitor confirms the actual position and playback state.
