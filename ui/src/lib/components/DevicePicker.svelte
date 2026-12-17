@@ -70,6 +70,17 @@
 	const mixBusy = $derived(mixerState.busy);
 	const mixError = $derived(mixerState.error);
 	const mixWriting = $derived(!!mixerState.writing);
+	const hasLibratone = $derived(renderers.some(isLibratone) || (!!selected && isLibratone(selected)));
+	const mixedFirmware = $derived(new Set(members.flatMap((m) => m.firmware_version ? [m.firmware_version] : [])).size > 1);
+
+	function isLibratone(d: api.DlnaRenderer) {
+		return d.manufacturer.toLowerCase().includes('libratone');
+	}
+
+	function rendererStatus(d: api.DlnaRenderer) {
+		const label = d.manufacturer || d.address;
+		return isLibratone(d) ? label + ' · Firmware ' + (d.firmware_version ?? 'unknown') : label;
+	}
 
 	$effect(() => {
 		const target = mixerTarget;
@@ -205,6 +216,7 @@
 									<span class="truncate" title={member.address}>{member.name}</span>
 									<span aria-live="off">{displayed === null ? 'Unavailable' : displayed + '%'}{#if pending} <span class="text-muted-foreground" role="status">Applying…</span>{/if}</span>
 								</div>
+								<p class="text-xs text-muted-foreground">Firmware: {member.firmware_version ?? 'unknown'}</p>
 								{#if member.error}<p class="mb-1 break-words text-xs text-muted-foreground">{member.error}</p>{/if}
 								<input type="range" min="0" max="100" step="1"
 									class="w-full accent-primary"
@@ -217,6 +229,7 @@
 									onblur={() => { delete mixerState.draft[member.id]; }} />
 							</div>
 						{/each}
+						{#if mixedFirmware}<p class="mb-2 text-xs text-muted-foreground">Group members report different firmware versions. Different models may use different versions; check the Libratone app for updates.</p>{/if}
 						{#if mixError}<p class="mb-2 break-words text-xs text-destructive">{mixError}</p>{/if}
 						<Button variant="ghost" size="sm" disabled={mixBusy || mixWriting || Object.keys(mixerState.draft).length > 0} onclick={() => refreshGroupVolumes()}>
 							{mixBusy ? 'Working…' : 'Refresh volumes'}
@@ -306,15 +319,18 @@
 			</div>
 			{#each renderers as d (d.udn)}
 				{@const group = canMix && selected?.udn === d.udn}
-				{@render row(VolumeHighIcon, d.name, d.manufacturer || d.address, selected?.udn === d.udn, !!remotePlayer || switching, () => group ? toggleMixer() : selected?.udn === d.udn ? (open = false) : selectRenderer(d.udn), group)}
+				{@render row(VolumeHighIcon, d.name, rendererStatus(d), selected?.udn === d.udn, !!remotePlayer || switching, () => group ? toggleMixer() : selected?.udn === d.udn ? (open = false) : selectRenderer(d.udn), group)}
 				{#if group}{@render mixer()}{/if}
 			{/each}
 			{#if selected && !renderers.some((d) => d.udn === selected.udn)}
-				{@render row(VolumeHighIcon, selected.name, 'Selected DLNA output', true, !canMix || switching, toggleMixer, canMix)}
+				{@render row(VolumeHighIcon, selected.name, isLibratone(selected) ? rendererStatus(selected) : 'Selected DLNA output', true, !canMix || switching, toggleMixer, canMix)}
 				{#if canMix}{@render mixer()}{/if}
 			{/if}
 			{#if !scanning && renderers.length === 0}<p class="px-2.5 text-xs text-muted-foreground">No speakers found. Wake the speaker or check its DLNA service; discovery retries while this menu is open.</p>{/if}
 			{#if scanError}<p class="break-words px-2.5 text-xs text-destructive">{scanError}</p>{/if}
+			{#if hasLibratone}
+				<p class="px-2.5 py-1 text-xs text-muted-foreground">Installed firmware is reported by the speaker. Update availability is unknown; check the official Libratone app.</p>
+			{/if}
 
 		</div>
 		<div class="border-t p-1.5">

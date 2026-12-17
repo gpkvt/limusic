@@ -199,3 +199,19 @@ The **Pause when other apps play media** setting applies only to playback on thi
 ### Responsive transport controls
 
 The desktop and mini player show an immediate loading spinner while a remote playback, seek, volume or handover command is outstanding. Pending feedback is counted across overlapping requests and is cleared on completion or failure; confirmed playback state still comes from the speaker. Background transport status reads yield to interactive commands rather than holding the renderer lock for their full timeout. In-flight transport writes are not cancelled or repeated. Track preparation, network latency and speaker firmware can still delay actual playback.
+
+### Libratone firmware information
+
+The device picker and the selected group's individual speaker mixer display the
+installed firmware reported in existing Libratone UDP 1800 announcements
+(`FWVersion`). This adds no queries, scans, or playback commands. Firmware is
+optional and can be unknown if a speaker did not advertise it during discovery.
+Refresh the device list or group mixer to collect fresh announcements.
+Different firmware versions in a group are informational: different hardware
+models may intentionally use different releases.
+
+There is no verified public ZIPP update-status API in this implementation.
+An installed version alone cannot establish update availability; Limusic does
+not label speakers as up to date or promise an update is pending, compare
+unrelated model versions, or install firmware. Check the official Libratone
+app for available updates and see the [manufacturer's support page](https://libratone.shop/pages/support).

@@ -1933,6 +1933,7 @@ export const linkContinueHere = () => invoke<void>('link_continue_here');
 /** The device picker: play on `deviceId`, or on this desktop when it is empty. */
 export const linkPlayOn = (deviceId: string) => invoke<void>('link_play_on', { deviceId });
 export interface DlnaRenderer {
+	firmware_version?: string | null;
 	qplay_supported?: boolean;
 	udn: string;
 	name: string;
@@ -1978,6 +1979,7 @@ export const dlnaPlayServerTrack = (serverId: string, folder: string, offset: nu
 export const dlnaAddRenderer = (location: string) => invoke<DlnaRenderer>('dlna_add_renderer', { location });
 export const dlnaSelect = (udn: string) => invokeDlna<void>('dlna_select', { udn });
 export interface DlnaMemberVolume {
+	firmware_version?: string | null;
 	id: string;
 	name: string;
 	address: string;
