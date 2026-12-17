@@ -57,7 +57,10 @@
 	});
 
 	$effect(() => {
-		if (!open) mixerOpen = false;
+		if (!open && mixerOpen) {
+			mixerOpen = false;
+			untrack(() => { mixerState.draft = {}; });
+		}
 	});
 
 	async function refreshGroupVolumes() {
@@ -68,7 +71,8 @@
 
 	function toggleMixer() {
 		mixerOpen = !mixerOpen;
-		if (mixerOpen && needsGroupRefresh(mixerState)) void refreshGroupVolumes();
+		if (!mixerOpen) mixerState.draft = {};
+		else if (needsGroupRefresh(mixerState)) void refreshGroupVolumes();
 	}
 
 	async function setMemberVolume(member: api.DlnaMemberVolume, value: number) {
@@ -196,6 +200,7 @@
 									disabled={mixBusy || member.volume === null}
 									oninput={(e) => previewVolume(mixerState, mixerTarget, member.id, Number(e.currentTarget.value))}
 									onchange={(e) => void setMemberVolume(member, Number(e.currentTarget.value))}
+									onpointercancel={() => { delete mixerState.draft[member.id]; }}
 									onblur={() => { delete mixerState.draft[member.id]; }} />
 							</div>
 						{/each}
