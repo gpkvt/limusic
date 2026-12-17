@@ -28,7 +28,10 @@ export async function refreshGroup<T>(
 		state.rows = rows;
 		state.loadedAt = Date.now();
 	} catch (error) {
-		if (epoch === state.epoch) state.error = String(error);
+		if (epoch === state.epoch) {
+			state.error = String(error);
+			state.loadedAt = null;
+		}
 	} finally {
 		if (epoch === state.epoch) state.busy = false;
 	}
