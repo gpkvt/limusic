@@ -112,10 +112,10 @@ async fn stop_owned(renderer: &Renderer, uri: &str) {
 }
 
 async fn start(renderer: &Renderer, uri: &str) -> Result<()> {
-    renderer.load(uri).await?;
+    renderer.load(uri).await.context("SetAVTransportURI failed")?;
     if let Err(error) = renderer.play().await {
         stop_owned(renderer, uri).await;
-        return Err(error);
+        return Err(error).context("Play failed");
     }
     Ok(())
 }
@@ -145,7 +145,7 @@ async fn main() -> Result<()> {
         "http" => {
             let url = http_url(&args.next().context("missing HTTP audio URL")?)?;
             ensure!(args.next().is_none(), "unexpected argument");
-            let renderer = renderer_at(&description).await?;
+            let renderer = renderer_at(&description).await.context("Read renderer description")?;
             start(&renderer, url.as_str()).await?;
             println!("Playback started on {}; controller exiting.", renderer.name);
         }
@@ -154,7 +154,7 @@ async fn main() -> Result<()> {
             let files: Vec<_> = args.map(PathBuf::from).collect();
             println!("Preparing one continuous MP3 from {} files...", files.len());
             let data = prepare(&files).await?;
-            let renderer = renderer_at(&description).await?;
+            let renderer = renderer_at(&description).await.context("Read renderer description")?;
             let relay = Mp3Relay::start_bytes(data, renderer.address, port).await?;
             // Let the bounded SOAP sequence finish before stopping it. Cancelling an
             // in-flight Play request could race a subsequent Stop on the renderer.
