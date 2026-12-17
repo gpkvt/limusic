@@ -20,6 +20,21 @@ use crate::commands::{
 use crate::db::Db;
 use crate::state::{is_local_playlist, AppState};
 
+#[cfg(target_os = "linux")]
+#[path = "hotkeys_cosmic.rs"]
+mod cosmic;
+
+pub(crate) fn cosmic_native() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        cosmic::active()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 pub const SETTINGS_KEY: &str = "global_hotkeys";
 
 /// The level mute-toggle returns to. The UI's `set_volume` writes it too, so muting in the app and
@@ -122,6 +137,22 @@ impl HotkeysManager {
 
     /// Register all shortcuts from `new_config`, unregistering previous ones.
     pub fn apply_config(&self, app: &AppHandle, new_config: HotkeysConfig) -> HotkeyRegisterResult {
+        #[cfg(target_os = "linux")]
+        if cosmic_native() {
+            return match cosmic::apply(&new_config) {
+                Ok(errors) => {
+                    self.registered.lock().unwrap().clear();
+                    *self.config.lock().unwrap() = new_config.clone();
+                    HotkeyRegisterResult { success: errors.is_empty(), config: new_config, errors }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "COSMIC native shortcut registration failed");
+                    let config = self.config.lock().unwrap().clone();
+                    HotkeyRegisterResult { success: false, config, errors: HashMap::new() }
+                }
+            };
+        }
+
         let mut errors = HashMap::new();
         let mut new_registered = HashMap::new();
 

@@ -100,3 +100,7 @@
 See [DLNA speaker output](dlna-output.md) for limitations and hardware-validation status.
 
 [Documentation index](README.md) · [Project README](../README.md)
+
+### Global hotkeys on COSMIC
+
+On COSMIC Wayland, enable Global Hotkeys in Limusic Settings to register compositor-native custom shortcuts automatically. Rebinding or disabling them updates only Limusic-managed bindings in the COSMIC shortcut configuration; existing desktop shortcuts are not replaced. Conflicting combinations must be changed in Limusic. The bindings invoke the installed executable (the AppImage itself when applicable), and work with the currently selected local or DLNA playback output. Like other desktop command bindings, a shortcut may launch Limusic if it is closed. Disable Global Hotkeys before uninstalling to remove its managed shortcuts.

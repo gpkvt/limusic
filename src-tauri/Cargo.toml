@@ -121,3 +121,5 @@ libc = "0.2"
 webkit2gtk = { version = "2.0", features = ["v2_40"] }
 # Holding off suspend while playing (inhibit.rs, #347). Already in the tree through notify-rust.
 zbus = "5"
+# Native COSMIC shortcut maps, preserving unknown compositor actions.
+ron = "=0.10.1"
