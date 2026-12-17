@@ -64,6 +64,18 @@ impl Default for Output {
 }
 
 impl Output {
+    // Concurrent callers reuse a fresh validated snapshot, not an old persisted device list.
+    fn recent_discovery(
+        scan: &Option<(std::time::Instant, Discovery)>,
+        now: std::time::Instant,
+    ) -> Option<Discovery> {
+        scan.as_ref()
+            .filter(|(completed, _)| {
+                now.saturating_duration_since(*completed) < Duration::from_secs(5)
+            })
+            .map(|(_, output)| output.clone())
+    }
+
     // A queue change or rapid skip can request a new preparation while the old
     // one is still resolving or shutting down FFmpeg. Don't lose the new request.
     async fn prime_turn(
@@ -808,10 +820,8 @@ impl AppState {
         let mut scan = self.dlna.scan.lock().await;
         // A second picker or startup restore may have waited for the same scan.
         // Reuse only a just-completed, freshly validated snapshot.
-        if let Some((completed, output)) = scan.as_ref() {
-            if completed.elapsed() < Duration::from_secs(5) {
-                return Ok(output.clone());
-            }
+        if let Some(output) = Output::recent_discovery(&scan, std::time::Instant::now()) {
+            return Ok(output);
         }
         let interface = match std::env::var("LIMUSIC_DLNA_INTERFACE") {
             Ok(ip) => Some(ip.parse::<Ipv4Addr>().map_err(|_| "Invalid LIMUSIC_DLNA_INTERFACE")?),
@@ -1667,7 +1677,7 @@ impl AppState {
     }
 
     pub(crate) async fn dlna_add_renderer(&self, location: &str) -> Result<Renderer, String> {
-        let _scan = self.dlna.scan.lock().await;
+        let mut scan = self.dlna.scan.lock().await;
         let device = limusic_dlna::renderer_at(location).await.map_err(|e| e.to_string())?;
         let mut urls: Vec<String> = self
             .db
@@ -1684,6 +1694,7 @@ impl AppState {
         let mut devices = self.dlna.devices.lock().await;
         devices.retain(|d| d.udn != device.udn);
         devices.push(device.clone());
+        *scan = None;
         Ok(device)
     }
 
@@ -3068,6 +3079,16 @@ mod tests {
         assert!(!startup_seek_retryable(
             "Seek to 192.168.42.132:49152 failed: error sending request"
         ));
+    }
+
+    #[test]
+    fn discovery_reuses_only_recent_completed_snapshots() {
+        let now = std::time::Instant::now();
+        let scan = Some((now, Discovery::default()));
+        assert!(Output::recent_discovery(&None, now).is_none());
+        assert!(Output::recent_discovery(&scan, now).is_some());
+        assert!(Output::recent_discovery(&scan, now + Duration::from_secs(4)).is_some());
+        assert!(Output::recent_discovery(&scan, now + Duration::from_secs(5)).is_none());
     }
 
     #[test]
