@@ -1,8 +1,34 @@
 <script module lang="ts">
-	import type { DlnaMemberVolume } from '$lib/api';
+	import type { DlnaMemberVolume, DlnaRenderer } from '$lib/api';
+	import { dlnaDiscover } from '$lib/api';
 	import { groupMixerState, selectGroup, refreshGroup, needsGroupRefresh, shownVolume, previewVolume, commitVolume } from '$lib/group-mixer';
 
 	const mixerState = $state(groupMixerState<DlnaMemberVolume>());
+	// Both picker instances share the same results and in-flight scan.
+	const discovery = $state({
+		renderers: [] as DlnaRenderer[],
+		scanning: false,
+		error: '',
+		lastAttempt: 0
+	});
+
+	async function scanRenderers(force = false) {
+		if (discovery.scanning) return;
+		const now = Date.now();
+		if (!force && discovery.lastAttempt && now - discovery.lastAttempt < 30_000) return;
+		discovery.scanning = true;
+		discovery.error = '';
+		try {
+			const result = await dlnaDiscover();
+			discovery.renderers = result.renderers;
+		} catch (e) {
+			discovery.renderers = [];
+			discovery.error = String(e);
+		} finally {
+			discovery.lastAttempt = Date.now();
+			discovery.scanning = false;
+		}
+	}
 </script>
 
 <script lang="ts">
@@ -29,9 +55,9 @@
 	// Same selector in the transport bar and DLNA library, with a labeled library trigger.
 	let { library = false }: { library?: boolean } = $props();
 	let open = $state(false);
-	let renderers = $state<api.DlnaRenderer[]>([]);
-	let scanning = $state(false);
-	let scanError = $state('');
+	const renderers = $derived(discovery.renderers);
+	const scanning = $derived(discovery.scanning);
+	const scanError = $derived(discovery.error);
 	let switching = $state(false);
 	const selected = $derived(playback.dlna);
 	const canMix = $derived(
@@ -92,30 +118,17 @@
 			: t('player.devices')
 	);
 
-	async function refreshRenderers() {
-		if (scanning) return;
-		scanning = true;
-		scanError = '';
-		try {
-			const discovered = await api.dlnaDiscover();
-			renderers = discovered.renderers;
-		} catch (e) {
-			renderers = [];
-			scanError = String(e);
-		}
-		finally { scanning = false; }
-	}
-
-	// Discover speakers as soon as the picker mounts, without opening the menu.
-	onMount(() => { void refreshRenderers(); });
+	// Discover at mount, but reuse the scan across picker instances.
+	onMount(() => { void scanRenderers(); });
 
 	$effect(() => {
 		if (!open) return;
-		untrack(() => { void refreshRenderers(); });
-		// Speakers can wake or rejoin a native group while the picker is open.
+		untrack(() => { void scanRenderers(); });
+		// Retry an empty discovery only; a populated list stays available and
+		// manual Refresh handles group changes without recurring LAN bursts.
 		const timer = setInterval(() => {
-			if (!mixerOpen) void refreshRenderers();
-		}, 15000);
+			if (!mixerOpen && !discovery.renderers.length) void scanRenderers();
+		}, 30_000);
 		return () => clearInterval(timer);
 	});
 
@@ -289,7 +302,7 @@
 			{/each}
 			<div class="flex items-center justify-between px-2.5 pt-2 text-xs text-muted-foreground">
 				<span>DLNA speakers</span>
-				<Button variant="ghost" size="sm" disabled={scanning} onclick={refreshRenderers}>{scanning ? 'Searching…' : 'Refresh'}</Button>
+				<Button variant="ghost" size="sm" disabled={scanning} onclick={() => scanRenderers(true)}>{scanning ? 'Searching…' : 'Refresh'}</Button>
 			</div>
 			{#each renderers as d (d.udn)}
 				{@const group = canMix && selected?.udn === d.udn}

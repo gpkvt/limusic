@@ -77,6 +77,7 @@ impl Mp3Relay {
         let url = format!("http://{local}:{port}{path}");
         eprintln!("DLNA relay: {local}:{port}, renderer {renderer}, {} bytes", data.len());
         let track = Arc::new(Track { data, path });
+        let verbose = std::env::var_os("LIMUSIC_DLNA_VERBOSE").is_some();
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -88,38 +89,51 @@ impl Mp3Relay {
                             Err(_) => { tokio::time::sleep(Duration::from_millis(100)).await; continue; }
                         };
                         if peer.ip() != IpAddr::V4(renderer) {
-                            if std::env::var_os("LIMUSIC_DLNA_VERBOSE").is_some() {
+                            if verbose {
                                 eprintln!("DLNA relay: rejected connection from {}", peer.ip());
                             }
                             continue;
                         }
-                        if connections.len() >= MAX_CONNECTIONS { continue; }
+                        // A completed task still counts toward JoinSet::len until
+                        // it is reaped. Drain it before rejecting a valid reconnect.
+                        while connections.try_join_next().is_some() {}
+                        if connections.len() >= MAX_CONNECTIONS {
+                            if verbose {
+                                eprintln!("DLNA relay: renderer connection limit reached");
+                            }
+                            continue;
+                        }
+                        let _ = stream.set_nodelay(true);
                         let track = track.clone();
                         connections.spawn(async move {
                             let service = service_fn(move |request: Request<Incoming>| {
                                 let track = track.clone();
                                 async move {
-                                    let method = request.method().clone();
-                                    // Log only a validated byte range, not the secret relay path
-                                    // or arbitrary request headers. Distinguish reconnects and
-                                    // decoder probes from another desktop load/play command.
-                                    let requested = request.headers().get(header::RANGE)
-                                        .and_then(|v| v.to_str().ok())
-                                        .and_then(|v| range(v, track.data.len()));
+                                    // Avoid synchronous stderr I/O on the audio hot path
+                                    // unless diagnostics are explicitly requested.
+                                    let diagnostic = verbose.then(|| {
+                                        let requested = request.headers().get(header::RANGE)
+                                            .and_then(|v| v.to_str().ok())
+                                            .and_then(|v| range(v, track.data.len()));
+                                        (request.method().clone(), requested)
+                                    });
                                     let response = serve(request, &track);
-                                    eprintln!("DLNA relay: {method} from {} -> {}", peer.ip(), response.status());
-                                    if std::env::var_os("LIMUSIC_DLNA_VERBOSE").is_some() {
-                                        eprintln!("DLNA relay: byte range {requested:?}, response bytes {:?}",
+                                    if let Some((method, requested)) = diagnostic {
+                                        eprintln!("DLNA relay: {method} from {} -> {}, byte range {requested:?}, response bytes {:?}",
+                                            peer.ip(), response.status(),
                                             response.headers().get(header::CONTENT_LENGTH));
                                     }
                                     Ok::<_, Infallible>(response)
                                 }
                             });
-                            let _ = http1::Builder::new()
+                            let result = http1::Builder::new()
                                 .timer(hyper_util::rt::TokioTimer::new())
                                 .header_read_timeout(Duration::from_secs(10))
                                 .keep_alive(false)
                                 .serve_connection(TokioIo::new(stream), service).await;
+                            if verbose && result.is_err() {
+                                eprintln!("DLNA relay: renderer HTTP connection ended with an error");
+                            }
                         });
                     }
                 }

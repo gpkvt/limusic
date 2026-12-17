@@ -16,7 +16,7 @@ pub(super) struct Output {
     session: Mutex<Session>,
     devices: Mutex<Vec<Renderer>>,
     servers: Mutex<Vec<MediaServer>>,
-    scan: Mutex<()>,
+    scan: Mutex<Option<(std::time::Instant, Discovery)>>,
     switch: Mutex<()>,
     poll_interrupt: tokio::sync::Notify,
     prepared: Mutex<Option<Prepared>>,
@@ -48,7 +48,7 @@ impl Default for Output {
             session: Mutex::new(Session::default()),
             devices: Mutex::new(Vec::new()),
             servers: Mutex::new(Vec::new()),
-            scan: Mutex::new(()),
+            scan: Mutex::new(None),
             switch: Mutex::new(()),
             poll_interrupt: tokio::sync::Notify::new(),
             prepared: Mutex::new(None),
@@ -64,6 +64,18 @@ impl Default for Output {
 }
 
 impl Output {
+    // Concurrent callers reuse a fresh validated snapshot, not an old persisted device list.
+    fn recent_discovery(
+        scan: &Option<(std::time::Instant, Discovery)>,
+        now: std::time::Instant,
+    ) -> Option<Discovery> {
+        scan.as_ref()
+            .filter(|(completed, _)| {
+                now.saturating_duration_since(*completed) < Duration::from_secs(5)
+            })
+            .map(|(_, output)| output.clone())
+    }
+
     // A queue change or rapid skip can request a new preparation while the old
     // one is still resolving or shutting down FFmpeg. Don't lose the new request.
     async fn prime_turn(
@@ -805,7 +817,12 @@ impl AppState {
     }
 
     pub(crate) async fn dlna_discover(&self) -> Result<Discovery, String> {
-        let _scan = self.dlna.scan.lock().await;
+        let mut scan = self.dlna.scan.lock().await;
+        // A second picker or startup restore may have waited for the same scan.
+        // Reuse only a just-completed, freshly validated snapshot.
+        if let Some(output) = Output::recent_discovery(&scan, std::time::Instant::now()) {
+            return Ok(output);
+        }
         let interface = match std::env::var("LIMUSIC_DLNA_INTERFACE") {
             Ok(ip) => Some(ip.parse::<Ipv4Addr>().map_err(|_| "Invalid LIMUSIC_DLNA_INTERFACE")?),
             Err(std::env::VarError::NotPresent) => None,
@@ -888,20 +905,24 @@ impl AppState {
             }
         }
         // Group names are advertised by the leader, not manufactured by this app.
-        let mut session = self.dlna.session.lock().await;
-        let idle = session.track.is_none();
-        if let Some(current) = session.renderer.as_mut() {
-            if let Some(updated) = devices.iter().find(|d| d.udn == current.udn) {
-                // A native group can change its control endpoint. Do not retarget an active relay,
-                // but an idle selection should use the entire freshly validated description.
-                if idle {
-                    *current = updated.clone();
-                } else if updated.address == current.address {
-                    current.name = updated.name.clone();
+        // Discovery must not queue behind a slow transport/volume operation.
+        // Playback revalidates the selected description before a new load.
+        if let Ok(mut session) = self.dlna.session.try_lock() {
+            let idle = session.track.is_none();
+            if let Some(current) = session.renderer.as_mut() {
+                if let Some(updated) = devices.iter().find(|d| d.udn == current.udn) {
+                    // A native group can change its control endpoint. Do not retarget an active
+                    // relay, but an idle selection should use the freshly validated description.
+                    if idle {
+                        *current = updated.clone();
+                    } else if updated.address == current.address {
+                        current.name = updated.name.clone();
+                    }
+                    let _ = self.app.emit("dlna-output", Some(current.clone()));
                 }
-                let _ = self.app.emit("dlna-output", Some(current.clone()));
             }
         }
+        *scan = Some((std::time::Instant::now(), output.clone()));
         Ok(output)
     }
 
@@ -1656,7 +1677,7 @@ impl AppState {
     }
 
     pub(crate) async fn dlna_add_renderer(&self, location: &str) -> Result<Renderer, String> {
-        let _scan = self.dlna.scan.lock().await;
+        let mut scan = self.dlna.scan.lock().await;
         let device = limusic_dlna::renderer_at(location).await.map_err(|e| e.to_string())?;
         let mut urls: Vec<String> = self
             .db
@@ -1673,6 +1694,7 @@ impl AppState {
         let mut devices = self.dlna.devices.lock().await;
         devices.retain(|d| d.udn != device.udn);
         devices.push(device.clone());
+        *scan = None;
         Ok(device)
     }
 
@@ -1722,7 +1744,7 @@ impl AppState {
         let renderer = match direct {
             Some(renderer) => Some(renderer),
             None if self.can_restore_dlna() => {
-                tokio::time::timeout(Duration::from_secs(8), self.dlna_discover())
+                tokio::time::timeout(Duration::from_secs(10), self.dlna_discover())
                     .await
                     .ok()
                     .and_then(Result::ok)
@@ -2583,6 +2605,10 @@ impl AppState {
                     state.poll_native().await;
                 } else if state.dlna_active() {
                     state.dlna_poll().await;
+                    // Three SOAP requests per sample can burden older renderer
+                    // firmware. Retain native polling and space relay polls out.
+                    drop(state);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
         });
@@ -3053,6 +3079,16 @@ mod tests {
         assert!(!startup_seek_retryable(
             "Seek to 192.168.42.132:49152 failed: error sending request"
         ));
+    }
+
+    #[test]
+    fn discovery_reuses_only_recent_completed_snapshots() {
+        let now = std::time::Instant::now();
+        let scan = Some((now, Discovery::default()));
+        assert!(Output::recent_discovery(&None, now).is_none());
+        assert!(Output::recent_discovery(&scan, now).is_some());
+        assert!(Output::recent_discovery(&scan, now + Duration::from_secs(4)).is_some());
+        assert!(Output::recent_discovery(&scan, now + Duration::from_secs(5)).is_none());
     }
 
     #[test]

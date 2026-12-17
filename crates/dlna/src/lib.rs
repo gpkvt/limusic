@@ -29,6 +29,7 @@ const TARGET: &str = "urn:schemas-upnp-org:device:MediaRenderer:1";
 const MEDIA_SERVER: &str = "urn:schemas-upnp-org:device:MediaServer:1";
 const MAX_XML: usize = 256 * 1024;
 const MAX_LOCATIONS: usize = 64;
+const DESCRIPTION_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Renderer {
@@ -95,7 +96,7 @@ struct DirectAudio {
     duration: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Discovery {
     pub renderers: Vec<Renderer>,
     pub servers: Vec<MediaServer>,
@@ -270,6 +271,7 @@ async fn fetch_description(client: &Client, url: &Url, ip: Ipv4Addr) -> Result<S
     validate_url(url, ip)?;
     let response = client
         .get(url.clone())
+        .timeout(DESCRIPTION_TIMEOUT)
         .send()
         .await
         .map_err(|error| anyhow!("description request to {ip} failed: {}", error.without_url()))?
@@ -586,15 +588,14 @@ async fn discover_on(
     let socket = UdpSocket::from_std(socket.into())?;
     let local = socket.local_addr()?;
     eprintln!("DLNA SSDP socket: {local}");
-    for _ in 0..2 {
-        for target in [
-            TARGET,
-            MEDIA_SERVER,
-            "urn:schemas-upnp-org:service:AVTransport:1",
-            "urn:schemas-upnp-org:service:ContentDirectory:1",
-            "upnp:rootdevice",
-            "ssdp:all",
-        ] {
+    // Search targeted types twice for lossy WLANs. Broad queries are a
+    // compatibility fallback, not another six-response burst per device.
+    for targets in [
+        &[TARGET, MEDIA_SERVER, "urn:schemas-upnp-org:service:AVTransport:1",
+            "urn:schemas-upnp-org:service:ContentDirectory:1"][..],
+        &[TARGET, MEDIA_SERVER, "upnp:rootdevice", "ssdp:all"][..],
+    ] {
+        for target in targets {
             let message = format!("M-SEARCH * HTTP/1.1\r\nHOST: {SSDP}\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: {target}\r\n\r\n");
             socket.send_to(message.as_bytes(), SSDP).await?;
             if verbose {
