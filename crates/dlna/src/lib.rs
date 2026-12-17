@@ -39,6 +39,7 @@ pub struct Renderer {
     pub model: String,
     pub address: Ipv4Addr,
     pub qplay_supported: bool,
+    pub firmware_version: Option<String>,
     #[serde(skip)]
     qplay: Option<Service>,
     #[serde(skip)]
@@ -232,6 +233,7 @@ fn parse_devices(xml: &str, url: &Url, source: Ipv4Addr) -> Result<Discovery> {
             let qplay = service(device, &base, source, "QPlay");
             found.renderers.push(Renderer {
                 qplay_supported: qplay.is_some(),
+                firmware_version: None,
                 qplay,
                 name,
                 udn,
@@ -430,6 +432,22 @@ fn neighbor_candidates(table: &str, local: Ipv4Addr) -> Vec<Ipv4Addr> {
     peers
 }
 
+// The value is display-only, not an update flag or a comparable version number.
+fn announced_firmware(packet: &[u8]) -> Option<String> {
+    packet.split(|byte| *byte == b'\n').find_map(|line| {
+        let (key, value) = std::str::from_utf8(line).ok()?.split_once(':')?;
+        if !key.trim().eq_ignore_ascii_case("FWVersion") {
+            return None;
+        }
+        let value = value.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        (!value.is_empty()
+            && value.len() <= 64
+            && value.bytes().any(|b| b.is_ascii_digit())
+            && value.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b)))
+        .then(|| value.to_owned())
+    })
+}
+
 // Native Zipp announcements are independent of SSDP and may have no ZoneID
 // when the speaker is not grouped. They are hints, not playable renderer identities.
 #[cfg(target_os = "linux")]
@@ -473,7 +491,10 @@ fn libratone_lan_route(ip: Ipv4Addr, local: Ipv4Addr) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-async fn libratone_announced(local: Ipv4Addr, verbose: bool) -> Result<Vec<Renderer>> {
+async fn libratone_announced(
+    local: Ipv4Addr,
+    verbose: bool,
+) -> Result<(Vec<Renderer>, BTreeMap<Ipv4Addr, String>)> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
     socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1800).into())?;
@@ -489,6 +510,7 @@ async fn libratone_announced(local: Ipv4Addr, verbose: bool) -> Result<Vec<Rende
         .build()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut buffer = [0; 4096];
+    let mut firmware = BTreeMap::new();
     let mut seen = HashSet::new();
     let mut tasks = tokio::task::JoinSet::new();
     while let Ok(result) = timeout_at(deadline, socket.recv_from(&mut buffer)).await {
@@ -496,9 +518,14 @@ async fn libratone_announced(local: Ipv4Addr, verbose: bool) -> Result<Vec<Rende
         let std::net::IpAddr::V4(ip) = peer.ip() else { continue };
         if libratone_announcement(&buffer[..size], ip).is_none()
             || !libratone_lan_route(ip, local)
-            || seen.len() >= 16
-            || !seen.insert(ip)
+            || (seen.len() >= 16 && !seen.contains(&ip))
         {
+            continue;
+        }
+        if let Some(version) = announced_firmware(&buffer[..size]) {
+            firmware.insert(ip, version);
+        }
+        if !seen.insert(ip) {
             continue;
         }
         let url = Url::parse(&format!("http://{ip}:49152/description.xml"))?;
@@ -522,7 +549,7 @@ async fn libratone_announced(local: Ipv4Addr, verbose: bool) -> Result<Vec<Rende
             _ => {}
         }
     }
-    Ok(devices)
+    Ok((devices, firmware))
 }
 
 #[cfg(target_os = "linux")]
@@ -691,9 +718,14 @@ async fn discover_on(
     #[cfg(target_os = "linux")]
     if let Some(announced) = announced {
         match announced.await {
-            Ok(Ok(found)) => {
+            Ok(Ok((found, firmware))) => {
                 for device in found {
                     devices.entry(device.udn.clone()).or_insert(device);
+                }
+                for device in devices.values_mut() {
+                    if device.manufacturer.to_ascii_lowercase().contains("libratone") {
+                        device.firmware_version = firmware.get(&device.address).cloned();
+                    }
                 }
             }
             Ok(Err(error)) if verbose => eprintln!("Libratone announcement discovery: {error:#}"),
@@ -2088,6 +2120,16 @@ mod tests {
             assert!(libratone_announcement(packet.as_bytes(), addr()).is_none());
         }
     }
+    #[test]
+    fn firmware_announcement_is_optional_and_bounded() {
+        assert_eq!(announced_firmware(b"FWVersion: 891\r\n").as_deref(), Some("891"));
+        assert_eq!(announced_firmware(b"fwversion: V1.2.3\0\r\n").as_deref(), Some("V1.2.3"));
+        assert_eq!(announced_firmware(b"DeviceName: 891\r\n"), None);
+        assert_eq!(announced_firmware(b"FWVersion: unknown\r\n"), None);
+        assert_eq!(announced_firmware(b"FWVersion: <891>\r\n"), None);
+        assert_eq!(announced_firmware(format!("FWVersion: {}", "1".repeat(65)).as_bytes()), None);
+    }
+
     #[test]
     fn mp3_metadata_is_valid_and_preserves_resource_uri() {
         let uri = "http://192.168.42.127:8765/test.mp3?a=1&b=2";
