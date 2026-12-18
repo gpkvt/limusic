@@ -269,6 +269,10 @@ struct Track {
     paused_samples: u8,
     foreign_samples: u8,
     recovery_attempted: bool,
+    // Only a confirmed control outage permits reloading a lost renderer session.
+    connection_lost: bool,
+    reconnect_attempts: u8,
+    reconnect_at: std::time::Instant,
     started: std::time::Instant,
 }
 
@@ -323,6 +327,38 @@ const MAX_KNOWN: usize = 16;
 const MAX_MP3: u64 = 128 * 1024 * 1024;
 const STARTUP_QUIET: Duration = Duration::from_secs(3);
 const STARTUP_SETTLE: Duration = Duration::from_secs(8);
+
+// Retry read-only reconnection indefinitely, but never flood a rebooting speaker.
+fn reconnect_delay(attempt: u8) -> Duration {
+    Duration::from_secs((2u64 << attempt.saturating_sub(1).min(4)).min(30))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReconnectAction {
+    AlreadyPlaying,
+    PlayOwned,
+    Reload,
+    Yield,
+    Wait,
+}
+
+fn reconnect_action(status: &str, current_uri: &str, relay_uri: &str) -> ReconnectAction {
+    if current_uri == relay_uri {
+        match status {
+            "PLAYING" => ReconnectAction::AlreadyPlaying,
+            "STOPPED" | "NO_MEDIA_PRESENT" => ReconnectAction::PlayOwned,
+            "PAUSED_PLAYBACK" => ReconnectAction::Yield,
+            _ => ReconnectAction::Wait,
+        }
+    } else if current_uri.is_empty() && idle_transport(status) {
+        ReconnectAction::Reload
+    } else if !current_uri.is_empty() {
+        // Another controller's URI must never be replaced.
+        ReconnectAction::Yield
+    } else {
+        ReconnectAction::Wait
+    }
+}
 
 fn saved_output(value: Option<&str>) -> Option<(String, String)> {
     let (udn, location): (String, String) = serde_json::from_str(value?).ok()?;
@@ -2460,6 +2496,9 @@ impl AppState {
             paused_samples: 0,
             foreign_samples: 0,
             recovery_attempted: false,
+            connection_lost: false,
+            reconnect_attempts: 0,
+            reconnect_at: std::time::Instant::now(),
             started: std::time::Instant::now(),
         });
         if self.generation.load(Ordering::SeqCst) != gen {
@@ -2680,6 +2719,170 @@ impl AppState {
         // The regular monitor confirms the actual position and playback state.
     }
 
+    // A renderer reboot may forget our AVTransport URI while its private relay
+    // remains live. Revalidate the exact speaker before restoring that URI; never
+    // replace an external stream or replay after a user pause/output switch.
+    async fn dlna_reconnect_if_due(&self, session: &mut Session) {
+        let Some(renderer) = session.renderer.clone() else { return };
+        let Some(track) = session.track.as_mut() else { return };
+        let gen = track.generation;
+        if !track.connection_lost || !track.playing || !self.dlna_wants_playback(gen) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now < track.reconnect_at {
+            return;
+        }
+        track.reconnect_attempts = track.reconnect_attempts.saturating_add(1);
+        track.reconnect_at = now + reconnect_delay(track.reconnect_attempts);
+
+        // These are read-only probes and may be interrupted by user commands.
+        let interrupt = self.dlna.poll_interrupt.notified();
+        let refreshed = interruptible_poll(interrupt, async {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                limusic_dlna::renderer_at(renderer.description_url()),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        })
+        .await
+        .flatten();
+        let Some(refreshed) = refreshed else { return };
+        if refreshed.udn != renderer.udn || refreshed.address != renderer.address {
+            // The old relay accepts HTTP only from the original speaker IP.
+            // A different identity or IP requires an explicit new output selection.
+            tracing::warn!(speaker = %renderer.name, "DLNA: renderer identity or address changed during reconnect");
+            return;
+        }
+
+        let interrupt = self.dlna.poll_interrupt.notified();
+        let Some(Ok((status, uri))) =
+            interruptible_poll(interrupt, transport_snapshot(&refreshed)).await
+        else {
+            return;
+        };
+        let action = reconnect_action(&status, &uri, track.relay.url());
+        if action == ReconnectAction::Wait {
+            return;
+        }
+        if action == ReconnectAction::Yield {
+            // The speaker was externally paused or taken over. Let the normal
+            // monitor observe it without writing or stealing its session.
+            track.connection_lost = false;
+            track.reconnect_attempts = 0;
+            session.renderer = Some(refreshed);
+            return;
+        }
+        if action == ReconnectAction::AlreadyPlaying {
+            track.connection_lost = false;
+            track.failures = 0;
+            track.reconnect_attempts = 0;
+            session.renderer = Some(refreshed.clone());
+            let _ = self.app.emit("dlna-output", Some(refreshed));
+            tracing::info!(generation = gen, "DLNA: speaker reconnected with our relay still playing");
+            return;
+        }
+
+        if !self.dlna_wants_playback(gen) {
+            return;
+        }
+        if action == ReconnectAction::Reload {
+            tracing::info!(generation = gen, "DLNA: restoring relay URI after renderer disconnect");
+            if let Err(error) = refreshed.load(track.relay.url()).await {
+                let accepted = transport_snapshot(&refreshed)
+                    .await
+                    .is_ok_and(|(_, uri)| uri == track.relay.url());
+                if !accepted {
+                    if !error.to_string().contains("HTTP 500") || !self.dlna_wants_playback(gen) {
+                        tracing::warn!(generation = gen, %error, "DLNA: reconnect load failed");
+                        return;
+                    }
+                    if let Err(error) = refreshed.load_mp3(track.relay.url()).await {
+                        if !transport_snapshot(&refreshed)
+                            .await
+                            .is_ok_and(|(_, uri)| uri == track.relay.url())
+                        {
+                            tracing::warn!(generation = gen, %error, "DLNA: reconnect metadata load failed");
+                            return;
+                        }
+                    }
+                }
+            }
+            // Never send Play on an ambiguous/foreign URI, even when Load returned OK.
+            if !transport_snapshot(&refreshed)
+                .await
+                .is_ok_and(|(_, uri)| uri == track.relay.url())
+            {
+                return;
+            }
+        }
+        if !self.dlna_wants_playback(gen) {
+            return;
+        }
+        if let Err(error) = self.dlna_play_loaded(&refreshed, track.relay.url(), gen).await {
+            tracing::warn!(generation = gen, %error, "DLNA: reconnect Play not confirmed");
+            return;
+        }
+
+        // Rebooted renderers often restart the same track at zero. Restore the
+        // prior playhead only after confirming that our URI is actually playing.
+        let previous = track.position;
+        if previous >= 1.0 && previous < track.duration {
+            let resume = tokio::time::timeout(Duration::from_secs(6), async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    if !self.dlna_wants_playback(gen) {
+                        return None;
+                    }
+                    let (status, uri) = transport_snapshot(&refreshed).await.ok()?;
+                    if !uri.is_empty() && uri != track.relay.url() {
+                        return None;
+                    }
+                    if !startup_already_playing(&status, &uri, track.relay.url()) {
+                        continue;
+                    }
+                    let actual = refreshed.position().await.ok().as_deref().and_then(seconds);
+                    let offset = recovery_seek_offset(previous, actual, track.duration)?;
+                    if !self.dlna_wants_playback(gen) {
+                        return None;
+                    }
+                    match refreshed.seek(offset).await {
+                        Ok(()) => return Some(offset),
+                        Err(error) if startup_seek_retryable(&error.to_string()) => continue,
+                        Err(error) => {
+                            tracing::warn!(generation = gen, %error, "DLNA: reconnect seek failed");
+                            return None;
+                        }
+                    }
+                }
+            })
+            .await;
+            if let Ok(Some(offset)) = resume {
+                track.position = offset as f64;
+                self.emit_own("position", serde_json::json!({"position": track.position}));
+            }
+        }
+
+        if !self.dlna_wants_playback(gen) {
+            return;
+        }
+        track.connection_lost = false;
+        track.reconnect_attempts = 0;
+        track.failures = 0;
+        track.recovery_attempted = false;
+        track.stopped_samples = 0;
+        track.paused_samples = 0;
+        track.foreign_samples = 0;
+        track.seen_playing = false;
+        track.started = std::time::Instant::now();
+        session.renderer = Some(refreshed.clone());
+        let _ = self.app.emit("dlna-output", Some(refreshed));
+        self.emit_notice("DLNA speaker reconnected; restarting playback");
+        tracing::info!(generation = gen, "DLNA: recovered playback after disconnect");
+    }
+
     async fn dlna_poll(self: &Arc<Self>) {
         let interrupt = self.dlna.poll_interrupt.notified();
         if self.current_loading() {
@@ -2728,15 +2931,37 @@ impl AppState {
                 track.stopped_samples = 0;
                 track.paused_samples = 0;
                 track.foreign_samples = 0;
-                // Control requests may fail while the renderer still reads the HTTP audio.
-                // Keep the bounded relay alive; only positive ownership/stop evidence or
-                // an explicit user action can dispose of it.
-                if track.failures == 3 {
-                    self.emit_notice("DLNA speaker control is temporarily unavailable; keeping the audio relay alive");
+                // A failed SOAP sample is not proof of silence. Preserve the relay,
+                // but after three consecutive failures also try to recover a rebooted
+                // renderer using its verified identity and the existing audio bytes.
+                if track.failures == 3 && track.playing && self.dlna_wants_playback(gen) {
+                    track.connection_lost = true;
+                    self.emit_notice("DLNA speaker disconnected; attempting to reconnect");
+                }
+                if track.connection_lost {
+                    self.dlna_reconnect_if_due(&mut session).await;
                 }
                 return;
             }
         };
+        if track.connection_lost {
+            if status == "PLAYING" && uri == track.relay.url() {
+                track.connection_lost = false;
+                track.reconnect_attempts = 0;
+                self.emit_notice("DLNA speaker connection restored");
+            } else if (!uri.is_empty() && uri != track.relay.url())
+                || (status == "PAUSED_PLAYBACK" && uri == track.relay.url())
+            {
+                // Do not recover a stream that another controller changed.
+                track.connection_lost = false;
+                track.reconnect_attempts = 0;
+            } else {
+                // A successful status after a reboot can be STOPPED with no URI.
+                // Do not discard the relay before giving reconnection a chance.
+                self.dlna_reconnect_if_due(&mut session).await;
+                return;
+            }
+        }
         let stopped = matches!(status.as_str(), "STOPPED" | "NO_MEDIA_PRESENT");
         let foreign = !uri.is_empty() && uri != track.relay.url();
         if confirmed(&mut track.foreign_samples, foreign) {
@@ -3086,6 +3311,29 @@ mod tests {
         assert!(Output::recent_discovery(&scan, now).is_some());
         assert!(Output::recent_discovery(&scan, now + Duration::from_secs(4)).is_some());
         assert!(Output::recent_discovery(&scan, now + Duration::from_secs(5)).is_none());
+    }
+
+    #[test]
+    fn reconnect_only_replays_idle_owned_or_empty_transport() {
+        let own = "http://192.168.1.1:8765/private/test.mp3";
+        assert_eq!(reconnect_action("PLAYING", own, own), ReconnectAction::AlreadyPlaying);
+        assert_eq!(reconnect_action("STOPPED", own, own), ReconnectAction::PlayOwned);
+        assert_eq!(reconnect_action("NO_MEDIA_PRESENT", "", own), ReconnectAction::Reload);
+        assert_eq!(reconnect_action("STOPPED", "", own), ReconnectAction::Reload);
+        assert_eq!(reconnect_action("PAUSED_PLAYBACK", own, own), ReconnectAction::Yield);
+        assert_eq!(reconnect_action("PLAYING", "http://other/track", own), ReconnectAction::Yield);
+        assert_eq!(reconnect_action("TRANSITIONING", "", own), ReconnectAction::Wait);
+        assert_eq!(reconnect_action("PLAYING", "", own), ReconnectAction::Wait);
+    }
+
+    #[test]
+    fn reconnect_retries_back_off_without_overflowing() {
+        assert_eq!(reconnect_delay(1), Duration::from_secs(2));
+        assert_eq!(reconnect_delay(2), Duration::from_secs(4));
+        assert_eq!(reconnect_delay(3), Duration::from_secs(8));
+        assert_eq!(reconnect_delay(4), Duration::from_secs(16));
+        assert_eq!(reconnect_delay(5), Duration::from_secs(30));
+        assert_eq!(reconnect_delay(u8::MAX), Duration::from_secs(30));
     }
 
     #[test]
