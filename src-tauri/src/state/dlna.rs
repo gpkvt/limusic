@@ -2781,7 +2781,10 @@ impl AppState {
             track.reconnect_attempts = 0;
             session.renderer = Some(refreshed.clone());
             let _ = self.app.emit("dlna-output", Some(refreshed));
-            tracing::info!(generation = gen, "DLNA: speaker reconnected with our relay still playing");
+            tracing::info!(
+                generation = gen,
+                "DLNA: speaker reconnected with our relay still playing"
+            );
             return;
         }
 
@@ -2811,9 +2814,7 @@ impl AppState {
                 }
             }
             // Never send Play on an ambiguous/foreign URI, even when Load returned OK.
-            if !transport_snapshot(&refreshed)
-                .await
-                .is_ok_and(|(_, uri)| uri == track.relay.url())
+            if !transport_snapshot(&refreshed).await.is_ok_and(|(_, uri)| uri == track.relay.url())
             {
                 return;
             }
