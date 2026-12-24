@@ -115,9 +115,13 @@
 		while (token && pages++ < 100) {
 			const next = await api.getPlaylistMore(token);
 			tracks.push(...next.items);
-			if (!next.continuation || next.continuation === token) break;
+			if (!next.continuation || next.continuation === token) {
+				token = undefined;
+				break;
+			}
 			token = next.continuation;
 		}
+		if (token) throw new Error('Collection metadata pagination did not finish');
 		const durations = tracks.map((track) => durationSeconds(track.duration));
 		const knownDurations = durations.filter((value): value is number => value !== null);
 		return {
@@ -138,7 +142,10 @@
 			(item.kind === 'playlist' || item.kind === 'album') && !fresh(cache[item.id])
 		);
 		sortMetadata = { ...cache };
-		if (!pending.length) return;
+		if (!pending.length) {
+			metadataLoading = false;
+			return;
+		}
 		metadataLoading = true;
 		let cursor = 0;
 		const workers = Array.from({ length: 3 }, async () => {
