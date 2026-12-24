@@ -199,7 +199,7 @@
 	// it guards the effect, it shouldn't re-run it).
 	let walking = false;
 	$effect(() => {
-		if ((!filtering && !searchOpened) || !token || moreError || walking) return;
+		if ((!filtering && !searchOpened && sortBy === 'default') || !token || moreError || walking) return;
 		walking = true;
 		(async () => {
 			while (token && !moreError) {
