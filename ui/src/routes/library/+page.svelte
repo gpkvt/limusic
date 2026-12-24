@@ -68,6 +68,13 @@
 	// machine merges in per tab (`mergeSaved`), which is the whole library when signed out.
 	const playlistCards = $derived(mergeSaved(personal, library.items, 'playlist'));
 	const playlists = $derived(playlistCards.filter((item) => !importedAlbum(item)));
+	let playlistSort = $state<'asc' | 'desc'>('asc');
+	const sortedPlaylists = $derived(
+		[...playlists].sort((a, b) => {
+			const order = a.title.localeCompare(b.title, undefined, { sensitivity: 'base', numeric: true });
+			return playlistSort === 'asc' ? order : -order;
+		})
+	);
 	const albums = $derived([
 		...playlistCards.filter(importedAlbum),
 		...mergeSaved(personal, library.albums, 'album')
@@ -349,8 +356,19 @@
 			</Tabs.Content>
 			<Tabs.Content value="playlists">
 				{#if tab === 'playlists'}
+					<div class="mb-4 flex justify-end">
+						<Button
+							variant="outline"
+							size="sm"
+							title="Sort playlists by name"
+							aria-label={`Sort playlists by name ${playlistSort === 'asc' ? 'descending' : 'ascending'}`}
+							onclick={() => (playlistSort = playlistSort === 'asc' ? 'desc' : 'asc')}
+						>
+							Name {playlistSort === 'asc' ? '↑' : '↓'}
+						</Button>
+					</div>
 					{@render grid(
-						playlists,
+						sortedPlaylists,
 						t('library.no_saved_playlists'),
 						rvPlaylists,
 						true
