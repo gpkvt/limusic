@@ -74,7 +74,30 @@
 	// The walk below starts when the box takes focus, not on the first keystroke, so it runs while
 	// the query is still being typed (#316).
 	let searchOpened = $state(false);
-	const shownSongs = $derived(filterTracks(songs, query));
+	let sortBy = $state<'default' | 'title' | 'artist' | 'album' | 'shortest' | 'longest' | 'favourites'>('default');
+	function durationSeconds(value?: string): number | undefined {
+		if (!value) return undefined;
+		const parts = value.split(':').map(Number);
+		if (!parts.length || parts.some((part) => !Number.isFinite(part))) return undefined;
+		return parts.reduce((total, part) => total * 60 + part, 0);
+	}
+	const shownSongs = $derived.by(() => {
+		const filtered = filterTracks(songs, query);
+		if (sortBy === 'default') return filtered;
+		return [...filtered].sort((a, b) => {
+			if (sortBy === 'favourites') return Number(b.rating === 'like') - Number(a.rating === 'like');
+			if (sortBy === 'shortest' || sortBy === 'longest') {
+				const ad = durationSeconds(a.duration);
+				const bd = durationSeconds(b.duration);
+				if (ad === undefined) return bd === undefined ? 0 : 1;
+				if (bd === undefined) return -1;
+				return (sortBy === 'shortest' ? 1 : -1) * (ad - bd);
+			}
+			const av = (sortBy === 'artist' ? a.artists : sortBy === 'album' ? a.album : a.title) ?? '';
+			const bv = (sortBy === 'artist' ? b.artists : sortBy === 'album' ? b.album : b.title) ?? '';
+			return av.localeCompare(bv, undefined, { sensitivity: 'base', numeric: true });
+		});
+	});
 	$effect(() => {
 		query; // a narrower list starts from the first page again
 		shown = PAGE;
@@ -287,11 +310,23 @@
 					</Button>
 				</div>
 			</div>
-			<TrackFilter
-				bind:value={query}
-				placeholder={t('common.search_your_songs')}
-				onfocus={() => (searchOpened = true)}
-			/>
+			<div class="flex flex-wrap items-center gap-2">
+				<label class="sr-only" for="library-song-sort">Sort songs</label>
+				<select id="library-song-sort" bind:value={sortBy} class="h-9 rounded-full border bg-background px-3 text-sm" aria-label="Sort songs">
+					<option value="default">Default order</option>
+					<option value="title">Title A–Z</option>
+					<option value="artist">Artist A–Z</option>
+					<option value="album">Album A–Z</option>
+					<option value="shortest">Shortest first</option>
+					<option value="longest">Longest first</option>
+					<option value="favourites">Most faved (thumbs up)</option>
+				</select>
+				<TrackFilter
+					bind:value={query}
+					placeholder={t('common.search_your_songs')}
+					onfocus={() => (searchOpened = true)}
+				/>
+			</div>
 		</div>
 	</div>
 
