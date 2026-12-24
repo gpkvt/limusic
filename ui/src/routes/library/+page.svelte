@@ -68,13 +68,15 @@
 	// machine merges in per tab (`mergeSaved`), which is the whole library when signed out.
 	const playlistCards = $derived(mergeSaved(personal, library.items, 'playlist'));
 	const playlists = $derived(playlistCards.filter((item) => !importedAlbum(item)));
-	let playlistSort = $state<'asc' | 'desc'>('asc');
-	const sortedPlaylists = $derived(
-		[...playlists].sort((a, b) => {
+	// Card metadata is not complete enough to sort by counts, duration, genre or update time
+	// yet. Apply the reliable title ordering consistently to every card-based Library view.
+	let cardSort = $state<'asc' | 'desc'>('asc');
+	function sortCards(items: BrowseItem[]): BrowseItem[] {
+		return [...items].sort((a, b) => {
 			const order = a.title.localeCompare(b.title, undefined, { sensitivity: 'base', numeric: true });
-			return playlistSort === 'asc' ? order : -order;
-		})
-	);
+			return cardSort === 'asc' ? order : -order;
+		});
+	}
 	const albums = $derived([
 		...playlistCards.filter(importedAlbum),
 		...mergeSaved(personal, library.albums, 'album')
@@ -135,8 +137,19 @@
 
 {#snippet grid(items: BrowseItem[], empty: string, rv: ReturnType<typeof reveal>, nudge = false)}
 	{#if items.length}
+		<div class="mb-4 flex justify-end">
+			<Button
+				variant="outline"
+				size="sm"
+				title="Sort cards by name"
+				aria-label={`Sort cards by name ${cardSort === 'asc' ? 'descending' : 'ascending'}`}
+				onclick={() => (cardSort = cardSort === 'asc' ? 'desc' : 'asc')}
+			>
+				Name {cardSort === 'asc' ? '↑' : '↓'}
+			</Button>
+		</div>
 		<div class="card-grid content-in">
-			{#each items.slice(0, rv.count(items.length)) as item (item.kind + item.id)}
+			{#each sortCards(items).slice(0, rv.count(items.length)) as item (item.kind + item.id)}
 				<MediaCard {item} />
 			{/each}
 		</div>
@@ -356,19 +369,8 @@
 			</Tabs.Content>
 			<Tabs.Content value="playlists">
 				{#if tab === 'playlists'}
-					<div class="mb-4 flex justify-end">
-						<Button
-							variant="outline"
-							size="sm"
-							title="Sort playlists by name"
-							aria-label={`Sort playlists by name ${playlistSort === 'asc' ? 'descending' : 'ascending'}`}
-							onclick={() => (playlistSort = playlistSort === 'asc' ? 'desc' : 'asc')}
-						>
-							Name {playlistSort === 'asc' ? '↑' : '↓'}
-						</Button>
-					</div>
 					{@render grid(
-						sortedPlaylists,
+						playlists,
 						t('library.no_saved_playlists'),
 						rvPlaylists,
 						true
