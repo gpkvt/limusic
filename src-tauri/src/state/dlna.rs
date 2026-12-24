@@ -389,7 +389,10 @@ fn startup_ready(state: &str, current_uri: &str, requested_uri: &str) -> Option<
 }
 
 // SetAVTransportURI can briefly report the requested URI as idle before
-// firmware starts it automatically. Never send Play on that first idle sample.
+// firmware starts it automatically. Require a longer stable-idle window because
+// some renderers start the resource themselves after a delayed decoder handoff.
+const STARTUP_IDLE_SAMPLES: u8 = 4;
+
 #[derive(Default)]
 struct StartupReadiness {
     idle_samples: u8,
@@ -402,8 +405,10 @@ impl StartupReadiness {
                 self.idle_samples = 0;
                 Some(true)
             }
-            Some(false) if confirmed(&mut self.idle_samples, true) => Some(false),
-            Some(false) => None,
+            Some(false) => {
+                self.idle_samples = self.idle_samples.saturating_add(1);
+                (self.idle_samples >= STARTUP_IDLE_SAMPLES).then_some(false)
+            }
             None => {
                 self.idle_samples = 0;
                 None
@@ -2292,6 +2297,26 @@ impl AppState {
                 );
                 return Ok(());
             }
+
+            // Close the race between the last readiness sample and the Play write:
+            // a renderer may begin playback automatically during that interval.
+            let (state, current_uri) = transport_snapshot(renderer).await?;
+            anyhow::ensure!(
+                current_uri == uri,
+                "Speaker changed track before startup; refusing a stale Play command"
+            );
+            anyhow::ensure!(self.dlna_wants_playback(gen), "Playback superseded");
+            if startup_already_playing(&state, &current_uri, uri) {
+                tracing::info!(
+                    generation = gen,
+                    "DLNA: renderer started during final readiness check; skipping Play"
+                );
+                return Ok(());
+            }
+            anyhow::ensure!(
+                idle_transport(&state) || state == "PAUSED_PLAYBACK",
+                "Speaker left the ready state before Play"
+            );
             tracing::info!(generation = gen, attempt = attempt + 1, "DLNA: sending Play");
             match renderer.play().await {
                 Ok(()) => return Ok(()),
@@ -3189,9 +3214,13 @@ mod tests {
         assert_eq!(readiness.observe("STOPPED", uri, uri), None);
         assert_eq!(readiness.observe("STOPPED", "old", uri), None);
         assert_eq!(readiness.observe("STOPPED", uri, uri), None);
+        assert_eq!(readiness.observe("STOPPED", uri, uri), None);
+        assert_eq!(readiness.observe("STOPPED", uri, uri), None);
         assert_eq!(readiness.observe("STOPPED", uri, uri), Some(false));
 
         let mut paused = StartupReadiness::default();
+        assert_eq!(paused.observe("PAUSED_PLAYBACK", uri, uri), None);
+        assert_eq!(paused.observe("PAUSED_PLAYBACK", uri, uri), None);
         assert_eq!(paused.observe("PAUSED_PLAYBACK", uri, uri), None);
         assert_eq!(paused.observe("PAUSED_PLAYBACK", uri, uri), Some(false));
     }
