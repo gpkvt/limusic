@@ -30,6 +30,7 @@
 	import MediaCard from '$lib/components/MediaCard.svelte';
 	import MediaCardSkeleton from '$lib/components/MediaCardSkeleton.svelte';
 	import ErrorState from '$lib/components/ErrorState.svelte';
+	import * as api from '$lib/api';
 	import type { BrowseItem } from '$lib/api';
 	import {
 		auth,
@@ -68,13 +69,121 @@
 	// machine merges in per tab (`mergeSaved`), which is the whole library when signed out.
 	const playlistCards = $derived(mergeSaved(personal, library.items, 'playlist'));
 	const playlists = $derived(playlistCards.filter((item) => !importedAlbum(item)));
-	// Card metadata is not complete enough to sort by counts, duration, genre or update time
-	// yet. Apply the reliable title ordering consistently to every card-based Library view.
-	let cardSort = $state<'asc' | 'desc'>('asc');
+	// Collection totals are not carried by YouTube's library card response. Fetch the complete
+	// playlist/album track list only when a metric sort is requested, then keep the result in
+	// localStorage so revisiting Library does not crawl the same collections again.
+	type CardSort = 'name_asc' | 'name_desc' | 'tracks' | 'longest' | 'shortest' | 'faves';
+	type CollectionSortMetadata = {
+		tracks: number;
+		durationSeconds: number | null;
+		faves: number;
+		cachedAt: number;
+	};
+	const SORT_CACHE_KEY = 'limusic.library-collection-sort.v1';
+	const SORT_CACHE_TTL = 6 * 60 * 60 * 1000;
+	let cardSort = $state<CardSort>('name_asc');
+	let sortMetadata = $state<Record<string, CollectionSortMetadata>>({});
+	let metadataLoading = $state(false);
+	let metadataGeneration = 0;
+
+	function readSortCache(): Record<string, CollectionSortMetadata> {
+		try {
+			const parsed = JSON.parse(localStorage.getItem(SORT_CACHE_KEY) ?? '{}');
+			return parsed && typeof parsed === 'object' ? parsed : {};
+		} catch {
+			return {};
+		}
+	}
+	function writeSortCache(cache: Record<string, CollectionSortMetadata>) {
+		try {
+			localStorage.setItem(SORT_CACHE_KEY, JSON.stringify(cache));
+		} catch {
+			// Storage can be disabled or full; sorting still works for this session.
+		}
+	}
+	function durationSeconds(value?: string): number | null {
+		if (!value) return null;
+		const parts = value.split(':').map(Number);
+		if (!parts.length || parts.some((part) => !Number.isFinite(part) || part < 0)) return null;
+		return parts.reduce((total, part) => total * 60 + part, 0);
+	}
+	async function fetchSortMetadata(item: BrowseItem): Promise<CollectionSortMetadata> {
+		const page = item.kind === 'album' ? await api.getAlbum(item.id) : await api.getPlaylist(item.id);
+		const tracks = [...page.items];
+		let token = page.continuation;
+		let pages = 0;
+		while (token && pages++ < 100) {
+			const next = await api.getPlaylistMore(token);
+			tracks.push(...next.items);
+			if (!next.continuation || next.continuation === token) {
+				token = undefined;
+				break;
+			}
+			token = next.continuation;
+		}
+		if (token) throw new Error('Collection metadata pagination did not finish');
+		const durations = tracks.map((track) => durationSeconds(track.duration));
+		const knownDurations = durations.filter((value): value is number => value !== null);
+		return {
+			tracks: tracks.length,
+			durationSeconds: knownDurations.length === tracks.length
+				? knownDurations.reduce((total, value) => total + value, 0)
+				: null,
+			faves: tracks.filter((track) => track.rating === 'like').length,
+			cachedAt: Date.now()
+		};
+	}
+	async function ensureSortMetadata(items: BrowseItem[]) {
+		const generation = ++metadataGeneration;
+		const cache = readSortCache();
+		const fresh = (value?: CollectionSortMetadata) =>
+			!!value && Date.now() - value.cachedAt < SORT_CACHE_TTL;
+		const pending = items.filter((item) =>
+			(item.kind === 'playlist' || item.kind === 'album') && !fresh(cache[item.id])
+		);
+		sortMetadata = { ...cache };
+		if (!pending.length) {
+			metadataLoading = false;
+			return;
+		}
+		metadataLoading = true;
+		let cursor = 0;
+		const workers = Array.from({ length: 3 }, async () => {
+			while (cursor < pending.length) {
+				const item = pending[cursor++];
+				try {
+					cache[item.id] = await fetchSortMetadata(item);
+					sortMetadata = { ...cache };
+					writeSortCache(cache);
+				} catch {
+					// Keep unknown entries at the end; a failed fetch is retried next time.
+				}
+			}
+		});
+		await Promise.all(workers);
+		if (generation === metadataGeneration) metadataLoading = false;
+	}
+	function chooseCardSort(value: string, items: BrowseItem[]) {
+		cardSort = value as CardSort;
+		if (cardSort !== 'name_asc' && cardSort !== 'name_desc') void ensureSortMetadata(items);
+	}
 	function sortCards(items: BrowseItem[]): BrowseItem[] {
+		const nameOrder = (a: BrowseItem, b: BrowseItem) =>
+			a.title.localeCompare(b.title, undefined, { sensitivity: 'base', numeric: true });
 		return [...items].sort((a, b) => {
-			const order = a.title.localeCompare(b.title, undefined, { sensitivity: 'base', numeric: true });
-			return cardSort === 'asc' ? order : -order;
+			if (cardSort === 'name_asc') return nameOrder(a, b);
+			if (cardSort === 'name_desc') return -nameOrder(a, b);
+			const left = sortMetadata[a.id];
+			const right = sortMetadata[b.id];
+			const leftValue = left && (cardSort === 'tracks' ? left.tracks :
+				cardSort === 'faves' ? left.faves : left.durationSeconds);
+			const rightValue = right && (cardSort === 'tracks' ? right.tracks :
+				cardSort === 'faves' ? right.faves : right.durationSeconds);
+			if (leftValue == null && rightValue == null) return nameOrder(a, b);
+			if (leftValue == null) return 1;
+			if (rightValue == null) return -1;
+			const order = Number(rightValue) - Number(leftValue);
+			return (cardSort === 'shortest' ? -order : order) || nameOrder(a, b);
 		});
 	}
 	const albums = $derived([
@@ -137,16 +246,25 @@
 
 {#snippet grid(items: BrowseItem[], empty: string, rv: ReturnType<typeof reveal>, nudge = false)}
 	{#if items.length}
-		<div class="mb-4 flex justify-end">
-			<Button
-				variant="outline"
-				size="sm"
-				title="Sort cards by name"
-				aria-label={`Sort cards by name ${cardSort === 'asc' ? 'descending' : 'ascending'}`}
-				onclick={() => (cardSort = cardSort === 'asc' ? 'desc' : 'asc')}
-			>
-				Name {cardSort === 'asc' ? '↑' : '↓'}
-			</Button>
+		<div class="mb-4 flex items-center justify-end gap-3">
+			{#if metadataLoading}
+				<span class="text-xs text-muted-foreground">{t('common.loading')}</span>
+			{/if}
+			<label class="flex items-center gap-2 text-xs text-muted-foreground">
+				<span>Sort by</span>
+				<select
+					class="h-9 rounded-md border border-input bg-background px-3 text-sm text-foreground"
+					value={cardSort}
+					onchange={(event) => chooseCardSort(event.currentTarget.value, items)}
+				>
+					<option value="name_asc">Name (A–Z)</option>
+					<option value="name_desc">Name (Z–A)</option>
+					<option value="tracks">Most tracks</option>
+					<option value="longest">Longest duration</option>
+					<option value="shortest">Shortest duration</option>
+					<option value="faves">Most faved tracks</option>
+				</select>
+			</label>
 		</div>
 		<div class="card-grid content-in">
 			{#each sortCards(items).slice(0, rv.count(items.length)) as item (item.kind + item.id)}
