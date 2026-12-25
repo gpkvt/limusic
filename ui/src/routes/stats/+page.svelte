@@ -235,7 +235,7 @@
 			const result = source === 'lastfm'
 				? await api.historyImportLastfmAccount()
 				: await api.historyImportListenBrainzAccount();
-			toast.success(`Imported ${result.imported.toLocaleString()} plays from ${result.source}; ${result.duplicates.toLocaleString()} duplicates skipped.`);
+			toast.success(`Imported ${result.imported.toLocaleString()} plays from ${result.source}; ${result.duplicates.toLocaleString()} duplicates skipped. Last.fm durations: ${result.durationFound.toLocaleString()} enriched, ${result.durationLookupFailed.toLocaleString()} unavailable (${result.durationLookupAttempted.toLocaleString()} checked).`);
 			await load(range);
 			if (source === 'lastfm') await loadLastfmDiagnostics();
 		} catch (e) {
