@@ -384,3 +384,22 @@ pub async fn history_import_listenbrainz_account(state: tauri::State<'_, std::sy
     let root = state.db.get_setting("listenbrainz_url").unwrap_or_default();
     import_listenbrainz_account(&state.db, &username, token.as_deref(), &root).await
 }
+
+/// One month's imported Last.fm history and duration coverage.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastfmMonth {
+    pub month: String,
+    pub plays: i64,
+    pub timed_plays: i64,
+    pub secs: i64,
+}
+
+#[tauri::command]
+pub async fn history_import_lastfm_diagnostics(
+    state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>,
+) -> Result<Vec<LastfmMonth>, String> {
+    Ok(state.db.lastfm_history_months().into_iter().map(|(month, plays, timed_plays, secs)| {
+        LastfmMonth { month, plays, timed_plays, secs }
+    }).collect())
+}
