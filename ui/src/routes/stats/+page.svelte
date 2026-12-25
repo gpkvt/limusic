@@ -186,6 +186,42 @@
 			clearing = false;
 		}
 	}
+
+	let historyPreview = $state<api.HistoryImportPreview | null>(null);
+	let historyBytes = $state<Uint8Array | null>(null);
+	let historyName = $state('');
+	let historyBusy = $state(false);
+	async function chooseHistoryFile(event: Event) {
+		const file = (event.currentTarget as HTMLInputElement).files?.[0];
+		if (!file) return;
+		historyBusy = true;
+		historyPreview = null;
+		try {
+			historyBytes = new Uint8Array(await file.arrayBuffer());
+			historyName = file.name;
+			historyPreview = await api.historyImportPreview(historyBytes, file.name);
+		} catch (e) {
+			historyBytes = null;
+			toast.error(String(e));
+		} finally {
+			historyBusy = false;
+		}
+	}
+	async function importHistory() {
+		if (!historyBytes) return;
+		historyBusy = true;
+		try {
+			const result = await api.historyImport(historyBytes, historyName);
+			toast.success(`Imported ${result.imported.toLocaleString()} plays; ${result.duplicates.toLocaleString()} duplicates skipped.`);
+			historyPreview = null;
+			historyBytes = null;
+			await load(range);
+		} catch (e) {
+			toast.error(String(e));
+		} finally {
+			historyBusy = false;
+		}
+	}
 </script>
 
 {#snippet tile(icon: IconSvgElement, label: string, value: string, hint?: string)}
@@ -382,6 +418,35 @@
 			</div>
 		{/if}
 	</header>
+
+	<section class="mx-6 mt-6 rounded-2xl bg-foreground/[0.04] p-4">
+		<div class="flex flex-wrap items-center justify-between gap-3">
+			<div class="min-w-0">
+				<h2 class="font-semibold">Import listening history</h2>
+				<p class="mt-1 text-sm text-muted-foreground">Last.fm recent-tracks JSON, ListenBrainz listen JSON, or a Spotify data-export ZIP containing Streaming History. Imported plays update statistics; they do not create playable library tracks.</p>
+			</div>
+			<label class="inline-flex cursor-pointer items-center rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground">
+				Choose export
+				<input class="sr-only" type="file" accept=".zip,.json" disabled={historyBusy} onchange={chooseHistoryFile} />
+			</label>
+		</div>
+		{#if historyBusy}
+			<p class="mt-3 text-sm text-muted-foreground">Reading listening history…</p>
+		{:else if historyPreview}
+			<div class="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
+				<span class="font-medium capitalize">{historyPreview.source}</span>
+				<span>{historyPreview.plays.toLocaleString()} plays</span>
+				<span>{historyPreview.skipped.toLocaleString()} skipped</span>
+				{#if historyPreview.firstAt && historyPreview.lastAt}
+					<span>{new Date(historyPreview.firstAt * 1000).toLocaleDateString()} – {new Date(historyPreview.lastAt * 1000).toLocaleDateString()}</span>
+				{/if}
+			</div>
+			<div class="mt-3 flex flex-wrap gap-2">
+				<Button onclick={importHistory} disabled={historyBusy}>Import history</Button>
+				<Button variant="outline" onclick={() => { historyPreview = null; historyBytes = null; }}>Cancel</Button>
+			</div>
+		{/if}
+	</section>
 
 	{#if error && !stats}
 		<div class="px-6 pt-6"><ErrorState message={error} onRetry={() => load(range)} /></div>

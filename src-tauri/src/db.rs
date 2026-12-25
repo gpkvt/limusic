@@ -1050,6 +1050,15 @@ impl Db {
         )
     }
 
+    /// Number of plays stored for one origin. Used to report the number of newly imported rows.
+    pub fn listen_origin_count(&self, origin: &str) -> i64 {
+        self.0.lock().unwrap().query_row(
+            "SELECT COUNT(*) FROM listens WHERE origin = ?1",
+            [origin],
+            |r| r.get(0),
+        ).unwrap_or(0)
+    }
+
     /// Plays a linked device sent, as `(video_id, played_at, secs, song_json)`. A play it sent
     /// before keeps its longest time, and a song this device knows keeps its own metadata. False
     /// when nothing was saved, so the caller doesn't move its cursor past the batch.
@@ -1091,6 +1100,7 @@ impl Db {
             "SELECT s.song_json, COUNT(*) AS plays, MAX(l.played_at) AS last
              FROM listens l JOIN listen_songs s ON s.video_id = l.video_id
              WHERE l.played_at >= ?1 AND l.video_id NOT LIKE 'LOCAL:%'
+               AND l.origin NOT LIKE 'history-import:%'
              GROUP BY l.video_id
              ORDER BY plays DESC, last DESC
              LIMIT ?2",
@@ -2001,6 +2011,23 @@ mod tests {
 
     fn db() -> Db {
         Db::open(std::path::Path::new(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn imported_history_counts_for_stats_but_not_the_playable_on_repeat_queue() {
+        let d = db();
+        d.record_listen("yt-track", r#"{"video_id":"yt-track"}"#, 1_000, 120);
+        let imported = vec![(
+            "IMPORTED:spotify-track".to_owned(),
+            1_100,
+            180,
+            r#"{"video_id":"IMPORTED:spotify-track","title":"Imported","artists":"Artist"}"#.to_owned(),
+        )];
+        assert!(d.save_received_listens("history-import:spotify", &imported));
+        let top = d.top_plays(0, 20);
+        assert_eq!(top.len(), 1);
+        assert!(top[0].0.contains("yt-track"));
+        assert_eq!(d.listen_origin_count("history-import:spotify"), 1);
     }
 
     #[test]
