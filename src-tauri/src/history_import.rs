@@ -61,7 +61,7 @@ fn chrono_free_timestamp(s: &str) -> Option<i64> {
     let (h, min, sec) = (t.next()??, t.next()??, t.next()?.unwrap_or(Some(0))?);
     if !(1..=12).contains(&m) || !(1..=31).contains(&day) || h > 23 || min > 59 || sec > 60 { return None; }
     // Civil date to days since Unix epoch (Howard Hinnant).
-    let y = y - i64::from(m <= 2);
+    let y = y - if m <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
     let mp = m + if m > 2 { -3 } else { 9 };
@@ -84,7 +84,7 @@ fn parse_row(v: &Value, source: &str) -> Option<Play> {
             nested_text(v, &["/name", "/track"]),
             nested_text(v, &["/album/#text", "/album"]),
             timestamp(v.pointer("/date/uts").or_else(|| v.get("uts"))?)?,
-            v.get("duration").and_then(Value::as_i64).unwrap_or(0).max(0),
+            v.get("duration").and_then(|d| d.as_i64().or_else(|| d.as_str()?.parse().ok())).map(|n| if n > 10_000 { n / 1000 } else { n }).unwrap_or(0).max(0),
         ),
         _ => (
             nested_text(v, &["/track_metadata/artist_name", "/artist_name", "/artist"]),
@@ -140,7 +140,7 @@ fn parse_bytes(bytes: &[u8], name: &str) -> Result<(String, Vec<Play>, usize), S
         let mut names: Vec<String> = zip.file_names()
             .filter(|n| {
                 let b = n.rsplit('/').next().unwrap_or(n).to_ascii_lowercase();
-                b.starts_with("streaming_history_audio") || b.starts_with("streaming_history_video") || b.starts_with("endsong_")
+                b.starts_with("streaming_history_audio") || b.starts_with("streaming_history_video") || b.starts_with("streaminghistory_music") || b.starts_with("endsong_")
             }).map(str::to_owned).collect();
         names.sort();
         if names.is_empty() { return Err("no_streaming_history".into()); }
