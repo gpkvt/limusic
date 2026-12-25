@@ -306,3 +306,18 @@ pub async fn import_listenbrainz_account(db: &crate::db::Db, username: &str, tok
     }
     Ok(total)
 }
+
+
+#[tauri::command]
+pub async fn history_import_lastfm_account(state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>) -> Result<ResultSummary, String> {
+    let username = state.db.get_setting("lastfm_username").unwrap_or_default();
+    import_lastfm_account(&state.db, &username).await
+}
+
+#[tauri::command]
+pub async fn history_import_listenbrainz_account(state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>) -> Result<ResultSummary, String> {
+    let username = state.db.get_setting("listenbrainz_username").unwrap_or_default();
+    let token = state.db.get_setting("listenbrainz_token");
+    let root = state.db.get_setting("listenbrainz_url").unwrap_or_default();
+    import_listenbrainz_account(&state.db, &username, token.as_deref(), &root).await
+}
