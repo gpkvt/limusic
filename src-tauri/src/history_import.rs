@@ -6,7 +6,6 @@ use md5::{Digest, Md5};
 use serde::Serialize;
 use serde_json::Value;
 use std::io::Read;
-use std::collections::HashMap;
 use futures_util::stream::{self, StreamExt};
 
 #[derive(Debug, Clone)]
