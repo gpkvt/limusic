@@ -179,6 +179,8 @@ pub fn import(db: &crate::db::Db, bytes: &[u8], name: &str) -> Result<ResultSumm
         hash.update(p.artist.to_lowercase().as_bytes());
         hash.update([0]);
         hash.update(p.title.to_lowercase().as_bytes());
+        hash.update([0]);
+        hash.update(p.album.as_deref().unwrap_or("").to_lowercase().as_bytes());
         let id = format!("IMPORTED:{:x}", hash.finalize());
         let json = serde_json::json!({ "video_id": id, "title": p.title, "artists": p.artist, "album": p.album, "duration": if p.secs > 0 { Some(format!("{}:{:02}", p.secs / 60, p.secs % 60)) } else { None } }).to_string();
         (id, p.at, p.secs, json)
