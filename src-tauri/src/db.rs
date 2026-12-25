@@ -1059,6 +1059,20 @@ impl Db {
         ).unwrap_or(0)
     }
 
+    /// Monthly coverage of imported Last.fm history: total scrobbles, rows with duration,
+    /// and accumulated duration. Used to diagnose history imports with incomplete time data.
+    pub fn lastfm_history_months(&self) -> Vec<(String, i64, i64, i64)> {
+        all(
+            &self.0.lock().unwrap(),
+            "SELECT strftime('%Y-%m', played_at, 'unixepoch', 'localtime') AS month,
+                    COUNT(*), SUM(CASE WHEN secs > 0 THEN 1 ELSE 0 END), SUM(secs)
+             FROM listens WHERE origin = 'history-import:lastfm'
+             GROUP BY month ORDER BY month",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+    }
+
     /// Plays a linked device sent, as `(video_id, played_at, secs, song_json)`. A play it sent
     /// before keeps its longest time, and a song this device knows keeps its own metadata. False
     /// when nothing was saved, so the caller doesn't move its cursor past the batch.
