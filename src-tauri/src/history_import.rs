@@ -58,7 +58,7 @@ fn chrono_free_timestamp(s: &str) -> Option<i64> {
     let (y, m, day) = (d.next()??, d.next()??, d.next()??);
     let time = time.split('+').next()?.split('-').next()?;
     let mut t = time.split(':').map(|x| x.parse::<i64>().ok());
-    let (h, min, sec) = (t.next()??, t.next()??, t.next()?.unwrap_or(Some(0))?);
+    let (h, min, sec) = (t.next()??, t.next()??, t.next()?.unwrap_or(0));
     if !(1..=12).contains(&m) || !(1..=31).contains(&day) || h > 23 || min > 59 || sec > 60 { return None; }
     // Civil date to days since Unix epoch (Howard Hinnant).
     let y = y - if m <= 2 { 1 } else { 0 };
@@ -134,7 +134,7 @@ fn detect(v: &Value) -> Option<&'static str> {
 fn parse_bytes(bytes: &[u8], name: &str) -> Result<(String, Vec<Play>, usize), String> {
     let mut plays = Vec::new();
     let mut skipped = 0usize;
-    let mut source = String::new();
+    let source;
     if bytes.starts_with(b"PK\x03\x04") {
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| "unreadable")?;
         let mut names: Vec<String> = zip.file_names()
@@ -214,7 +214,7 @@ mod tests {
     }
     #[test]
     fn parses_lastfm_recent_tracks() {
-        let raw = br#"{"recenttracks":{"track":[{"name":"Song","artist":{"#text":"Artist"},"date":{"uts":"1700000000"}}]}}"#;
+        let raw = br##"{"recenttracks":{"track":[{"name":"Song","artist":{"#text":"Artist"},"date":{"uts":"1700000000"}}]}}"##;
         let (source, plays, _) = parse_bytes(raw, "lastfm.json").unwrap();
         assert_eq!(source, "lastfm");
         assert_eq!(plays.len(), 1);
@@ -261,7 +261,7 @@ pub async fn import_lastfm_account(db: &crate::db::Db, username: &str) -> Result
             .timeout(std::time::Duration::from_secs(30)).send().await.map_err(|e| e.to_string())?;
         if !response.status().is_success() { return Err(format!("Last.fm returned {}", response.status())); }
         let value: Value = response.json().await.map_err(|e| e.to_string())?;
-        if let Some(error) = value.get("error") { return Err(format!("Last.fm: {}", value.get("message").and_then(Value::as_str).unwrap_or("API error"))); }
+        if value.get("error").is_some() { return Err(format!("Last.fm: {}", value.get("message").and_then(Value::as_str).unwrap_or("API error"))); }
         let rows = value.pointer("/recenttracks/track").and_then(Value::as_array).cloned().unwrap_or_default();
         if rows.is_empty() { break; }
         let page_bytes = serde_json::to_vec(&serde_json::json!({"recenttracks":{"track":rows}})).map_err(|e|e.to_string())?;
