@@ -2014,6 +2014,23 @@ mod tests {
     }
 
     #[test]
+    fn imported_history_counts_for_stats_but_not_the_playable_on_repeat_queue() {
+        let d = db();
+        d.record_listen("yt-track", r#"{"video_id":"yt-track"}"#, 1_000, 120);
+        let imported = vec![(
+            "IMPORTED:spotify-track".to_owned(),
+            1_100,
+            180,
+            r#"{"video_id":"IMPORTED:spotify-track","title":"Imported","artists":"Artist"}"#.to_owned(),
+        )];
+        assert!(d.save_received_listens("history-import:spotify", &imported));
+        let top = d.top_plays(0, 20);
+        assert_eq!(top.len(), 1);
+        assert!(top[0].0.contains("yt-track"));
+        assert_eq!(d.listen_origin_count("history-import:spotify"), 1);
+    }
+
+    #[test]
     fn top_plays_ranks_by_count_then_recency_and_carries_the_latest_metadata() {
         let d = db();
         // "a" twice, "b" three times, "c" once but most recently, "old" outside the window.
