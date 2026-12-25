@@ -1029,6 +1029,13 @@ export const historyImport = (bytes: Uint8Array, name: string) =>
 	invoke<HistoryImportResult>('history_import', bytes, {
 		headers: { 'x-file-name': encodeURIComponent(name) }
 	});
+
+/** Import listening history using the Last.fm account already connected in Limusic. */
+export const historyImportLastfmAccount = () =>
+	invoke<HistoryImportResult>('history_import_lastfm_account');
+/** Import listening history using the ListenBrainz account already configured in Limusic. */
+export const historyImportListenBrainzAccount = () =>
+	invoke<HistoryImportResult>('history_import_listenbrainz_account');
 /**
  * `start`: the clicked track index, or `null` for "just play it" (random opener under shuffle).
  * `sourceId`: the page's playlist/album playlist id — makes autoplay continue with that
