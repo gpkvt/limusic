@@ -1692,6 +1692,7 @@ pub fn run() {
             history_import::history_import_preview,
             history_import::history_import,
             history_import::history_import_lastfm_account,
+            history_import::history_import_lastfm_diagnostics,
             history_import::history_import_listenbrainz_account,
             commands::recap_hour_songs,
             commands::recap_song_days,
