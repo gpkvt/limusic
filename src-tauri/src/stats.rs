@@ -334,10 +334,11 @@ mod tests {
                 (song("LOCAL:/m/d.mp3", local::UNKNOWN_ARTIST, &[]), 1, 999, 150),
                 ("not a song".into(), 9, 9, 150),
             ],
+            days: vec![("2026-12-01".into(), 1558)],
             ..Default::default()
         };
         let s = shape(raw, false, TOP_SONGS);
-        assert_eq!((s.plays, s.secs, s.songs), (9, 1549, 4), "the unreadable row is skipped");
+        assert_eq!((s.plays, s.secs, s.songs), (18, 1558, 4), "unreadable metadata still counts toward totals");
         assert_eq!(s.new_songs, 3, "first played at or after `since`");
         let x = &s.top_artists[0];
         assert_eq!((x.name.as_str(), x.id.as_deref()), ("X", Some("UCx")));
@@ -348,6 +349,31 @@ mod tests {
         assert_eq!(s.top_albums[0].secs, 500, "only the two linked songs: files have no album id");
         assert_eq!(s.prev_secs, Some(0));
         assert_eq!(shape(Listening::default(), true, TOP_SONGS).prev_secs, None);
+    }
+
+    #[test]
+    fn imported_lastfm_song_json_contributes_to_stats_and_timeline() {
+        // This is the SongItem-shaped metadata emitted by history_import::import.
+        let json = serde_json::json!({
+            "video_id": "IMPORTED:lastfm",
+            "title": "Imported track",
+            "artists": "Imported artist",
+            "album": "Imported album",
+            "duration": "3:30"
+        }).to_string();
+        let raw = Listening {
+            since: 1_700_000_000,
+            songs: vec![(json, 1, 210, 1_700_000_000)],
+            days: vec![("2026-12-01".into(), 210)],
+            hours: vec![(2, 19, 210)],
+            ..Default::default()
+        };
+        let stats = shape(raw, false, TOP_SONGS);
+        assert_eq!((stats.plays, stats.secs, stats.songs), (1, 210, 1));
+        assert_eq!(stats.days, [("2026-12-01".into(), 210)]);
+        assert_eq!(stats.hours[2 * 24 + 19], 210);
+        assert_eq!(stats.top_songs[0].song.title, "Imported track");
+        assert_eq!(stats.top_artists[0].name, "Imported artist");
     }
 
     /// Home's posters (#497) rank by plays and carry the stats page's counts, collabs included.
