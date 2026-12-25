@@ -293,21 +293,40 @@ pub async fn import_lastfm_account(db: &crate::db::Db, username: &str) -> Result
             let client = client.clone();
             let api_key = key.to_owned();
             async move {
-                let duration = client.get("https://ws.audioscrobbler.com/2.0/")
-                    .query(&[("method", "track.getInfo"), ("artist", artist.as_str()), ("track", title.as_str()), ("api_key", api_key.as_str()), ("format", "json")])
-                    .timeout(std::time::Duration::from_secs(15))
-                    .send().await.ok()
-                    .filter(|response| response.status().is_success());
-                let duration = match duration {
-                    Some(response) => response.json::<Value>().await.ok()
-                        .and_then(|value| value.pointer("/track/duration")
-                            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())))
-                        .filter(|ms| *ms > 0),
-                    None => None,
-                };
+                // Last.fm reports API errors in a JSON body with HTTP 200, including error 29
+                // (rate limit exceeded). Treating every such response as an ordinary missing
+                // duration silently left imported plays at zero seconds. Retry transient API
+                // errors and keep the request fan-out low enough to avoid triggering the limit.
+                let mut duration = None;
+                for attempt in 0..4 {
+                    let response = client.get("https://ws.audioscrobbler.com/2.0/")
+                        .query(&[("method", "track.getInfo"), ("artist", artist.as_str()), ("track", title.as_str()), ("api_key", api_key.as_str()), ("format", "json")])
+                        .timeout(std::time::Duration::from_secs(15))
+                        .send().await;
+                    let value = match response {
+                        Ok(response) if response.status().is_success() => response.json::<Value>().await.ok(),
+                        _ => None,
+                    };
+                    if let Some(value) = value {
+                        if value.get("error").is_some() {
+                            let code = value.get("error").and_then(Value::as_i64).unwrap_or(0);
+                            if matches!(code, 11 | 16 | 29) && attempt < 3 {
+                                tokio::time::sleep(std::time::Duration::from_millis(1500 * (attempt + 1))).await;
+                                continue;
+                            }
+                        } else {
+                            duration = value.pointer("/track/duration")
+                                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                                .filter(|ms| *ms > 0);
+                        }
+                    }
+                    break;
+                }
+                // Smooth out bursts even when Last.fm responds quickly.
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 (cache_id, duration)
             }
-        })).buffer_unordered(8).collect::<Vec<_>>().await;
+        })).buffer_unordered(2).collect::<Vec<_>>().await;
         for (cache_id, duration) in lookups {
             duration_cache.insert(cache_id, duration);
         }
