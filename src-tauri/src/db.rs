@@ -1100,6 +1100,7 @@ impl Db {
             "SELECT s.song_json, COUNT(*) AS plays, MAX(l.played_at) AS last
              FROM listens l JOIN listen_songs s ON s.video_id = l.video_id
              WHERE l.played_at >= ?1 AND l.video_id NOT LIKE 'LOCAL:%'
+               AND l.origin NOT LIKE 'history-import:%'
              GROUP BY l.video_id
              ORDER BY plays DESC, last DESC
              LIMIT ?2",
