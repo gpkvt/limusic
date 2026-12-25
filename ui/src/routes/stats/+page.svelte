@@ -423,7 +423,7 @@
 		<div class="flex flex-wrap items-center justify-between gap-3">
 			<div class="min-w-0">
 				<h2 class="font-semibold">Import listening history</h2>
-				<p class="mt-1 text-sm text-muted-foreground">Last.fm JSON, ListenBrainz JSON, or a Spotify data-export ZIP containing Streaming History.</p>
+				<p class="mt-1 text-sm text-muted-foreground">Last.fm recent-tracks JSON, ListenBrainz listen JSON, or a Spotify data-export ZIP containing Streaming History. Imported plays update statistics; they do not create playable library tracks.</p>
 			</div>
 			<label class="inline-flex cursor-pointer items-center rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground">
 				Choose export
