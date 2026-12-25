@@ -246,3 +246,78 @@ pub async fn history_import(
         .map(|v| v.into_owned()).unwrap_or_default();
     import(&state.db, bytes, &name)
 }
+
+
+/// Pull a user's complete recent-track history using the API key already configured for Limusic.
+pub async fn import_lastfm_account(db: &crate::db::Db, username: &str) -> Result<ResultSummary, String> {
+    let key = crate::lastfm::history_api_key().ok_or("Last.fm API credentials aren't configured in Limusic")?;
+    let username = username.trim();
+    if username.is_empty() { return Err("Last.fm account username is missing".into()); }
+    let mut total = ResultSummary { source: "lastfm".into(), imported: 0, duplicates: 0, skipped: 0 };
+    let client = crate::http::client();
+    for page in 1u32..=500 {
+        let response = client.get("https://ws.audioscrobbler.com/2.0/")
+            .query(&[("method", "user.getRecentTracks"), ("user", username), ("api_key", key), ("format", "json"), ("limit", "200"), ("page", &page.to_string())])
+            .timeout(std::time::Duration::from_secs(30)).send().await.map_err(|e| e.to_string())?;
+        if !response.status().is_success() { return Err(format!("Last.fm returned {}", response.status())); }
+        let value: Value = response.json().await.map_err(|e| e.to_string())?;
+        if let Some(error) = value.get("error") { return Err(format!("Last.fm: {}", value.get("message").and_then(Value::as_str).unwrap_or("API error"))); }
+        let rows = value.pointer("/recenttracks/track").and_then(Value::as_array).cloned().unwrap_or_default();
+        if rows.is_empty() { break; }
+        let page_bytes = serde_json::to_vec(&serde_json::json!({"recenttracks":{"track":rows}})).map_err(|e|e.to_string())?;
+        let result = import(db, &page_bytes, "lastfm-account.json")?;
+        total.imported += result.imported;
+        total.duplicates += result.duplicates;
+        total.skipped += result.skipped;
+        let attr = value.pointer("/recenttracks/@attr");
+        let page_num = attr.and_then(|a| a.get("page")).and_then(Value::as_str).and_then(|s|s.parse::<u32>().ok()).unwrap_or(page);
+        let pages = attr.and_then(|a| a.get("totalPages")).and_then(Value::as_str).and_then(|s|s.parse::<u32>().ok()).unwrap_or(page_num);
+        if page_num >= pages { break; }
+    }
+    Ok(total)
+}
+
+/// Pull ListenBrainz listen batches for the configured username, walking backward by max_ts.
+pub async fn import_listenbrainz_account(db: &crate::db::Db, username: &str, token: Option<&str>, root: &str) -> Result<ResultSummary, String> {
+    let username = username.trim();
+    if username.is_empty() { return Err("ListenBrainz account username is missing".into()); }
+    let root = if root.trim().is_empty() { "https://api.listenbrainz.org".to_owned() } else { root.trim().trim_end_matches('/').to_owned() };
+    let client = crate::http::client();
+    let mut max_ts: Option<i64> = None;
+    let mut total = ResultSummary { source: "listenbrainz".into(), imported: 0, duplicates: 0, skipped: 0 };
+    for _ in 0..5000 {
+        let mut req = client.get(format!("{}/1/user/{}/listens", root, urlencoding::encode(username)))
+            .query(&[("count", "1000")]).timeout(std::time::Duration::from_secs(30));
+        if let Some(ts) = max_ts { req = req.query(&[("max_ts", ts.to_string())]); }
+        if let Some(token) = token.filter(|t| !t.is_empty()) { req = req.header("Authorization", format!("Token {token}")); }
+        let response = req.send().await.map_err(|e| e.to_string())?;
+        if !response.status().is_success() { return Err(format!("ListenBrainz returned {}", response.status())); }
+        let value: Value = response.json().await.map_err(|e| e.to_string())?;
+        let rows = value.pointer("/payload/listens").and_then(Value::as_array).cloned().unwrap_or_default();
+        if rows.is_empty() { break; }
+        let oldest = rows.iter().filter_map(|r| r.get("listened_at").and_then(Value::as_i64)).min();
+        let page_bytes = serde_json::to_vec(&serde_json::json!({"payload":{"listens":rows}})).map_err(|e|e.to_string())?;
+        let result = import(db, &page_bytes, "listenbrainz-account.json")?;
+        total.imported += result.imported;
+        total.duplicates += result.duplicates;
+        total.skipped += result.skipped;
+        if oldest.is_none() || max_ts == oldest { break; }
+        max_ts = oldest.map(|t| t - 1);
+    }
+    Ok(total)
+}
+
+
+#[tauri::command]
+pub async fn history_import_lastfm_account(state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>) -> Result<ResultSummary, String> {
+    let username = state.db.get_setting("lastfm_username").unwrap_or_default();
+    import_lastfm_account(&state.db, &username).await
+}
+
+#[tauri::command]
+pub async fn history_import_listenbrainz_account(state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>) -> Result<ResultSummary, String> {
+    let username = state.db.get_setting("listenbrainz_username").unwrap_or_default();
+    let token = state.db.get_setting("listenbrainz_token");
+    let root = state.db.get_setting("listenbrainz_url").unwrap_or_default();
+    import_listenbrainz_account(&state.db, &username, token.as_deref(), &root).await
+}

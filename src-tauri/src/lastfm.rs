@@ -146,6 +146,11 @@ fn parse_keys(text: &str) -> (Option<String>, Option<String>) {
     (key, secret)
 }
 
+/// API key available to account-history reads (no session secret is sent to Last.fm).
+pub(crate) fn history_api_key() -> Option<&'static str> {
+    keys().map(|k| k.key.as_str()).filter(|k| !k.is_empty())
+}
+
 fn keys() -> Option<&'static Keys> {
     KEYS.get().filter(|k| k.source != KeysSource::None)
 }

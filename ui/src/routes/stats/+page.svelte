@@ -222,6 +222,21 @@
 			historyBusy = false;
 		}
 	}
+
+	async function importConnectedAccount(source: 'lastfm' | 'listenbrainz') {
+		historyBusy = true;
+		try {
+			const result = source === 'lastfm'
+				? await api.historyImportLastfmAccount()
+				: await api.historyImportListenBrainzAccount();
+			toast.success(`Imported ${result.imported.toLocaleString()} plays from ${result.source}; ${result.duplicates.toLocaleString()} duplicates skipped.`);
+			await load(range);
+		} catch (e) {
+			toast.error(String(e));
+		} finally {
+			historyBusy = false;
+		}
+	}
 </script>
 
 {#snippet tile(icon: IconSvgElement, label: string, value: string, hint?: string)}
@@ -424,6 +439,10 @@
 			<div class="min-w-0">
 				<h2 class="font-semibold">Import listening history</h2>
 				<p class="mt-1 text-sm text-muted-foreground">Last.fm recent-tracks JSON, ListenBrainz listen JSON, or a Spotify data-export ZIP containing Streaming History. Imported plays update statistics; they do not create playable library tracks.</p>
+			</div>
+			<div class="flex flex-wrap gap-2">
+				<Button variant="outline" disabled={historyBusy} onclick={() => importConnectedAccount('lastfm')}>Import from connected Last.fm</Button>
+				<Button variant="outline" disabled={historyBusy} onclick={() => importConnectedAccount('listenbrainz')}>Import from connected ListenBrainz</Button>
 			</div>
 			<label class="inline-flex cursor-pointer items-center rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground">
 				Choose export
