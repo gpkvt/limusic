@@ -184,11 +184,12 @@ pub fn import(db: &crate::db::Db, bytes: &[u8], name: &str) -> Result<ResultSumm
         (id, p.at, p.secs, json)
     }).collect();
     let attempted = rows.len();
+    let before = db.listen_origin_count(&origin);
     if !db.save_received_listens(&origin, &rows) { return Err("history_import_failed".into()); }
-    // The origin/video_id/timestamp unique key makes retries safe. Count actual inserts by comparing
-    // this batch with the database's before/after count for this source.
-    let duplicates = db.imported_listen_count(&origin).map(|n| attempted.saturating_sub(n.min(attempted))).unwrap_or(0);
-    Ok(ResultSummary { source, imported: attempted.saturating_sub(duplicates), duplicates, skipped })
+    // The origin/video_id/timestamp unique key makes retries safe.
+    let imported = (db.listen_origin_count(&origin) - before).max(0) as usize;
+    let duplicates = attempted.saturating_sub(imported);
+    Ok(ResultSummary { source, imported, duplicates, skipped })
 }
 
 #[cfg(test)]
@@ -216,4 +217,30 @@ mod tests {
         assert_eq!(source, "lastfm");
         assert_eq!(plays.len(), 1);
     }
+}
+
+
+/// Preview a history file sent as a raw IPC body. The filename is supplied in x-file-name.
+#[tauri::command]
+pub async fn history_import_preview(request: tauri::ipc::Request<'_>) -> Result<Preview, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("unreadable".into()) };
+    let name = request.headers().get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| urlencoding::decode(v).ok())
+        .map(|v| v.into_owned()).unwrap_or_default();
+    preview(bytes, &name)
+}
+
+/// Import a confirmed history file. Imported rows have their own origin and are never scrobbled.
+#[tauri::command]
+pub async fn history_import(
+    state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<ResultSummary, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("unreadable".into()) };
+    let name = request.headers().get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| urlencoding::decode(v).ok())
+        .map(|v| v.into_owned()).unwrap_or_default();
+    import(&state.db, bytes, &name)
 }
