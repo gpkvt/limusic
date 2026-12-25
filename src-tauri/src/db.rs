@@ -1050,6 +1050,15 @@ impl Db {
         )
     }
 
+    /// Number of plays stored for one origin. Used to report the number of newly imported rows.
+    pub fn listen_origin_count(&self, origin: &str) -> i64 {
+        self.0.lock().unwrap().query_row(
+            "SELECT COUNT(*) FROM listens WHERE origin = ?1",
+            [origin],
+            |r| r.get(0),
+        ).unwrap_or(0)
+    }
+
     /// Plays a linked device sent, as `(video_id, played_at, secs, song_json)`. A play it sent
     /// before keeps its longest time, and a song this device knows keeps its own metadata. False
     /// when nothing was saved, so the caller doesn't move its cursor past the batch.
