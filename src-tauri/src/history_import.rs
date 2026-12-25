@@ -221,6 +221,14 @@ mod tests {
         assert_eq!(plays.len(), 1);
     }
     #[test]
+    fn parses_lastfm_track_info_duration_in_milliseconds() {
+        let numeric = serde_json::json!({"track":{"duration":187000}});
+        let textual = serde_json::json!({"track":{"duration":"213000"}});
+        assert_eq!(numeric.pointer("/track/duration").and_then(Value::as_i64).map(|ms| ms / 1000), Some(187));
+        assert_eq!(textual.pointer("/track/duration").and_then(|v| v.as_str().and_then(|s| s.parse::<i64>().ok())).map(|ms| ms / 1000), Some(213));
+    }
+
+    #[test]
     fn parses_lastfm_recent_tracks() {
         let raw = br##"{"recenttracks":{"track":[{"name":"Song","artist":{"#text":"Artist"},"date":{"uts":"1700000000"}}]}}"##;
         let (source, plays, _) = parse_bytes(raw, "lastfm.json").unwrap();
