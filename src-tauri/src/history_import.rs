@@ -6,6 +6,8 @@ use md5::{Digest, Md5};
 use serde::Serialize;
 use serde_json::Value;
 use std::io::Read;
+use std::collections::HashMap;
+use futures_util::stream::{self, StreamExt};
 
 #[derive(Debug, Clone)]
 struct Play {
@@ -255,6 +257,11 @@ pub async fn import_lastfm_account(db: &crate::db::Db, username: &str) -> Result
     if username.is_empty() { return Err("Last.fm account username is missing".into()); }
     let mut total = ResultSummary { source: "lastfm".into(), imported: 0, duplicates: 0, skipped: 0 };
     let client = crate::http::client();
+    // Recent-track records contain scrobble timestamps but no play duration. Resolve each distinct
+    // artist/title pair once through track.getInfo, then reuse the result across all history pages.
+    // Lookups are deliberately best-effort: an unavailable track or a Last.fm rate-limit response
+    // must not prevent the listening history itself from being imported.
+    let mut duration_cache: HashMap<String, Option<i64>> = HashMap::new();
     for page in 1u32..=500 {
         let response = client.get("https://ws.audioscrobbler.com/2.0/")
             .query(&[("method", "user.getRecentTracks"), ("user", username), ("api_key", key), ("format", "json"), ("limit", "200"), ("page", &page.to_string())])
@@ -262,8 +269,64 @@ pub async fn import_lastfm_account(db: &crate::db::Db, username: &str) -> Result
         if !response.status().is_success() { return Err(format!("Last.fm returned {}", response.status())); }
         let value: Value = response.json().await.map_err(|e| e.to_string())?;
         if value.get("error").is_some() { return Err(format!("Last.fm: {}", value.get("message").and_then(Value::as_str).unwrap_or("API error"))); }
-        let rows = value.pointer("/recenttracks/track").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut rows = value.pointer("/recenttracks/track").and_then(Value::as_array).cloned().unwrap_or_default();
         if rows.is_empty() { break; }
+
+        let mut missing = Vec::new();
+        for row in &rows {
+            let has_duration = row.get("duration").and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())).unwrap_or(0) > 0;
+            if has_duration { continue; }
+            let artist = row.pointer("/artist/#text").and_then(text)
+                .or_else(|| row.pointer("/artist/name").and_then(text));
+            let title = row.get("name").and_then(text);
+            let (Some(artist), Some(title)) = (artist, title) else { continue; };
+            let cache_id = format!("{}\\0{}", artist.to_lowercase(), title.to_lowercase());
+            if !duration_cache.contains_key(&cache_id) {
+                duration_cache.insert(cache_id.clone(), None);
+                missing.push((cache_id, artist, title));
+            }
+        }
+
+        // Keep the lookup fan-out bounded; a large history can contain thousands of distinct
+        // tracks, and firing all requests at once would needlessly trigger Last.fm throttling.
+        let lookups = stream::iter(missing.into_iter().map(|(cache_id, artist, title)| {
+            let client = client.clone();
+            let api_key = key.to_owned();
+            async move {
+                let duration = client.get("https://ws.audioscrobbler.com/2.0/")
+                    .query(&[("method", "track.getInfo"), ("artist", artist.as_str()), ("track", title.as_str()), ("api_key", api_key.as_str()), ("format", "json")])
+                    .timeout(std::time::Duration::from_secs(15))
+                    .send().await.ok()
+                    .filter(|response| response.status().is_success());
+                let duration = match duration {
+                    Some(response) => response.json::<Value>().await.ok()
+                        .and_then(|value| value.pointer("/track/duration")
+                            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())))
+                        .filter(|ms| *ms > 0),
+                    None => None,
+                };
+                (cache_id, duration)
+            }
+        })).buffer_unordered(8).collect::<Vec<_>>().await;
+        for (cache_id, duration) in lookups {
+            duration_cache.insert(cache_id, duration);
+        }
+
+        for row in &mut rows {
+            let has_duration = row.get("duration").and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())).unwrap_or(0) > 0;
+            if has_duration { continue; }
+            let artist = row.pointer("/artist/#text").and_then(text)
+                .or_else(|| row.pointer("/artist/name").and_then(text));
+            let title = row.get("name").and_then(text);
+            let (Some(artist), Some(title)) = (artist, title) else { continue; };
+            let cache_id = format!("{}\\0{}", artist.to_lowercase(), title.to_lowercase());
+            if let Some(Some(duration_ms)) = duration_cache.get(&cache_id) {
+                if let Some(object) = row.as_object_mut() {
+                    object.insert("duration".into(), serde_json::json!(duration_ms));
+                }
+            }
+        }
+
         let page_bytes = serde_json::to_vec(&serde_json::json!({"recenttracks":{"track":rows}})).map_err(|e|e.to_string())?;
         let result = import(db, &page_bytes, "lastfm-account.json")?;
         total.imported += result.imported;
