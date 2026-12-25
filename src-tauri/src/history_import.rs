@@ -281,12 +281,12 @@ pub async fn import_lastfm_account(db: &crate::db::Db, username: &str) -> Result
 pub async fn import_listenbrainz_account(db: &crate::db::Db, username: &str, token: Option<&str>, root: &str) -> Result<ResultSummary, String> {
     let username = username.trim();
     if username.is_empty() { return Err("ListenBrainz account username is missing".into()); }
-    let root = if root.trim().is_empty() { "https://api.listenbrainz.org" } else { root.trim().trim_end_matches('/') };
+    let root = if root.trim().is_empty() { "https://api.listenbrainz.org".to_owned() } else { root.trim().trim_end_matches('/').to_owned() };
     let client = crate::http::client();
     let mut max_ts: Option<i64> = None;
     let mut total = ResultSummary { source: "listenbrainz".into(), imported: 0, duplicates: 0, skipped: 0 };
     for _ in 0..5000 {
-        let mut req = client.get(format!("{root}/1/user/{}/listens", urlencoding::encode(username)))
+        let mut req = client.get(format!("{}/1/user/{}/listens", root, urlencoding::encode(username)))
             .query(&[("count", "1000")]).timeout(std::time::Duration::from_secs(30));
         if let Some(ts) = max_ts { req = req.query(&[("max_ts", ts.to_string())]); }
         if let Some(token) = token.filter(|t| !t.is_empty()) { req = req.header("Authorization", format!("Token {token}")); }
