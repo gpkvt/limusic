@@ -190,7 +190,13 @@
 	let historyPreview = $state<api.HistoryImportPreview | null>(null);
 	let historyBytes = $state<Uint8Array | null>(null);
 	let historyName = $state('');
-	let historyBusy = $state(false);
+	let historyBusy = $state(false);	let lastfmDiagnostics = $state<api.LastfmHistoryMonth[] | null>(null);	let diagnosticsBusy = $state(false);
+	async function loadLastfmDiagnostics() {
+		diagnosticsBusy = true;
+		try { lastfmDiagnostics = await api.historyImportLastfmDiagnostics(); }
+		catch (e) { toast.error(String(e)); }
+		finally { diagnosticsBusy = false; }
+	}
 	async function chooseHistoryFile(event: Event) {
 		const file = (event.currentTarget as HTMLInputElement).files?.[0];
 		if (!file) return;
@@ -231,6 +237,7 @@
 				: await api.historyImportListenBrainzAccount();
 			toast.success(`Imported ${result.imported.toLocaleString()} plays from ${result.source}; ${result.duplicates.toLocaleString()} duplicates skipped.`);
 			await load(range);
+			if (source === 'lastfm') await loadLastfmDiagnostics();
 		} catch (e) {
 			toast.error(String(e));
 		} finally {
@@ -467,6 +474,27 @@
 		{/if}
 	</section>
 
+		<div class="mt-4 flex items-center gap-3">
+			<Button variant="outline" size="sm" disabled={diagnosticsBusy} onclick={loadLastfmDiagnostics}>
+				{diagnosticsBusy ? 'Loading monthly coverage…' : 'Show Last.fm duration coverage'}
+			</Button>
+			{#if lastfmDiagnostics}
+				<span class="text-xs text-muted-foreground">Rows with a duration and total recorded time, grouped by month.</span>
+			{/if}
+		</div>
+		{#if lastfmDiagnostics}
+			<div class="mt-3 overflow-x-auto">
+				<table class="w-full text-sm">
+					<thead><tr class="text-left text-muted-foreground"><th class="py-2">Month</th><th class="py-2 text-right">Scrobbles</th><th class="py-2 text-right">Timed</th><th class="py-2 text-right">Recorded listening</th></tr></thead>
+					<tbody>
+						{#each lastfmDiagnostics as month (month.month)}
+							<tr class="border-t border-foreground/10"><td class="py-2">{month.month}</td><td class="py-2 text-right tabular-nums">{month.plays.toLocaleString()}</td><td class="py-2 text-right tabular-nums">{month.timedPlays.toLocaleString()}</td><td class="py-2 text-right tabular-nums">{listened(month.secs, tag)}</td></tr>
+						{/each}
+					</tbody>
+				</table>
+				<p class="mt-2 text-xs text-muted-foreground">Re-importing from connected Last.fm is safe: existing imported listens are deduplicated and their duration can be updated when Last.fm provides track metadata.</p>
+			</div>
+		{/if}
 	{#if error && !stats}
 		<div class="px-6 pt-6"><ErrorState message={error} onRetry={() => load(range)} /></div>
 	{:else if stats && !stats.firstAt}
