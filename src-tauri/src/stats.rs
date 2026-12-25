@@ -100,9 +100,13 @@ pub fn shape(raw: Listening, all_time: bool, top_songs: usize) -> Stats {
         let song: SongItem = serde_json::from_str(&json).ok()?;
         recap_song(&song).then_some(FirstSong { song, at })
     });
+    // Listening time and play counts belong to the listen rows, not to whether their cached
+    // metadata still deserializes as today's SongItem. In particular, imported history and older
+    // cached rows must remain visible in the overview and activity charts even when a metadata
+    // field is unknown to this build. The day aggregates cover the same [since, now) window.
+    let secs = raw.days.iter().map(|(_, secs)| *secs).sum();
+    let plays = raw.songs.iter().map(|(_, plays, _, _)| *plays).sum();
     let mut parsed = parse(raw.songs);
-    let secs = parsed.iter().map(|(s, _)| s.secs).sum();
-    let plays = parsed.iter().map(|(s, _)| s.plays).sum();
     parsed.retain(|(s, _)| is_song(&s.song));
     let new_songs = parsed.iter().filter(|(_, first)| *first >= since).count() as i64;
     let mut songs: Vec<TopSong> = parsed.into_iter().map(|(s, _)| s).collect();
