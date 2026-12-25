@@ -338,7 +338,11 @@ mod tests {
             ..Default::default()
         };
         let s = shape(raw, false, TOP_SONGS);
-        assert_eq!((s.plays, s.secs, s.songs), (18, 1558, 4), "unreadable metadata still counts toward totals");
+        assert_eq!(
+            (s.plays, s.secs, s.songs),
+            (18, 1558, 4),
+            "unreadable metadata still counts toward totals"
+        );
         assert_eq!(s.new_songs, 3, "first played at or after `since`");
         let x = &s.top_artists[0];
         assert_eq!((x.name.as_str(), x.id.as_deref()), ("X", Some("UCx")));
@@ -360,7 +364,8 @@ mod tests {
             "artists": "Imported artist",
             "album": "Imported album",
             "duration": "3:30"
-        }).to_string();
+        })
+        .to_string();
         let raw = Listening {
             since: 1_700_000_000,
             songs: vec![(json, 1, 210, 1_700_000_000)],
