@@ -1018,6 +1018,9 @@ export interface HistoryImportResult {
 	imported: number;
 	duplicates: number;
 	skipped: number;
+	durationLookupAttempted: number;
+	durationFound: number;
+	durationLookupFailed: number;
 }
 /** Inspect an exported listening-history file without changing the database. */
 export const historyImportPreview = (bytes: Uint8Array, name: string) =>
