@@ -134,7 +134,7 @@ fn detect(v: &Value) -> Option<&'static str> {
 fn parse_bytes(bytes: &[u8], name: &str) -> Result<(String, Vec<Play>, usize), String> {
     let mut plays = Vec::new();
     let mut skipped = 0usize;
-    let source;
+    let source: String;
     if bytes.starts_with(b"PK\x03\x04") {
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| "unreadable")?;
         let mut names: Vec<String> = zip.file_names()
