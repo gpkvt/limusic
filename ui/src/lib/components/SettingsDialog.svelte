@@ -260,7 +260,54 @@
 	] as const;
 	const usageTotal = $derived(usage ? Object.values(usage).reduce((a, b) => a + b, 0) : 0);
 
-	let lastfmImportBusy = $state(false);
+	let historyBusy = $state(false);
+	let historyPreview = $state<api.HistoryImportPreview | null>(null);
+	let historyBytes = $state<Uint8Array | null>(null);
+	let historyName = $state('');
+	async function chooseHistoryFile(event: Event) {
+		const file = (event.currentTarget as HTMLInputElement).files?.[0];
+		if (!file) return;
+		historyBusy = true;
+		historyPreview = null;
+		try {
+			historyBytes = new Uint8Array(await file.arrayBuffer());
+			historyName = file.name;
+			historyPreview = await api.historyImportPreview(historyBytes, file.name);
+		} catch (e) {
+			historyBytes = null;
+			toast.error(String(e));
+		} finally {
+			historyBusy = false;
+		}
+	}
+	async function importHistory() {
+		if (!historyBytes) return;
+		historyBusy = true;
+		try {
+			const result = await api.historyImport(historyBytes, historyName);
+			toast.success(`Imported ${result.imported.toLocaleString()} plays; ${result.duplicates.toLocaleString()} duplicates skipped.`);
+			historyPreview = null;
+			historyBytes = null;
+		} catch (e) {
+			toast.error(String(e));
+		} finally {
+			historyBusy = false;
+		}
+	}
+	async function importConnectedHistory(source: 'lastfm' | 'listenbrainz') {
+		historyBusy = true;
+		try {
+			const result = source === 'lastfm'
+				? await api.historyImportLastfmAccount()
+				: await api.historyImportListenBrainzAccount();
+			toast.success(`Imported ${result.imported.toLocaleString()} plays from ${result.source}; ${result.duplicates.toLocaleString()} duplicates skipped.${source === 'lastfm' ? ` Last.fm durations: ${result.durationFound.toLocaleString()} enriched, ${result.durationLookupFailed.toLocaleString()} unavailable (${result.durationLookupAttempted.toLocaleString()} checked).` : ''}`);
+		} catch (e) {
+			toast.error(String(e));
+		} finally {
+			historyBusy = false;
+		}
+	}
+
 	async function importLastfmHistory() {
 		lastfmImportBusy = true;
 		try {
@@ -1332,17 +1379,20 @@
 						</section>
 						<section class={GROUP}>
 							<h3 class={LABEL}>Listening history</h3>
-							<div data-settings-card class={CARD}>
-								{@render row({
-									title: 'Import from connected Last.fm',
-									desc: 'Import your Last.fm scrobbles into listening statistics. Existing plays are deduplicated; missing track durations are enriched when available.',
-									control: () => (
-										<Button size="sm" disabled={lastfmImportBusy} onclick={importLastfmHistory}>
-											{lastfmImportBusy ? 'Importing…' : 'Import history'}
-										</Button>
-									),
-									tall: true
-								})}
+							<div class={CARD}>
+								<div class="flex flex-wrap gap-2 p-4">
+									<Button variant="outline" disabled={historyBusy} onclick={() => importConnectedHistory('lastfm')}>Import from connected Last.fm</Button>
+									<Button variant="outline" disabled={historyBusy} onclick={() => importConnectedHistory('listenbrainz')}>Import from connected ListenBrainz</Button>
+									<label class="inline-flex cursor-pointer items-center rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground">
+										Choose export
+										<input class="sr-only" type="file" accept=".zip,.json" disabled={historyBusy} onchange={chooseHistoryFile} />
+									</label>
+								</div>
+								{#if historyBusy}<p class="px-4 pb-3 text-sm text-muted-foreground">Importing listening history…</p>
+								{:else if historyPreview}
+									<div class="flex flex-wrap gap-4 px-4 pb-3 text-sm"><span>{historyPreview.source}</span><span>{historyPreview.plays.toLocaleString()} plays</span><span>{historyPreview.skipped.toLocaleString()} skipped</span></div>
+									<div class="flex gap-2 px-4 pb-4"><Button onclick={importHistory}>Import history</Button><Button variant="outline" onclick={() => { historyPreview = null; historyBytes = null; }}>Cancel</Button></div>
+								{/if}
 							</div>
 						</section>
 						<section class={GROUP}>
