@@ -260,6 +260,19 @@
 	] as const;
 	const usageTotal = $derived(usage ? Object.values(usage).reduce((a, b) => a + b, 0) : 0);
 
+	let lastfmImportBusy = $state(false);
+	async function importLastfmHistory() {
+		lastfmImportBusy = true;
+		try {
+			const result = await api.historyImportLastfmAccount();
+			toast.success(`Imported ${result.imported.toLocaleString()} plays from ${result.source}; ${result.duplicates.toLocaleString()} duplicates skipped. Last.fm durations: ${result.durationFound.toLocaleString()} enriched, ${result.durationLookupFailed.toLocaleString()} unavailable (${result.durationLookupAttempted.toLocaleString()} checked).`);
+		} catch (e) {
+			toast.error(String(e));
+		} finally {
+			lastfmImportBusy = false;
+		}
+	}
+
 	async function loadStorage() {
 		try {
 			usage = await api.storageUsage();
@@ -1314,6 +1327,21 @@
 									title: t('settings.general.proxy'),
 									desc: t('settings.general.proxy_hint'),
 									below: proxyForm
+								})}
+							</div>
+						</section>
+						<section class={GROUP}>
+							<h3 class={LABEL}>Listening history</h3>
+							<div data-settings-card class={CARD}>
+								{@render row({
+									title: 'Import from connected Last.fm',
+									desc: 'Import your Last.fm scrobbles into listening statistics. Existing plays are deduplicated; missing track durations are enriched when available.',
+									control: () => (
+										<Button size="sm" disabled={lastfmImportBusy} onclick={importLastfmHistory}>
+											{lastfmImportBusy ? 'Importing…' : 'Import history'}
+										</Button>
+									),
+									tall: true
 								})}
 							</div>
 						</section>
