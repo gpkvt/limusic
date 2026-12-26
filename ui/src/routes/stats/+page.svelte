@@ -187,63 +187,6 @@
 		}
 	}
 
-	let historyPreview = $state<api.HistoryImportPreview | null>(null);
-	let historyBytes = $state<Uint8Array | null>(null);
-	let historyName = $state('');
-	let historyBusy = $state(false);	let lastfmDiagnostics = $state<api.LastfmHistoryMonth[] | null>(null);	let diagnosticsBusy = $state(false);
-	async function loadLastfmDiagnostics() {
-		diagnosticsBusy = true;
-		try { lastfmDiagnostics = await api.historyImportLastfmDiagnostics(); }
-		catch (e) { toast.error(String(e)); }
-		finally { diagnosticsBusy = false; }
-	}
-	async function chooseHistoryFile(event: Event) {
-		const file = (event.currentTarget as HTMLInputElement).files?.[0];
-		if (!file) return;
-		historyBusy = true;
-		historyPreview = null;
-		try {
-			historyBytes = new Uint8Array(await file.arrayBuffer());
-			historyName = file.name;
-			historyPreview = await api.historyImportPreview(historyBytes, file.name);
-		} catch (e) {
-			historyBytes = null;
-			toast.error(String(e));
-		} finally {
-			historyBusy = false;
-		}
-	}
-	async function importHistory() {
-		if (!historyBytes) return;
-		historyBusy = true;
-		try {
-			const result = await api.historyImport(historyBytes, historyName);
-			toast.success(`Imported ${result.imported.toLocaleString()} plays; ${result.duplicates.toLocaleString()} duplicates skipped.`);
-			historyPreview = null;
-			historyBytes = null;
-			await load(range);
-		} catch (e) {
-			toast.error(String(e));
-		} finally {
-			historyBusy = false;
-		}
-	}
-
-	async function importConnectedAccount(source: 'lastfm' | 'listenbrainz') {
-		historyBusy = true;
-		try {
-			const result = source === 'lastfm'
-				? await api.historyImportLastfmAccount()
-				: await api.historyImportListenBrainzAccount();
-			toast.success(`Imported ${result.imported.toLocaleString()} plays from ${result.source}; ${result.duplicates.toLocaleString()} duplicates skipped.${source === 'lastfm' ? ` Last.fm durations: ${result.durationFound.toLocaleString()} enriched, ${result.durationLookupFailed.toLocaleString()} unavailable (${result.durationLookupAttempted.toLocaleString()} checked).` : ''}`);
-			await load(range);
-			if (source === 'lastfm') await loadLastfmDiagnostics();
-		} catch (e) {
-			toast.error(String(e));
-		} finally {
-			historyBusy = false;
-		}
-	}
 </script>
 
 {#snippet tile(icon: IconSvgElement, label: string, value: string, hint?: string)}
@@ -441,60 +384,6 @@
 		{/if}
 	</header>
 
-	<section class="mx-6 mt-6 rounded-2xl bg-foreground/[0.04] p-4">
-		<div class="flex flex-wrap items-center justify-between gap-3">
-			<div class="min-w-0">
-				<h2 class="font-semibold">Import listening history</h2>
-				<p class="mt-1 text-sm text-muted-foreground">Last.fm recent-tracks JSON, ListenBrainz listen JSON, or a Spotify data-export ZIP containing Streaming History. Imported plays update statistics; they do not create playable library tracks.</p>
-			</div>
-			<div class="flex flex-wrap gap-2">
-				<Button variant="outline" disabled={historyBusy} onclick={() => importConnectedAccount('lastfm')}>Import from connected Last.fm</Button>
-				<Button variant="outline" disabled={historyBusy} onclick={() => importConnectedAccount('listenbrainz')}>Import from connected ListenBrainz</Button>
-			</div>
-			<label class="inline-flex cursor-pointer items-center rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground">
-				Choose export
-				<input class="sr-only" type="file" accept=".zip,.json" disabled={historyBusy} onchange={chooseHistoryFile} />
-			</label>
-		</div>
-		{#if historyBusy}
-			<p class="mt-3 text-sm text-muted-foreground">Reading listening history…</p>
-		{:else if historyPreview}
-			<div class="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
-				<span class="font-medium capitalize">{historyPreview.source}</span>
-				<span>{historyPreview.plays.toLocaleString()} plays</span>
-				<span>{historyPreview.skipped.toLocaleString()} skipped</span>
-				{#if historyPreview.firstAt && historyPreview.lastAt}
-					<span>{new Date(historyPreview.firstAt * 1000).toLocaleDateString()} – {new Date(historyPreview.lastAt * 1000).toLocaleDateString()}</span>
-				{/if}
-			</div>
-			<div class="mt-3 flex flex-wrap gap-2">
-				<Button onclick={importHistory} disabled={historyBusy}>Import history</Button>
-				<Button variant="outline" onclick={() => { historyPreview = null; historyBytes = null; }}>Cancel</Button>
-			</div>
-		{/if}
-	</section>
-
-		<div class="mt-4 flex items-center gap-3">
-			<Button variant="outline" size="sm" disabled={diagnosticsBusy} onclick={loadLastfmDiagnostics}>
-				{diagnosticsBusy ? 'Loading monthly coverage…' : 'Show Last.fm duration coverage'}
-			</Button>
-			{#if lastfmDiagnostics}
-				<span class="text-xs text-muted-foreground">Rows with a duration and total recorded time, grouped by month.</span>
-			{/if}
-		</div>
-		{#if lastfmDiagnostics}
-			<div class="mt-3 overflow-x-auto">
-				<table class="w-full text-sm">
-					<thead><tr class="text-left text-muted-foreground"><th class="py-2">Month</th><th class="py-2 text-right">Scrobbles</th><th class="py-2 text-right">Timed</th><th class="py-2 text-right">Recorded listening</th></tr></thead>
-					<tbody>
-						{#each lastfmDiagnostics as month (month.month)}
-							<tr class="border-t border-foreground/10"><td class="py-2">{month.month}</td><td class="py-2 text-right tabular-nums">{month.plays.toLocaleString()}</td><td class="py-2 text-right tabular-nums">{month.timedPlays.toLocaleString()}</td><td class="py-2 text-right tabular-nums">{listened(month.secs, tag)}</td></tr>
-						{/each}
-					</tbody>
-				</table>
-				<p class="mt-2 text-xs text-muted-foreground">Re-importing from connected Last.fm is safe: existing imported listens are deduplicated and their duration can be updated when Last.fm provides track metadata.</p>
-			</div>
-		{/if}
 	{#if error && !stats}
 		<div class="px-6 pt-6"><ErrorState message={error} onRetry={() => load(range)} /></div>
 	{:else if stats && !stats.firstAt}
