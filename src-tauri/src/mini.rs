@@ -212,6 +212,25 @@ pub(crate) fn on_a_display(
         .is_ok_and(|monitors| monitors.iter().any(|m| contains(*m.position(), *m.size(), mid)))
 }
 
+/// Fit a window larger than its display into the display's work area, centered there.
+/// Smaller windows are left alone, even if a border slightly overlaps a taskbar.
+pub(crate) fn fit_into(
+    outer: PhysicalSize<u32>,
+    display: PhysicalSize<u32>,
+    area_pos: PhysicalPosition<i32>,
+    area: PhysicalSize<u32>,
+) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>)> {
+    if outer.width <= display.width && outer.height <= display.height {
+        return None;
+    }
+    let size = PhysicalSize::new(outer.width.min(area.width), outer.height.min(area.height));
+    let at = PhysicalPosition::new(
+        area_pos.x + (area.width - size.width) as i32 / 2,
+        area_pos.y + (area.height - size.height) as i32 / 2,
+    );
+    Some((at, size))
+}
+
 fn middle(p: PhysicalPosition<i32>, size: PhysicalSize<u32>) -> PhysicalPosition<i32> {
     PhysicalPosition::new(p.x + size.width as i32 / 2, p.y + size.height as i32 / 2)
 }
@@ -250,7 +269,7 @@ fn contains(
 
 #[cfg(test)]
 mod tests {
-    use super::{anchored, contains, middle, parse_pos};
+    use super::{anchored, contains, fit_into, middle, parse_pos};
     use tauri::{PhysicalPosition, PhysicalSize};
 
     #[test]
@@ -316,4 +335,31 @@ mod tests {
             assert_eq!(grow(shrink(p, origin, fhd), origin, fhd), p);
         }
     }
+
+    #[test]
+    fn a_window_bigger_than_its_display_shrinks_onto_it() {
+        let at = |x, y| PhysicalPosition::new(x, y);
+        let display = PhysicalSize::new(1920u32, 1080);
+        let (area_at, area) = (at(0, 0), PhysicalSize::new(1920u32, 1032));
+        let fit = |outer| fit_into(outer, display, area_at, area);
+
+        assert_eq!(
+            fit(PhysicalSize::new(3360, 2560)),
+            Some((at(0, 0), PhysicalSize::new(1920, 1032)))
+        );
+        assert_eq!(
+            fit(PhysicalSize::new(1200, 1400)),
+            Some((at(360, 0), PhysicalSize::new(1200, 1032)))
+        );
+        assert_eq!(fit(PhysicalSize::new(1200, 800)), None);
+        assert_eq!(fit(PhysicalSize::new(1920, 1046)), None);
+
+        let portrait = PhysicalSize::new(1440u32, 2560);
+        let (p_at, p_area) = (at(-1440, -740), PhysicalSize::new(1440u32, 2512));
+        assert_eq!(
+            fit_into(PhysicalSize::new(3360, 2560), portrait, p_at, p_area),
+            Some((at(-1440, -740), PhysicalSize::new(1440, 2512)))
+        );
+    }
+
 }
