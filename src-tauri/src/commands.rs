@@ -3623,6 +3623,62 @@ pub async fn limusic_my_rejection(
     Ok(crate::limusic::my_rejection(state.inner(), &video_id).await)
 }
 
+/// A lyric editor draft per song, shared with the native app as <data dir>/lyric-drafts/<video id>.json.
+fn lyric_draft_path(app: &tauri::AppHandle, video_id: &str) -> Result<std::path::PathBuf, String> {
+    if !crate::limusic::plausible_id(video_id) {
+        return Err("not a video id".into());
+    }
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join("lyric-drafts").join(format!("{video_id}.json")))
+}
+
+#[tauri::command]
+pub fn lyric_draft_read(app: tauri::AppHandle, video_id: String) -> Option<String> {
+    std::fs::read_to_string(lyric_draft_path(&app, &video_id).ok()?).ok()
+}
+
+/// None deletes it. A temporary file and rename keep the previous draft intact on write failure.
+#[tauri::command]
+pub fn lyric_draft_write(
+    app: tauri::AppHandle,
+    video_id: String,
+    json: Option<String>,
+) -> Result<(), String> {
+    let path = lyric_draft_path(&app, &video_id)?;
+    let Some(json) = json else {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    };
+    let write = || {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &path)
+    };
+    write().map_err(|e: std::io::Error| e.to_string())
+}
+
+/// Every stored draft as (video id, JSON), unparsed; the UI validates each one.
+#[tauri::command]
+pub fn lyric_drafts(app: tauri::AppHandle) -> Vec<(String, String)> {
+    let Ok(dir) = app.path().app_data_dir() else { return Vec::new() };
+    std::fs::read_dir(dir.join("lyric-drafts"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let id = name.strip_suffix(".json")?;
+            let json = std::fs::read_to_string(e.path()).ok()?;
+            crate::limusic::plausible_id(id).then(|| (id.to_owned(), json))
+        })
+        .collect()
+}
+
 /// Reviewers' notes on my lyrics, newest first.
 #[tauri::command]
 pub async fn limusic_notes(state: St<'_>) -> Result<Vec<crate::limusic::Note>, String> {
