@@ -1050,66 +1050,6 @@ impl Db {
         )
     }
 
-    /// Number of plays stored for one origin. Used to report the number of newly imported rows.
-    pub fn listen_origin_count(&self, origin: &str) -> i64 {
-        self.0.lock().unwrap().query_row(
-            "SELECT COUNT(*) FROM listens WHERE origin = ?1",
-            [origin],
-            |r| r.get(0),
-        ).unwrap_or(0)
-    }
-
-    /// Monthly coverage of imported Last.fm history: total scrobbles, rows with duration,
-    /// and accumulated duration. Used to diagnose history imports with incomplete time data.
-    pub fn lastfm_history_months(&self) -> Vec<(String, i64, i64, i64)> {
-        all(
-            &self.0.lock().unwrap(),
-            "SELECT strftime('%Y-%m', played_at, 'unixepoch', 'localtime') AS month,
-                    COUNT(*), SUM(CASE WHEN secs > 0 THEN 1 ELSE 0 END), SUM(secs)
-             FROM listens WHERE origin = 'history-import:lastfm'
-             GROUP BY month ORDER BY month",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-    }
-
-    /// Distinct Last.fm-imported tracks whose listen rows still have no duration.
-    pub fn lastfm_history_tracks_missing_duration(&self) -> Vec<(String, String)> {
-        all(
-            &self.0.lock().unwrap(),
-            "SELECT DISTINCT s.video_id, s.song_json
-             FROM listens l JOIN listen_songs s ON s.video_id = l.video_id
-             WHERE l.origin = 'history-import:lastfm' AND l.secs <= 0
-             ORDER BY s.video_id",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-    }
-
-    /// Apply duration enrichment to the song metadata and every matching imported listen.
-    pub fn update_lastfm_history_durations(&self, rows: &[(String, i64, String)]) -> bool {
-        let mut conn = self.0.lock().unwrap();
-        let Ok(tx) = conn.transaction() else { return false };
-        let saved = rows.iter().try_for_each(|(video_id, secs, song_json)| {
-            tx.execute(
-                "UPDATE listen_songs SET song_json = ?2 WHERE video_id = ?1",
-                rusqlite::params![video_id, song_json],
-            )?;
-            tx.execute(
-                "UPDATE listens SET secs = max(secs, ?2)
-                 WHERE origin = 'history-import:lastfm' AND video_id = ?1",
-                rusqlite::params![video_id, secs],
-            ).map(drop)
-        });
-        match saved.and_then(|()| tx.commit()) {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!(error = %e, "updating Last.fm history durations failed");
-                false
-            }
-        }
-    }
-
     /// Plays a linked device sent, as `(video_id, played_at, secs, song_json)`. A play it sent
     /// before keeps its longest time, and a song this device knows keeps its own metadata. False
     /// when nothing was saved, so the caller doesn't move its cursor past the batch.
@@ -1151,7 +1091,6 @@ impl Db {
             "SELECT s.song_json, COUNT(*) AS plays, MAX(l.played_at) AS last
              FROM listens l JOIN listen_songs s ON s.video_id = l.video_id
              WHERE l.played_at >= ?1 AND l.video_id NOT LIKE 'LOCAL:%'
-               AND l.origin NOT LIKE 'history-import:%'
              GROUP BY l.video_id
              ORDER BY plays DESC, last DESC
              LIMIT ?2",
