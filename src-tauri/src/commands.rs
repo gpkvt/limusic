@@ -839,7 +839,7 @@ fn tally_data_dir(dir: &std::path::Path) -> StorageUsage {
             // Also a quarantined `limusic.corrupt-<stamp>.sqlite`.
             n if n.starts_with("limusic.") && n.contains("sqlite") => &mut u.library,
             n if n.starts_with("limusic.") => &mut u.other,
-            "cipher_cache" | "covers" | "app-icon.png" => &mut u.other,
+            "cipher_cache" | "covers" | "app-icon.png" | "lyric-drafts" => &mut u.other,
             _ => &mut u.web,
         };
         *slot += disk_size(&entry.path());
