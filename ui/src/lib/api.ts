@@ -1006,39 +1006,6 @@ export const topArtists = (limit: number) => invoke<TopArtist[]>('top_artists', 
 /** Forget every counted play. On Repeat empties with it. */
 export const clearListeningHistory = () => invoke<void>('clear_listening_history');
 
-export interface HistoryImportPreview {
-	source: 'lastfm' | 'listenbrainz' | 'spotify';
-	plays: number;
-	skipped: number;
-	firstAt: number | null;
-	lastAt: number | null;
-}
-export interface HistoryImportResult {
-	source: string;
-	imported: number;
-	duplicates: number;
-	skipped: number;
-	durationLookupAttempted: number;
-	durationFound: number;
-	durationLookupFailed: number;
-}
-/** Inspect an exported listening-history file without changing the database. */
-export const historyImportPreview = (bytes: Uint8Array, name: string) =>
-	invoke<HistoryImportPreview>('history_import_preview', bytes, {
-		headers: { 'x-file-name': encodeURIComponent(name) }
-	});
-/** Add historical plays to local stats. Re-imports are deduplicated per source. */
-export const historyImport = (bytes: Uint8Array, name: string) =>
-	invoke<HistoryImportResult>('history_import', bytes, {
-		headers: { 'x-file-name': encodeURIComponent(name) }
-	});
-
-/** Import listening history using the Last.fm account already connected in Limusic. */
-export const historyImportLastfmAccount = () =>
-	invoke<HistoryImportResult>('history_import_lastfm_account');
-/** Import listening history using the ListenBrainz account already configured in Limusic. */
-export const historyImportListenBrainzAccount = () =>
-	invoke<HistoryImportResult>('history_import_listenbrainz_account');
 /**
  * `start`: the clicked track index, or `null` for "just play it" (random opener under shuffle).
  * `sourceId`: the page's playlist/album playlist id — makes autoplay continue with that
@@ -2129,7 +2096,7 @@ export const setAutoBackup = (schedule: AutomaticBackupSchedule) =>
 export const syncAutoBackupWebPrefs = (web: Record<string, string>, restored: boolean) =>
 	invoke<void>('sync_auto_backup_web_prefs', { web, restored });
 
-export interface LastfmHistoryMonth {
+
 	month: string;
 	plays: number;
 	timedPlays: number;
