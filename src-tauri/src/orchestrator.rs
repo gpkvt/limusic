@@ -387,9 +387,9 @@ impl Orchestrator {
                     continue;
                 }
                 let client_sts = if client.use_signature_timestamp { sts } else { None };
-                let (key, answered, refused) =
+                let (key, answered, refused, client_reached) =
                     self.player(key, client, video_id, playlist_id, client_sts, client_pot).await;
-                reached |= answered.is_ok() || refused.is_some();
+                reached |= client_reached;
                 login_wanted |= refused.as_deref() == Some("LOGIN_REQUIRED");
                 match answered {
                     Ok(r) if r.playability_status.is_ok() => (key.to_owned(), r),
@@ -780,7 +780,7 @@ impl Orchestrator {
             Some(vd) if client.use_web_po_tokens => self.potoken.get_session_po_token(&vd).await,
             _ => None,
         };
-        let (key, answered, _) =
+        let (key, answered, _, _) =
             self.player(key, client, video_id, None, sts, pot.as_deref()).await;
         playback_ping(&answered.ok()?, key)
     }
@@ -842,7 +842,7 @@ impl Orchestrator {
     /// #292), so it could only ever hand the view a stream that dies mid-clip.
     async fn direct_video(&self, key: &str, video_id: &str, max_height: i32) -> Option<String> {
         let client = self.clients.get(key)?;
-        let (key, answered, _) = self.player(key, client, video_id, None, None, None).await;
+        let (key, answered, _, _) = self.player(key, client, video_id, None, None, None).await;
         let resp = match answered {
             Ok(r) => r,
             Err(e) => {
@@ -877,19 +877,30 @@ impl Orchestrator {
         playlist_id: Option<&str>,
         sts: Option<i32>,
         pot: Option<&str>,
-    ) -> (&'k str, Result<PlayerResponse, innertube::Error>, Option<String>) {
+    ) -> (&'k str, Result<PlayerResponse, innertube::Error>, Option<String>, bool) {
         let answered = self.it.player(client, video_id, playlist_id, sts, pot).await;
+        let refused_by_original = innertube::player_refused(&answered);
+        let original_reached = answered.is_ok() || refused_by_original;
         let stand_in = innertube::stand_in(key)
-            .filter(|_| innertube::player_refused(&answered))
+            .filter(|_| refused_by_original)
             .and_then(|k| Some((k, self.clients.get(k)?)));
-        let Some((to, stand_in)) = stand_in else { return (key, answered, None) };
-        let refused = answered.as_ref().ok().map(|r| {
+        let Some((to, stand_in)) = stand_in else {
+            return (key, answered, None, answered.is_ok());
+        };
+        let original_status = answered.as_ref().ok().map(|r| {
             crate::import::note_playability(r.playability_status.reason.as_deref());
             r.playability_status.status.clone()
         });
-        let why = answered.as_ref().err().map(ToString::to_string).or_else(|| refused.clone());
+        let why = answered.as_ref().err().map(ToString::to_string).or_else(|| original_status.clone());
         tracing::info!(video_id, client = key, why, to, "refused, asking its stand-in");
-        (to, self.it.player(stand_in, video_id, playlist_id, sts, pot).await, refused)
+        let stand_in_answer = self.it.player(stand_in, video_id, playlist_id, sts, pot).await;
+        // A successful stand-in makes the original refusal irrelevant to sign-in messaging. If
+        // it also refuses, retain the original LOGIN_REQUIRED verdict for the final diagnosis.
+        let refused = match &stand_in_answer {
+            Ok(r) if r.playability_status.is_ok() => None,
+            _ => original_status,
+        };
+        (to, stand_in_answer, refused, original_reached)
     }
 
     /// `n`-transform, then `&pot=` for a PoToken client (context/05, 06). A step that fails leaves
