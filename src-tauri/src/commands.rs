@@ -3635,10 +3635,7 @@ fn lyric_draft_path(app: &tauri::AppHandle, video_id: &str) -> Result<std::path:
 /// `None` only when there is no draft: a file that cannot be read is an error, so migration
 /// from localStorage never writes over it.
 #[tauri::command]
-pub fn lyric_draft_read(
-    app: tauri::AppHandle,
-    video_id: String,
-) -> Result<Option<String>, String> {
+pub fn lyric_draft_read(app: tauri::AppHandle, video_id: String) -> Result<Option<String>, String> {
     match std::fs::read_to_string(lyric_draft_path(&app, &video_id)?) {
         Ok(json) => Ok(Some(json)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
