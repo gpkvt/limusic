@@ -449,7 +449,7 @@
 	transition:fade={{ duration: 220 }}
 	onintroend={() => (settled = pageCover.theater = true)}
 	onoutrostart={leave}
-	class="fixed inset-0 z-40 flex flex-col overflow-hidden text-foreground inert:bg-background {video.hole
+	class="fixed inset-0 z-40 flex flex-col overflow-hidden text-foreground select-none inert:bg-background {video.hole
 		? ''
 		: cinema
 			? 'bg-black'
