@@ -1907,7 +1907,6 @@ fn edit_rejection(v: &serde_json::Value) -> Option<Error> {
     })
 }
 
-
 /// Did `/player` refuse outright, so that the client's [`stand_in`](crate::stand_in) should be
 /// asked? A 4xx (VISIONOS 0.1's `400 Precondition check failed` since 2026-12-11, #960) or an
 /// answer that is not OK. A network failure says nothing about the client, and a 429 would only
@@ -2926,5 +2925,4 @@ mod tests {
         let down = reqwest::get(format!("http://{closed}/")).await.unwrap_err();
         assert!(!player_refused(&Err(Error::Http(down))), "a network failure");
     }
-
 }
