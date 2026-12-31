@@ -2271,11 +2271,11 @@ mod tests {
             rows(&c),
             vec![
                 ("".into(), "a".into(), 100, 30),
+                ("history-import:lastfm".into(), "a".into(), 400, 90),
+                ("history-import:spotify".into(), "a".into(), 400, 120),
                 ("z".into(), "a".into(), 100, 40),
                 ("x".into(), "b".into(), 200, 50),
                 ("y".into(), "b".into(), 300, 50),
-                ("history-import:lastfm".into(), "a".into(), 400, 90),
-                ("history-import:spotify".into(), "a".into(), 400, 120),
             ]
         );
     }
