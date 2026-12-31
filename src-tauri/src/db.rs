@@ -1053,15 +1053,6 @@ impl Db {
         )
     }
 
-    /// Number of plays stored for one origin, used by linked-device sync and tests.
-    pub fn listen_origin_count(&self, origin: &str) -> i64 {
-        self.0
-            .lock()
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM listens WHERE origin = ?1", [origin], |r| r.get(0))
-            .unwrap_or(0)
-    }
-
     /// Plays a linked device sent, as `(video_id, played_at, secs, song_json)`. A play already
     /// received, from this device id or an older one (`listen_received_once`), keeps its longest
     /// time, and a song this device knows keeps its own metadata. False when nothing was saved, so
@@ -2084,7 +2075,17 @@ mod tests {
         assert_eq!(top.len(), 2);
         assert!(top.iter().any(|(song, _)| song.contains("yt-track")));
         assert!(top.iter().any(|(song, _)| song.contains("linked-track")));
-        assert_eq!(d.listen_origin_count("linked-device:test"), 1);
+        let received: i64 = d
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM listens WHERE origin = ?1",
+                ["linked-device:test"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(received, 1);
     }
 
     #[test]
