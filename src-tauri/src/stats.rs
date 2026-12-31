@@ -433,6 +433,8 @@ mod tests {
                 (item("mv", "Band", true, "4:31"), 2, 500, 0),
                 (item("closer", "Prog", false, "21:40"), 1, 1_300, 0),
             ],
+            // Overall listening time is sourced from the day aggregates.
+            days: vec![("2026-12-01".into(), 34_800)],
             ..Default::default()
         };
         let s = shape(raw, false, TOP_SONGS);
