@@ -2290,6 +2290,8 @@ mod tests {
         let play = |id: &str, at, secs| (id.to_string(), at, secs, "{}".to_string());
         d.save_received_listens("phone", &[play("old", 100, 20), play("old", 300, 5)]);
         d.save_received_listens("tablet", &[play("new", 100, 50)]);
+        d.save_received_listens("history-import:lastfm", &[play("old", 500, 70)]);
+        d.save_received_listens("history-import:spotify", &[play("new", 500, 90)]);
         d.move_listens(&[("old".into(), "new".into(), "{}".into())]);
         let conn = d.0.lock().unwrap();
         let rows: Vec<(String, String, i64, i64)> = all(
@@ -2304,6 +2306,8 @@ mod tests {
                 ("".into(), "new".into(), 100, 30),
                 ("tablet".into(), "new".into(), 100, 50),
                 ("phone".into(), "new".into(), 300, 5),
+                ("history-import:lastfm".into(), "new".into(), 500, 70),
+                ("history-import:spotify".into(), "new".into(), 500, 90),
             ]
         );
     }
