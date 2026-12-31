@@ -2096,11 +2096,3 @@ export const setAutoBackup = (schedule: AutomaticBackupSchedule) =>
 export const syncAutoBackupWebPrefs = (web: Record<string, string>, restored: boolean) =>
 	invoke<void>('sync_auto_backup_web_prefs', { web, restored });
 
-
-	month: string;
-	plays: number;
-	timedPlays: number;
-	secs: number;
-}
-export const historyImportLastfmDiagnostics = () =>
-	invoke<LastfmHistoryMonth[]>('history_import_lastfm_diagnostics');
