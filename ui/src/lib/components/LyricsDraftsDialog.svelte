@@ -144,7 +144,7 @@
 		}
 	}
 
-	function deleteConfirmed() {
+	async function deleteConfirmed() {
 		const target = confirmDelete;
 		if (!target) return;
 		try {
