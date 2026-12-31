@@ -898,7 +898,8 @@ impl Orchestrator {
         // it also refuses, retain the original LOGIN_REQUIRED verdict for the final diagnosis.
         let refused = match &stand_in_answer {
             Ok(r) if r.playability_status.is_ok() => None,
-            _ => original_status,
+            Ok(r) => Some(r.playability_status.status.clone()),
+            Err(_) => original_status,
         };
         (to, stand_in_answer, refused, original_reached)
     }
