@@ -308,18 +308,6 @@
 		}
 	}
 
-	async function importLastfmHistory() {
-		lastfmImportBusy = true;
-		try {
-			const result = await api.historyImportLastfmAccount();
-			toast.success(`Imported ${result.imported.toLocaleString()} plays from ${result.source}; ${result.duplicates.toLocaleString()} duplicates skipped. Last.fm durations: ${result.durationFound.toLocaleString()} enriched, ${result.durationLookupFailed.toLocaleString()} unavailable (${result.durationLookupAttempted.toLocaleString()} checked).`);
-		} catch (e) {
-			toast.error(String(e));
-		} finally {
-			lastfmImportBusy = false;
-		}
-	}
-
 	async function loadStorage() {
 		try {
 			usage = await api.storageUsage();
