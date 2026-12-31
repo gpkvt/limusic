@@ -134,3 +134,17 @@ export function dragScroll(el: HTMLElement, mime: string = ITEM_MIME) {
 export function blockForeignDrag(e: DragEvent): void {
 	if (!e.dataTransfer?.types.some((t) => t.startsWith('application/x-limusic'))) e.preventDefault();
 }
+
+
+/**
+ * Cancel drags that do not originate from one of our draggable elements. WebKitGTK can turn a
+ * Ctrl+A text selection into a drag, which has crashed the app; the selection itself is not useful
+ * as a drag payload here.
+ */
+export function blockStrayDrag(e: DragEvent): void {
+	const target = e.target as Node;
+	const element = target instanceof Element ? target : target.parentElement;
+	const selection = getSelection();
+	const inSelection = !!selection && !selection.isCollapsed && selection.containsNode(target, true);
+	if (!element?.closest('[draggable="true"]') || inSelection) e.preventDefault();
+}
