@@ -17,9 +17,10 @@ pub mod transport;
 
 pub use blocklist::BlockList;
 pub use clients::{
-    Clients, YouTubeClient, LYRICS_TIMED_CLIENT, MAIN_CLIENT, METADATA_CLIENT,
+    stand_in, Clients, YouTubeClient, LYRICS_TIMED_CLIENT, MAIN_CLIENT, METADATA_CLIENT,
     STREAM_FALLBACK_ORDER, UPLOAD_FALLBACK_ORDER,
 };
+pub use endpoints::player_refused;
 pub use comments_session::{ActionError, CommentsSession, Provenance};
 pub use models::browse::{
     AlbumPage, ArtistCarousel, ArtistPage, BrowseItem, HistoryGroup, HomePage, LiveVideo, Mood,
