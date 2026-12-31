@@ -1050,6 +1050,15 @@ impl Db {
         )
     }
 
+    /// Number of plays stored for one origin, used by linked-device sync and tests.
+    pub fn listen_origin_count(&self, origin: &str) -> i64 {
+        self.0.lock().unwrap().query_row(
+            "SELECT COUNT(*) FROM listens WHERE origin = ?1",
+            [origin],
+            |r| r.get(0),
+        ).unwrap_or(0)
+    }
+
     /// Plays a linked device sent, as `(video_id, played_at, secs, song_json)`. A play it sent
     /// before keeps its longest time, and a song this device knows keeps its own metadata. False
     /// when nothing was saved, so the caller doesn't move its cursor past the batch.
@@ -2013,11 +2022,11 @@ mod tests {
             180,
             r#"{"video_id":"IMPORTED:spotify-track","title":"Imported","artists":"Artist"}"#.to_owned(),
         )];
-        assert!(d.save_received_listens("history-import:spotify", &imported));
+        assert!(d.save_received_listens("linked-device:test", &imported));
         let top = d.top_plays(0, 20);
         assert_eq!(top.len(), 1);
         assert!(top[0].0.contains("yt-track"));
-        assert_eq!(d.listen_origin_count("history-import:spotify"), 1);
+        assert_eq!(d.listen_origin_count("linked-device:test"), 1);
     }
 
     #[test]
