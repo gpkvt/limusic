@@ -491,20 +491,47 @@ fn release_on_destroy(webview: &tauri::Webview) {
 /// places the window there, so the bug cannot happen.
 fn keep_on_screen(w: &tauri::WebviewWindow) {
     let (Ok(p), Ok(size)) = (w.outer_position(), w.outer_size()) else { return };
-    if mini::on_a_display(w, p, size) {
+    if !mini::on_a_display(w, p, size) {
+        tracing::info!(x = p.x, y = p.y, "main window restored off-screen, centering it");
+        // A maximized window has to come back to its normal size to move: maximizing again then
+        // fills the display it was centered on.
+        let maximized = w.is_maximized().unwrap_or(false);
+        if maximized {
+            let _ = w.unmaximize();
+        }
+        let _ = w.center();
+        if maximized {
+            let _ = w.maximize();
+        }
+    }
+    fit_on_display(w);
+}
+
+/// Shrink a restored main window that is bigger than its display, without changing ordinary
+/// window sizes or maximized windows.
+fn fit_on_display(w: &tauri::WebviewWindow) {
+    if w.is_maximized().unwrap_or(false) {
         return;
     }
-    tracing::info!(x = p.x, y = p.y, "main window restored off-screen, centering it");
-    // A maximized window has to come back to its normal size to move: maximizing again then fills
-    // the display it was centered on.
-    let maximized = w.is_maximized().unwrap_or(false);
-    if maximized {
-        let _ = w.unmaximize();
-    }
-    let _ = w.center();
-    if maximized {
-        let _ = w.maximize();
-    }
+    let (Ok(outer), Ok(inner), Ok(Some(m))) = (w.outer_size(), w.inner_size(), w.current_monitor())
+    else {
+        return;
+    };
+    let area = m.work_area();
+    let Some((at, fit)) = mini::fit_into(outer, *m.size(), area.position, area.size) else {
+        return;
+    };
+    tracing::info!(
+        width = outer.width,
+        height = outer.height,
+        "main window restored bigger than its display, shrinking it"
+    );
+    // set_size takes the inner size; the outer one can carry a frame or shadow on top.
+    let _ = w.set_size(tauri::PhysicalSize::new(
+        fit.width.saturating_sub(outer.width.saturating_sub(inner.width)),
+        fit.height.saturating_sub(outer.height.saturating_sub(inner.height)),
+    ));
+    let _ = w.set_position(at);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
