@@ -1089,7 +1089,7 @@ impl Db {
         }
     }
 
-    /// The most-played songs since `since`    /// The most-played songs since `since`, as `(song_json, play_count)` ranked by plays and then
+    /// The most-played songs since `since`, as `(song_json, play_count)` ranked by plays and then
     /// by recency. Local files are left out: this is On Repeat, a YouTube Music playlist, and a row
     /// pointing at a path on this disk doesn't belong in it.
     pub fn top_plays(&self, since: i64, limit: usize) -> Vec<(String, i64)> {
@@ -1257,7 +1257,7 @@ impl Db {
         }
     }
 
-    /// Per song played in `[since, now)`    /// Per song played in `[since, now)`: what [`Listening::songs`] holds, without the rest of the
+    /// Per song played in `[since, now)`: what [`Listening::songs`] holds, without the rest of the
     /// stats page. Home's Familiar Artists (#497).
     pub fn listened_songs(&self, since: i64, now: i64) -> Vec<(String, i64, i64, i64)> {
         songs(&self.0.lock().unwrap(), since, now)
