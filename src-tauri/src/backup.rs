@@ -99,7 +99,7 @@ const CREDENTIAL_KEYS: [&str; 10] = [
     "account_selection_pending",
 ];
 
-/// A preference that stays on this machine/// A preference that stays on this machine: `proxy` is the address this install reaches the network
+/// A preference that stays on this machine: `proxy` is the address this install reaches the network
 /// through, free text that can hold `user:pass@` (see where `lib.rs` reads it), so the section the
 /// dialog presents as the safe one never has a password in it. `autostart` mirrors the OS login
 /// entry, which only `set_setting` writes: restoring the row alone would leave the two disagreeing.
