@@ -22,7 +22,6 @@ pub fn run_autonomous_worker(root: std::path::PathBuf, id: String) -> anyhow::Re
 }
 mod discord;
 mod hotkeys;
-mod history_import;
 mod http;
 mod import;
 #[cfg(target_os = "linux")]
@@ -1689,11 +1688,6 @@ pub fn run() {
             commands::sync_playlist_index,
             commands::play_counts,
             commands::listening_stats,
-            history_import::history_import_preview,
-            history_import::history_import,
-            history_import::history_import_lastfm_account,
-            history_import::history_import_lastfm_diagnostics,
-            history_import::history_import_listenbrainz_account,
             commands::recap_hour_songs,
             commands::recap_song_days,
             commands::save_recap_card,
