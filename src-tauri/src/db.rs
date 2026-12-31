@@ -1225,7 +1225,11 @@ impl Db {
         // Two rows are one play when they start in the same second and are both ours or both
         // received (`listens_play`, `listens_received`): fold those into the `to` row first.
         let same = "o.played_at = listens.played_at
-            AND (o.origin = listens.origin OR (o.origin != '' AND listens.origin != ''))";
+            AND (o.origin = listens.origin OR (
+                o.origin != '' AND listens.origin != ''
+                AND o.origin NOT LIKE 'history-import:%'
+                AND listens.origin NOT LIKE 'history-import:%'
+            ))";
         let moved =
             moves.iter().filter(|(from, to, _)| from != to).try_for_each(|(from, to, json)| {
                 tx.execute(
@@ -1937,13 +1941,15 @@ fn listen_received_once(conn: &mut Connection) -> rusqlite::Result<()> {
     }
     let tx = conn.transaction()?;
     tx.execute_batch(
-        "DELETE FROM listens WHERE origin != '' AND id NOT IN (
+        "DELETE FROM listens WHERE origin != '' AND origin NOT LIKE 'history-import:%' AND id NOT IN (
              SELECT id FROM (
                  SELECT id, row_number() OVER (
                      PARTITION BY video_id, played_at ORDER BY secs DESC, id DESC) AS n
-                 FROM listens WHERE origin != '')
+                 FROM listens
+                 WHERE origin != '' AND origin NOT LIKE 'history-import:%')
              WHERE n = 1);
-         CREATE UNIQUE INDEX listens_received ON listens(video_id, played_at) WHERE origin != '';",
+         CREATE UNIQUE INDEX listens_received ON listens(video_id, played_at)
+             WHERE origin != '' AND origin NOT LIKE 'history-import:%';",
     )?;
     tx.commit()
 }
@@ -2254,7 +2260,9 @@ mod tests {
         c.execute_batch(
             "INSERT INTO listens(origin, video_id, played_at, secs) VALUES
                  ('', 'a', 100, 30), ('x', 'a', 100, 20), ('y', 'a', 100, 40), ('z', 'a', 100, 40),
-                 ('x', 'b', 200, 50), ('y', 'b', 300, 50);",
+                 ('x', 'b', 200, 50), ('y', 'b', 300, 50),
+                 ('history-import:lastfm', 'a', 400, 90),
+                 ('history-import:spotify', 'a', 400, 120);",
         )
         .unwrap();
         listen_received_once(&mut c).unwrap();
@@ -2266,6 +2274,8 @@ mod tests {
                 ("z".into(), "a".into(), 100, 40),
                 ("x".into(), "b".into(), 200, 50),
                 ("y".into(), "b".into(), 300, 50),
+                ("history-import:lastfm".into(), "a".into(), 400, 90),
+                ("history-import:spotify".into(), "a".into(), 400, 120),
             ]
         );
     }
