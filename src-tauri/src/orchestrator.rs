@@ -885,7 +885,7 @@ impl Orchestrator {
             .filter(|_| refused_by_original)
             .and_then(|k| Some((k, self.clients.get(k)?)));
         let Some((to, stand_in)) = stand_in else {
-            return (key, answered, None, answered.is_ok());
+            return (key, answered, None, original_reached);
         };
         let original_status = answered.as_ref().ok().map(|r| {
             crate::import::note_playability(r.playability_status.reason.as_deref());
