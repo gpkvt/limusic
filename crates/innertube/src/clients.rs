@@ -119,7 +119,6 @@ pub fn stand_in(key: &str) -> Option<&'static str> {
     (key == "VISIONOS").then_some("VISIONOS_1_02")
 }
 
-
 /// The fallback order for one of the user's own uploads (issue #71). YouTube only streams a
 /// privately-owned track to an authenticated client, so every anonymous client in
 /// [`STREAM_FALLBACK_ORDER`] (and rustypipe behind it) is a guaranteed miss: each one costs a
