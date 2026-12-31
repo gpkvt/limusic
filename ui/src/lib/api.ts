@@ -1677,7 +1677,10 @@ async function moveOldDrafts() {
 	};
 	let keys: string[] = [];
 	try {
-		keys = Object.keys(localStorage).filter((k) => k.startsWith(OLD_DRAFT_PREFIX));
+		for (let i = 0; i < localStorage.length; i++) {
+			const key = localStorage.key(i);
+			if (key?.startsWith(OLD_DRAFT_PREFIX)) keys.push(key);
+		}
 	} catch {
 		return;
 	}
