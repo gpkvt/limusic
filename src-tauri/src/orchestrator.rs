@@ -891,7 +891,8 @@ impl Orchestrator {
             crate::import::note_playability(r.playability_status.reason.as_deref());
             r.playability_status.status.clone()
         });
-        let why = answered.as_ref().err().map(ToString::to_string).or_else(|| original_status.clone());
+        let why =
+            answered.as_ref().err().map(ToString::to_string).or_else(|| original_status.clone());
         tracing::info!(video_id, client = key, why, to, "refused, asking its stand-in");
         let stand_in_answer = self.it.player(stand_in, video_id, playlist_id, sts, pot).await;
         // A successful stand-in makes the original refusal irrelevant to sign-in messaging. If
