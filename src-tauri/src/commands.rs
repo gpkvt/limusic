@@ -3632,9 +3632,18 @@ fn lyric_draft_path(app: &tauri::AppHandle, video_id: &str) -> Result<std::path:
     Ok(dir.join("lyric-drafts").join(format!("{video_id}.json")))
 }
 
+/// `None` only when there is no draft: a file that cannot be read is an error, so migration
+/// from localStorage never writes over it.
 #[tauri::command]
-pub fn lyric_draft_read(app: tauri::AppHandle, video_id: String) -> Option<String> {
-    std::fs::read_to_string(lyric_draft_path(&app, &video_id).ok()?).ok()
+pub fn lyric_draft_read(
+    app: tauri::AppHandle,
+    video_id: String,
+) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(lyric_draft_path(&app, &video_id)?) {
+        Ok(json) => Ok(Some(json)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// None deletes it. A temporary file and rename keep the previous draft intact on write failure.
