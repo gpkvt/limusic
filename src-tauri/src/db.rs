@@ -2020,8 +2020,7 @@ mod tests {
             "linked-track".to_owned(),
             1_100,
             180,
-            r#"{"video_id":"linked-track","title":"Linked track","artists":"Artist"}"#
-                .to_owned(),
+            r#"{"video_id":"linked-track","title":"Linked track","artists":"Artist"}"#.to_owned(),
         )];
         assert!(d.save_received_listens("linked-device:test", &imported));
         let top = d.top_plays(0, 20);
