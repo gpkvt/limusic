@@ -2075,16 +2075,15 @@ mod tests {
         assert_eq!(top.len(), 2);
         assert!(top.iter().any(|(song, _)| song.contains("yt-track")));
         assert!(top.iter().any(|(song, _)| song.contains("linked-track")));
-        let received: i64 = d
-            .0
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM listens WHERE origin = ?1",
-                ["linked-device:test"],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let received: i64 =
+            d.0.lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM listens WHERE origin = ?1",
+                    ["linked-device:test"],
+                    |r| r.get(0),
+                )
+                .unwrap();
         assert_eq!(received, 1);
     }
 
