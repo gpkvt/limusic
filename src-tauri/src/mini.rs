@@ -361,5 +361,4 @@ mod tests {
             Some((at(-1440, -740), PhysicalSize::new(1440, 2512)))
         );
     }
-
 }
