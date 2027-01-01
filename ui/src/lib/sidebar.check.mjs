@@ -21,17 +21,8 @@ function ok(cond, what) {
 }
 
 const rows = source.match(/const playlists = \$derived\(([\s\S]*?)\n\t\);/)?.[1] ?? '';
-ok(
-	/\.filter\(\s*\(?(\w+)\)?\s*=>\s*sidebarVisible\(\1,\s*reachable\)\s*\)/.test(rows),
-	'the sidebar no longer hides `local:` playlists while online'
-);
+ok(/\.filter\(sidebarVisible\)/.test(rows), 'the sidebar no longer hides `local:` playlists');
 ok(/\{#each playlists as /.test(source), 'the sidebar no longer draws the filtered list');
 ok(!/\{#each [^}]*library\.items/.test(source), 'the sidebar draws unfiltered library rows');
-// `reachable` decides when they come back. It has to start unknown (hidden) and follow the probe.
-ok(
-	/let reachable = \$state<boolean \| null>\(null\)/.test(source),
-	'`local:` playlists would flash in the sidebar before the first network probe'
-);
-ok(/invoke<boolean>\('network_reachable'\)/.test(source), 'the sidebar no longer probes the network');
 
 console.log('ok');
