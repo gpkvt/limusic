@@ -1,7 +1,5 @@
 <script lang="ts">
 	import { page } from '$app/state';
-	import { onMount } from 'svelte';
-	import { invoke } from '@tauri-apps/api/core';
 	import { goto } from '$app/navigation';
 	import { scale } from 'svelte/transition';
 	import { flip } from 'svelte/animate';
@@ -58,56 +56,13 @@
 	const isActive = (href: string) =>
 		href === '/' ? page.url.pathname === '/' : page.url.pathname.startsWith(href);
 
-	// Use the same real reachability probe as reconnect.ts, not just the adapter state.
-	// Only the sidebar owns this timer; it stops when the sidebar is unmounted.
-	let reachable = $state<boolean | null>(null);
-	onMount(() => {
-		let disposed = false;
-		let probing = false;
-		let revision = 0;
-		async function check() {
-			if (probing || disposed) return;
-			probing = true;
-			const request = revision;
-			try {
-				const up = await invoke<boolean>('network_reachable');
-				if (!disposed && request === revision) reachable = up;
-			} catch {
-				// An IPC failure is not proof of an Internet outage.
-			} finally {
-				probing = false;
-				if (!disposed && request !== revision) void check();
-			}
-		}
-		function offline() {
-			revision++;
-			reachable = false;
-		}
-		function online() {
-			revision++;
-			void check();
-		}
-		window.addEventListener('offline', offline);
-		window.addEventListener('online', online);
-		window.addEventListener('focus', check);
-		if (!navigator.onLine) reachable = false;
-		void check();
-		const timer = setInterval(check, 30_000);
-		return () => {
-			disposed = true;
-			clearInterval(timer);
-			window.removeEventListener('offline', offline);
-			window.removeEventListener('online', online);
-			window.removeEventListener('focus', check);
-		};
-	});
-
 	// Pinned first (in pin order), then everything else by last played. Derived here rather than in
 	// the shared `library` store so the Library page keeps YouTube's own ordering. Playlists saved
 	// on this machine sit in the same list: signed out they are the only ones there.
+	// `local:` titles are left out (`sidebarVisible`); the Library page still has them.
 	const playlists = $derived(
 		orderLibrary(mergeSaved(personal, library.items, 'playlist'), personal)
-			.filter((item) => sidebarVisible(item, reachable))
+			.filter(sidebarVisible)
 	);
 	// The playlist the queue is playing from (#646), like Spotify's library: its title in the accent
 	// colour, and a speaker while it plays. Not once autoplay has moved on to a radio past its end.
