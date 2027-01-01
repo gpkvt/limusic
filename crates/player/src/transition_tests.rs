@@ -485,8 +485,12 @@ fn manual_crossfade_survives_a_second_skip() {
     // Skip again while the first fade is still running. That fade must end, and a *new* one must
     // start from whatever is being heard by then.
     p.load_fading(c.to_str().unwrap(), &HashMap::new(), None, None, false).unwrap();
-    wait_for("first fade settled", 3.0, || !p.is_crossfading());
-    wait_for("second fade", 6.0, || p.is_crossfading());
+    // `load_fading` settles the first fade before it returns, so the new one can already be running
+    // here. Tell them apart by the track fading in, not by catching the gap between the two.
+    wait_for("second fade", 9.0, || {
+        p.is_crossfading()
+            && p.mpv().get_property::<String>("path").is_ok_and(|path| path.ends_with("c.wav"))
+    });
     let mut samples = 0;
     while p.is_crossfading() {
         let out = p.decks.mpv(0).unwrap();
