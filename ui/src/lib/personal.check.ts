@@ -31,6 +31,8 @@ import {
 	MAX_SEARCHES,
 	orderLibrary,
 	sidebarVisible,
+	filterTitles,
+	parseSidebarSort,
 	placePick,
 	recentItems,
 	removePick,
@@ -467,14 +469,45 @@ const qs = (x: { searches: { q: string }[] }) => x.searches.map((s) => s.q).join
 
 console.log('ok');
 
-// Offline-only sidebar names must not change ordinary local playlists or other library rows.
+// `local:` names stay out of the sidebar; ordinary local playlists and other rows are untouched.
 {
 	const named = { ...item('LOCALPLAYLIST:1'), title: 'local: Favorites' };
 	const ordinary = { ...item('LOCALPLAYLIST:2'), title: 'Favorites' };
-	ok(!sidebarVisible(named, true), 'local: title hidden online');
-	ok(!sidebarVisible(named, null), 'local: title hidden while reachability is unknown');
-	ok(sidebarVisible(named, false), 'local: title visible offline');
-	ok(!sidebarVisible({ ...named, title: 'LOCAL: Favorites' }, true), 'prefix ignores case');
-	ok(sidebarVisible(ordinary, true), 'ordinary local playlist remains visible');
-	ok(sidebarVisible({ ...named, title: 'My local: Favorites' }, true), 'only a leading prefix matches');
+	ok(!sidebarVisible(named), 'local: title hidden');
+	ok(!sidebarVisible({ ...named, title: 'LOCAL: Favorites' }), 'prefix ignores case');
+	ok(sidebarVisible(ordinary), 'ordinary local playlist remains visible');
+	ok(sidebarVisible({ ...named, title: 'My local: Favorites' }), 'only a leading prefix matches');
+}
+
+// The sidebar's search box.
+{
+	const list = ['Road Trip', 'Rock Classics', 'Trip Hop', 'Ночь'].map((title, i) => ({
+		...item(`PL${i}`),
+		title,
+		subtitle: 'Classics • 3 songs'
+	}));
+	const found = (q: string) => filterTitles(list, q).map((i) => i.title).join();
+	ok(filterTitles(list, '  ') === list, 'an empty search keeps the whole list');
+	ok(found('TRIP') === 'Road Trip,Trip Hop', 'case is ignored and the order is kept');
+	ok(found('trip ro') === 'Road Trip', 'every word has to match, in any order');
+	ok(found('ночь') === 'Ночь', 'other scripts match too');
+	ok(found('classics') === 'Rock Classics', 'only titles are searched, not subtitles');
+	ok(found('nope') === '', 'no match is an empty list');
+}
+
+// The sidebar's sort by creation date.
+{
+	const p = empty();
+	const list = ['old', 'new', 'undatedA', 'undatedB', 'mid', 'pin'].map((id) => item(id));
+	p.pins = ['pin'];
+	p.recent.undatedB = { ...item('undatedB'), at: 9 };
+	p.recent.old = { ...item('old'), at: 10 };
+	const dates = { old: 1, mid: 2, new: 3, pin: 2 };
+	const order = (sort?: Parameters<typeof orderLibrary>[2]) =>
+		orderLibrary(list, p, sort, dates).map((i) => i.id).join();
+	ok(order('created_desc') === 'pin,new,mid,old,undatedB,undatedA', 'newest first, pins on top');
+	ok(order('created_asc') === 'pin,old,mid,new,undatedB,undatedA', 'undated stays last reversed');
+	ok(order() === 'pin,old,undatedB,new,undatedA,mid', 'last played is still the default');
+	ok(parseSidebarSort('created_asc') === 'created_asc', 'a stored sort is read back');
+	ok(parseSidebarSort(null) === 'played' && parseSidebarSort('x') === 'played', 'else the default');
 }

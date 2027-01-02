@@ -2035,10 +2035,10 @@ pub(crate) fn editable_playlist<'a>(
 /// membership of this list is the only way a result can draw its heart filled. Not shown in the
 /// "saved in" chip, though: the thumbs-up already says it (the UI filters it out there).
 pub(crate) const LIKED_MUSIC_ID: &str = "VLLM";
-/// When the index was last crawled, as unix seconds. `_v2`: the key changed when Liked Music joined
-/// the index, so an install with a fresh stamp re-crawled once instead of showing hearts empty for
-/// another six hours.
-pub(crate) const PLAYLIST_INDEX_STAMP: &str = "playlist_index_synced_at_v2";
+/// When the index was last crawled, as unix seconds. The key changes when the crawl starts
+/// collecting something new (`_v2`: Liked Music, `_v3`: creation dates), so an install with a fresh
+/// stamp re-crawls once instead of going without it for another six hours.
+pub(crate) const PLAYLIST_INDEX_STAMP: &str = "playlist_index_synced_at_v3";
 /// The library playlists the last crawl found this account can't edit (saved from someone else),
 /// as a JSON array of ids. The add-to-playlist picker leaves them out (#651).
 pub(crate) const PLAYLIST_INDEX_READONLY: &str = "playlist_index_readonly";
@@ -2064,6 +2064,13 @@ pub(crate) const PLAYLIST_INDEX_MAX_PAGES: usize = 50;
 #[tauri::command]
 pub fn playlist_index(state: St<'_>) -> std::collections::HashMap<String, Vec<String>> {
     state.db.playlist_memberships()
+}
+
+/// browseId → when the playlist was created, unix seconds, for the sidebar's sort. Filled by the
+/// same crawl as the index above, and like it read straight from SQLite.
+#[tauri::command]
+pub fn playlist_dates(state: St<'_>) -> std::collections::HashMap<String, i64> {
+    state.db.playlist_dates()
 }
 
 /// Rebuild that index by walking the playlists you own, then answer with it.
@@ -2122,15 +2129,21 @@ pub async fn sync_playlist_index(
             readonly.push(item.id);
             continue;
         }
+        let mut oldest = page.items.iter().filter_map(|song| song.added_at).min();
         let mut video_ids: Vec<String> = page.items.into_iter().map(|song| song.video_id).collect();
         let mut token = page.continuation;
         for _ in 0..PLAYLIST_INDEX_MAX_PAGES {
             let Some(next) = token.take() else { break };
             let Ok(more) = state.it.playlist_continuation(client, &next).await else { break };
+            oldest = oldest.into_iter().chain(more.items.iter().filter_map(|s| s.added_at)).min();
             video_ids.extend(more.items.into_iter().map(|song| song.video_id));
             token = more.continuation;
         }
         state.db.set_playlist_tracks(&item.id, &video_ids);
+        // Liked Music was never created, it comes with the account.
+        if let Some(at) = oldest.filter(|_| item.id != LIKED_MUSIC_ID) {
+            state.db.note_playlist_created(&item.id, at);
+        }
         indexed.push(item.id);
     }
     state.db.retain_playlists(&indexed);
@@ -2275,7 +2288,9 @@ pub async fn create_playlist(
         return Ok(format!("{LOCAL_PLAYLIST_PREFIX}{id}"));
     }
     let client = require_login(&state)?;
-    state.it.create_playlist(client, &title).await.map_err(|e| e.to_string())
+    let id = state.it.create_playlist(client, &title).await.map_err(|e| e.to_string())?;
+    state.db.note_playlist_created(&format!("VL{}", id.trim_start_matches("VL")), now_secs());
+    Ok(id)
 }
 
 /// Open a playlist you own to collaborators, or close it again. Opening answers a fresh invite

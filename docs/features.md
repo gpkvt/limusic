@@ -35,6 +35,7 @@
 - Sign in, with several accounts at once
 - Playlists, likes, saved albums and artists, uploads
 - Create, edit and reorder playlists
+- Search playlist titles right in the sidebar, and sort them by last played or date created. YouTube doesn't share creation dates, so a playlist not made in this app goes by when its oldest track was added; playlists with no known date come last
 - History in YouTube Music's own day buckets
 - Listening stats, counted on your device
 - Search that previews as you type

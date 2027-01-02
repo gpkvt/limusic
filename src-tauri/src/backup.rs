@@ -60,7 +60,7 @@ const INTERNAL_KEYS: [&str; 11] = [
     "import_cooldown_until",
     "import_search_budget",
     "playlist_index_readonly",
-    "playlist_index_synced_at_v2",
+    "playlist_index_synced_at_v3",
     "live_video",
     "queue_json",
     "queue_index",

@@ -1,5 +1,5 @@
 # Load-time imports of limusic-app.exe on Windows (dumpbin /DEPENDENTS), checked by
-# scripts/check-windows-imports.ps1 in windows-release.yml and checks.yml. One DLL per line,
+# scripts/check-windows-imports.ps1 in windows-release.yml. One DLL per line,
 # compared case-insensitively; '#' starts a comment.
 #
 # Taken from the 1.3.0-rc.4 release, built with the tauri CLI (STATIC_VCRUNTIME=true, so the VC

@@ -1,7 +1,5 @@
 <script lang="ts">
 	import { page } from '$app/state';
-	import { onMount } from 'svelte';
-	import { invoke } from '@tauri-apps/api/core';
 	import { goto } from '$app/navigation';
 	import { scale } from 'svelte/transition';
 	import { flip } from 'svelte/animate';
@@ -26,13 +24,17 @@
 		VolumeHighIcon,
 		PlayIcon,
 		PauseIcon,
-		DiscordIcon
+		DiscordIcon,
+		Cancel01Icon,
+		Sorting01Icon
 	} from '@hugeicons/core-free-icons';
 	import LogoMark from './LogoMark.svelte';
 	import LimusicLoader from './LimusicLoader.svelte';
 	import { playItem } from '$lib/browse';
 	import { toggleMode } from 'mode-watcher';
 	import { Button } from '$lib/components/ui/button';
+	import { Input } from '$lib/components/ui/input';
+	import * as Select from '$lib/components/ui/select';
 	import { DISCORD_URL, ON_REPEAT_ID, isLocalPlaylist, openExternal, togglePause, type BrowseItem } from '$lib/api';
 	import { thumb } from '$lib/thumb';
 	import PlaylistMenu from './PlaylistMenu.svelte';
@@ -40,12 +42,22 @@
 		library,
 		personal,
 		playback,
+		playlistDates,
 		ui,
 		openNewPlaylist,
 		toggleSidebar,
 		toast
 	} from '$lib/player.svelte';
-	import { mergeSaved, orderLibrary, sidebarVisible } from '$lib/personal';
+	import {
+		filterTitles,
+		mergeSaved,
+		orderLibrary,
+		parseSidebarSort,
+		SIDEBAR_SORTS,
+		sidebarVisible,
+		type SidebarSort
+	} from '$lib/personal';
+	import { setWebPref } from '$lib/webprefs';
 	import { t } from '$lib/i18n.svelte';
 	import { imp } from '$lib/import.svelte';
 
@@ -58,57 +70,41 @@
 	const isActive = (href: string) =>
 		href === '/' ? page.url.pathname === '/' : page.url.pathname.startsWith(href);
 
-	// Use the same real reachability probe as reconnect.ts, not just the adapter state.
-	// Only the sidebar owns this timer; it stops when the sidebar is unmounted.
-	let reachable = $state<boolean | null>(null);
-	onMount(() => {
-		let disposed = false;
-		let probing = false;
-		let revision = 0;
-		async function check() {
-			if (probing || disposed) return;
-			probing = true;
-			const request = revision;
-			try {
-				const up = await invoke<boolean>('network_reachable');
-				if (!disposed && request === revision) reachable = up;
-			} catch {
-				// An IPC failure is not proof of an Internet outage.
-			} finally {
-				probing = false;
-				if (!disposed && request !== revision) void check();
-			}
+	const SORT_KEY = 'sidebar_sort';
+	function storedSort(): string | null {
+		try {
+			return localStorage.getItem(SORT_KEY);
+		} catch {
+			return null; // a blocked store reads as nothing chosen yet: the default
 		}
-		function offline() {
-			revision++;
-			reachable = false;
-		}
-		function online() {
-			revision++;
-			void check();
-		}
-		window.addEventListener('offline', offline);
-		window.addEventListener('online', online);
-		window.addEventListener('focus', check);
-		if (!navigator.onLine) reachable = false;
-		void check();
-		const timer = setInterval(check, 30_000);
-		return () => {
-			disposed = true;
-			clearInterval(timer);
-			window.removeEventListener('offline', offline);
-			window.removeEventListener('online', online);
-			window.removeEventListener('focus', check);
-		};
+	}
+	let sort = $state<SidebarSort>(parseSidebarSort(storedSort()));
+	const sortLabels = $derived<Record<SidebarSort, string>>({
+		played: t('library.sort_played'),
+		created_desc: t('library.sort_created_desc'),
+		created_asc: t('library.sort_created_asc')
 	});
+	function chooseSort(v: string) {
+		sort = parseSidebarSort(v);
+		try {
+			setWebPref(SORT_KEY, sort);
+		} catch {
+			/* a full or disabled store only means the choice lasts until restart */
+		}
+	}
 
-	// Pinned first (in pin order), then everything else by last played. Derived here rather than in
+	// Pinned first (in pin order), then everything else by the sort picked below. Derived here rather than in
 	// the shared `library` store so the Library page keeps YouTube's own ordering. Playlists saved
 	// on this machine sit in the same list: signed out they are the only ones there.
+	// `local:` titles are left out (`sidebarVisible`); the Library page still has them.
 	const playlists = $derived(
-		orderLibrary(mergeSaved(personal, library.items, 'playlist'), personal)
-			.filter((item) => sidebarVisible(item, reachable))
+		orderLibrary(mergeSaved(personal, library.items, 'playlist'), personal, sort, playlistDates.map)
+			.filter(sidebarVisible)
 	);
+	// The search box over the list. Not remembered: it starts empty on every launch.
+	let query = $state('');
+	let searchBox = $state<HTMLInputElement | null>(null);
+	const shown = $derived(filterTitles(playlists, query));
 	// The playlist the queue is playing from (#646), like Spotify's library: its title in the accent
 	// colour, and a speaker while it plays. Not once autoplay has moved on to a radio past its end.
 	const playingFrom = $derived.by(() => {
@@ -129,12 +125,13 @@
 			starting = null;
 		}
 	}
-	// A playlist that starts playing moves to the top (rows go by last played): slid there, not
-	// cut. The same 200 ms as the queue's and Shortcuts' reorders.
+	// A playlist that starts playing moves to the top (rows go by last played unless another sort is
+	// picked): slid there, not cut. The same 200 ms as the queue's and Shortcuts' reorders.
 	const reducedMotion = new MediaQuery('(prefers-reduced-motion: reduce)');
-	const slide = $derived(reducedMotion.current ? 0 : 200);
+	// Not while searching, where every key pressed would set the rows moving.
+	const slide = $derived(reducedMotion.current || query ? 0 : 200);
 	// How many of the leading rows are pinned — a rule under the last one explains the split.
-	const pinnedCount = $derived(playlists.filter((p) => personal.pins.includes(p.id)).length);
+	const pinnedCount = $derived(shown.filter((p) => personal.pins.includes(p.id)).length);
 
 	// YTM's library subtitle is "Owner • 20 tracks" and the rail is too narrow for both, so keep the
 	// count and drop the rest. Subtitles without a number (albums: "Album • Artist") stay whole.
@@ -319,11 +316,68 @@
 		<Button variant="outline" size="sm" class="mb-2 w-full gap-2" onclick={() => openNewPlaylist()}>
 			<HugeiconsIcon icon={Add01Icon} class="h-4 w-4" /> {t('nav.new_playlist')}
 		</Button>
+		{#if playlists.length > 1 || query}
+			<div class="mb-2 flex items-center gap-1">
+				<div class="relative min-w-0 flex-1">
+					<HugeiconsIcon
+						icon={Search01Icon}
+						class="pointer-events-none absolute inset-y-0 left-2.5 my-auto h-3.5 w-3.5 text-muted-foreground"
+					/>
+					<Input
+						bind:ref={searchBox}
+						bind:value={query}
+						placeholder={t('library.search_playlists')}
+						aria-label={t('library.search_playlists')}
+						autocomplete="off"
+						spellcheck={false}
+						class="h-8 px-8 text-xs md:text-xs"
+						onkeydown={(e) => {
+							// The first Escape empties the box; the next one is for whatever else listens.
+							if (e.key !== 'Escape' || !query) return;
+							e.preventDefault();
+							e.stopPropagation();
+							query = '';
+						}}
+					/>
+					{#if query}
+						<button
+							type="button"
+							class="absolute inset-y-0 right-1.5 my-auto flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-foreground"
+							aria-label={t('a11y.clear_search')}
+							onclick={() => {
+								query = '';
+								searchBox?.focus();
+							}}
+						>
+							<HugeiconsIcon icon={Cancel01Icon} class="h-3.5 w-3.5" />
+						</button>
+					{/if}
+				</div>
+				<Select.Root type="single" value={sort} onValueChange={chooseSort}>
+					<!-- The icon alone: the trigger's own chevron is dropped, there is no room for words. -->
+					<Select.Trigger
+						size="sm"
+						class="w-8 shrink-0 justify-center px-0 [&>svg:last-child]:hidden {sort === 'played'
+							? 'text-muted-foreground'
+							: 'text-primary'}"
+						title="{t('library.sort_playlists')}: {sortLabels[sort]}"
+						aria-label="{t('library.sort_playlists')}: {sortLabels[sort]}"
+					>
+						<HugeiconsIcon icon={Sorting01Icon} class="size-3.5" />
+					</Select.Trigger>
+					<Select.Content align="end">
+						{#each SIDEBAR_SORTS as s (s)}
+							<Select.Item value={s} label={sortLabels[s]}>{sortLabels[s]}</Select.Item>
+						{/each}
+					</Select.Content>
+				</Select.Root>
+			</div>
+		{/if}
 		<!-- `relative z-0` gives the list its own stacking context, which keeps its scrollbar on
 		     screen. Without it, the ⋯ button fading in on a hovered row blanks the thumb on WebKitGTK
 		     for as long as the fade runs (#420, same bug as #343). -->
 		<div class="min-h-0 flex-1 overflow-y-auto relative z-0">
-			{#each playlists as pl, i (pl.id)}
+			{#each shown as pl, i (pl.id)}
 				{@const current = playingFrom === pl.id}
 				<!-- One element per row: `animate:flip` takes the only child of a keyed each. -->
 				<div animate:flip={{ duration: slide, easing: cubicOut }}>
@@ -437,6 +491,8 @@
 			{:else}
 				{#if library.loading}
 					<p class="px-3 py-1.5 text-xs text-muted-foreground">{t('common.loading')}</p>
+				{:else if query.trim()}
+					<p class="px-3 py-1.5 text-xs text-muted-foreground">{t('common.nothing_matches')}</p>
 				{/if}
 			{/each}
 		</div>

@@ -226,6 +226,12 @@ impl Db {
                 PRIMARY KEY (playlist_id, video_id)
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS playlist_track_video ON playlist_track(video_id);
+            -- When each of the account's playlists was created, as near as it can be known: see
+            -- `note_playlist_created`. Playlists on this machine keep their own `created_at`.
+            CREATE TABLE IF NOT EXISTS playlist_created (
+                playlist_id TEXT PRIMARY KEY,
+                created_at  INTEGER NOT NULL
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS accounts (
                 id                     TEXT PRIMARY KEY,
                 session_cookie         TEXT NOT NULL,
@@ -1349,6 +1355,37 @@ impl Db {
     pub fn forget_playlist(&self, playlist_id: &str) {
         let conn = self.0.lock().unwrap();
         let _ = conn.execute("DELETE FROM playlist_track WHERE playlist_id = ?1", [playlist_id]);
+        let _ = conn.execute("DELETE FROM playlist_created WHERE playlist_id = ?1", [playlist_id]);
+    }
+
+    /// YouTube never says when a playlist was made. One made in this app is stamped as it happens;
+    /// for the rest the crawl passes when the oldest track still in it was added. Only ever moves
+    /// back, so removing that track later doesn't make the playlist look newer.
+    pub fn note_playlist_created(&self, playlist_id: &str, at: i64) {
+        let conn = self.0.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT INTO playlist_created(playlist_id, created_at) VALUES(?1, ?2)
+             ON CONFLICT(playlist_id) DO UPDATE SET created_at = MIN(created_at, excluded.created_at)",
+            rusqlite::params![playlist_id, at],
+        );
+    }
+
+    /// browseId → when it was created, unix seconds, the playlists on this machine included. One
+    /// with no known date (someone else's, or nothing ever added to it) is left out.
+    pub fn playlist_dates(&self) -> std::collections::HashMap<String, i64> {
+        let conn = self.0.lock().unwrap();
+        let sql = format!(
+            "SELECT playlist_id, created_at FROM playlist_created UNION ALL \
+             SELECT '{}' || id, created_at FROM local_playlists",
+            crate::state::LOCAL_PLAYLIST_PREFIX
+        );
+        let mut out = std::collections::HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))) {
+                out.extend(rows.flatten());
+            }
+        }
+        out
     }
 
     /// Drop every playlist the crawl no longer saw: deleted, unsaved, or no longer owned. An
@@ -1398,6 +1435,7 @@ impl Db {
     pub fn clear_playlist_index(&self) {
         let conn = self.0.lock().unwrap();
         let _ = conn.execute("DELETE FROM playlist_track", []);
+        let _ = conn.execute("DELETE FROM playlist_created", []);
     }
 
     // --- playlists on this machine (issue #251) -----------------------------------------------
@@ -2346,6 +2384,30 @@ mod tests {
         assert_eq!(d.playlist_memberships().keys().collect::<Vec<_>>(), vec!["c"]);
         d.retain_playlists(&[]);
         assert!(d.playlist_memberships().is_empty());
+    }
+
+    #[test]
+    fn playlist_dates_only_move_back_and_follow_the_account() {
+        let d = db();
+        let local = d.create_local_playlist("Road trip", 10).unwrap();
+        let key = format!("{}{local}", crate::state::LOCAL_PLAYLIST_PREFIX);
+        d.note_playlist_created("VL1", 200);
+        d.note_playlist_created("VL1", 300); // its oldest track was removed since
+        assert_eq!(d.playlist_dates()["VL1"], 200);
+        d.note_playlist_created("VL1", 100);
+        d.note_playlist_created("VL2", 400);
+        assert_eq!(d.playlist_dates()["VL1"], 100);
+        assert_eq!(d.playlist_dates()[&key], 10);
+
+        // A playlist made here can be missing from YouTube's library for a while: the crawl's
+        // prune must not lose its date.
+        d.retain_playlists(&["VL1".into()]);
+        assert_eq!(d.playlist_dates()["VL2"], 400);
+
+        d.forget_playlist("VL2");
+        assert!(!d.playlist_dates().contains_key("VL2"));
+        d.clear_playlist_index();
+        assert_eq!(d.playlist_dates().into_iter().collect::<Vec<_>>(), [(key, 10)]);
     }
 
     #[test]

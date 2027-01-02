@@ -42,8 +42,9 @@ if [ "$(id -u)" -eq 0 ]; then
   exit 1
 fi
 
+# The last form is a per-repository host alias from ~/.ssh/config.
 case "$(git remote get-url origin)" in
-  git@github.com:gpkvt/limusic|git@github.com:gpkvt/limusic.git|https://github.com/gpkvt/limusic|https://github.com/gpkvt/limusic.git|ssh://git@github.com/gpkvt/limusic.git|ssh://git@github.com/gpkvt/limusic)
+  git@github.com:gpkvt/limusic|git@github.com:gpkvt/limusic.git|https://github.com/gpkvt/limusic|https://github.com/gpkvt/limusic.git|ssh://git@github.com/gpkvt/limusic.git|ssh://git@github.com/gpkvt/limusic|git@github.com-gpkvt.limusic:gpkvt/limusic.git)
     ;;
   *)
     echo "origin must point to gpkvt/limusic; refusing to update a different repository." >&2

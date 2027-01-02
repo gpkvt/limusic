@@ -1712,6 +1712,7 @@ pub fn run() {
             commands::get_playlist_more,
             commands::get_playlist_suggestions,
             commands::playlist_index,
+            commands::playlist_dates,
             commands::sync_playlist_index,
             commands::play_counts,
             commands::listening_stats,
