@@ -28,7 +28,10 @@ auto-merges the platform file over the base for the current OS.
 From the repository root, with the documented build dependencies and Tauri CLI already installed:
 
 ```sh
+# Clear the terminal, update the fork, build if needed, install and restart (same as make install):
 make
+# Build and install without stopping the running app:
+make replace
 # Build only, without modifying the installed image:
 make appimage
 # Reuse a verified current AppImage or build, then stop and relaunch the installed desktop:
@@ -45,17 +48,17 @@ make update
 make APPIMAGE_DEST="$HOME/.local/opt/limusic/limusic.AppImage" CARGO_TARGET_DIR="$HOME/.cache/limusic-fork-build/target"
 ```
 
-The default target installs frontend dependencies from the lockfile, builds the UI, builds only the
+`make replace` installs frontend dependencies from the lockfile, builds the UI, builds only the
 unsigned AppImage, and runs the existing AppDir repair script. Only after successful packaging
 does it atomically replace the AppImage used by the running Limusic instance (or the default
 `~/.local/opt/limusic/limusic.AppImage` if no instance is found). The previous executable is saved
 as `limusic.AppImage.previous` beside the installation. Multiple running installation paths require
-an explicit destination. Existing desktop entries and user data are unchanged. The default target does not stop the running process; quit via the tray and reopen to use the replacement.
-`make restart` checks the saved build fingerprint and artifact SHA-256, reuses a matching successful
-build, or builds and repairs a new image first. Old builds without a verification record and
-bundle-only retries are not automatically trusted as current. It then sends SIGTERM only to matching
-Limusic desktop processes owned by the current user, waits up to 15 seconds, atomically installs the
-replacement, and launches it in the current desktop session. If the desktop does not stop, installation
+an explicit destination. Existing desktop entries and user data are unchanged. It does not stop the running process; quit via the tray and reopen to use the replacement.
+The default target, `make install` and `make restart` check the saved build fingerprint and artifact SHA-256, reuse a matching successful
+build, or build and repair a new image first. Old builds without a verification record and
+bundle-only retries are not automatically trusted as current. They then send SIGTERM only to matching
+Limusic desktop processes owned by the current user, wait up to 15 seconds, atomically install the
+replacement, and launch it in the current desktop session. If the desktop does not stop, installation
 is aborted rather than forcing SIGKILL. The independent autonomous DLNA worker is excluded. Launch
 output is appended to `$XDG_CACHE_HOME/limusic/local-restart.log` (default `~/.cache/limusic/`). An existing native
 speaker queue or independent relay is not intentionally stopped by the build/install script.
