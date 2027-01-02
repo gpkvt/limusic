@@ -9,6 +9,7 @@ import { t, type TranslationKey } from './i18n.svelte';
 import {
 	auth,
 	library,
+	loadPlaylistDates,
 	refreshLocalPlaylists,
 	refreshView,
 	startRadio,
@@ -163,7 +164,9 @@ function landed(s: api.ImportSnapshot) {
 			title: r.name,
 			subtitle: owner ? `${owner} • ${r.added} tracks` : undefined
 		}));
-	if (fresh.length) library.items = [...fresh, ...library.items];
+	if (!fresh.length) return;
+	library.items = [...fresh, ...library.items];
+	loadPlaylistDates();
 }
 
 // An update has nothing to review: it says what changed and puts itself away. One the background

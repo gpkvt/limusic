@@ -568,6 +568,7 @@ export async function createLibraryPlaylist(title: string, local: boolean): Prom
 	const subtitle = auth.account?.name ? `${auth.account.name} \u2022 0 tracks` : undefined;
 	const item: BrowseItem = { kind: 'playlist', id: browseId, title, subtitle };
 	library.items = [item, ...library.items];
+	loadPlaylistDates();
 	return item;
 }
 
@@ -586,6 +587,19 @@ export async function refreshLocalPlaylists(): Promise<void> {
 	const rest = library.items.filter((i) => !api.isLocalPlaylist(i.id));
 	const at = rest[0]?.id === api.ON_REPEAT_ID ? 1 : 0;
 	library.items = [...rest.slice(0, at), ...local, ...rest.slice(at)];
+	loadPlaylistDates();
+}
+
+/** When each playlist was created (`api.playlistDates`), for the sidebar's sort. */
+export const playlistDates = $state({ map: {} as Record<string, number> });
+
+/** One SQLite read, so it simply runs again after anything that could have added a playlist. */
+export async function loadPlaylistDates(): Promise<void> {
+	try {
+		playlistDates.map = await api.playlistDates();
+	} catch {
+		// Keep what there is: an undated playlist only sorts last.
+	}
 }
 
 /** Optimistically apply an edit to a library playlist's row (sidebar + Library grid), so a rename
@@ -685,10 +699,12 @@ export async function loadSavedIndex() {
 		.playlistIndex()
 		.then(apply)
 		.catch(() => {});
+	await loadPlaylistDates();
 	await api
 		.syncPlaylistIndex()
 		.then(apply)
 		.catch(() => {});
+	await loadPlaylistDates();
 	await applyReadOnly();
 }
 
