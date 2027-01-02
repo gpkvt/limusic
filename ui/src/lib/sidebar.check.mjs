@@ -22,7 +22,11 @@ function ok(cond, what) {
 
 const rows = source.match(/const playlists = \$derived\(([\s\S]*?)\n\t\);/)?.[1] ?? '';
 ok(/\.filter\(sidebarVisible\)/.test(rows), 'the sidebar no longer hides `local:` playlists');
-ok(/\{#each playlists as /.test(source), 'the sidebar no longer draws the filtered list');
+ok(
+	/const shown = \$derived\(filterTitles\(playlists, query\)\)/.test(source),
+	'the sidebar search no longer runs over the filtered list'
+);
+ok(/\{#each shown as /.test(source), 'the sidebar no longer draws the filtered list');
 ok(!/\{#each [^}]*library\.items/.test(source), 'the sidebar draws unfiltered library rows');
 
 console.log('ok');

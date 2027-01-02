@@ -339,6 +339,17 @@ export function sidebarVisible(item: BrowseItem): boolean {
 	return !/^local:/i.test(item.title);
 }
 
+/** The sidebar's search box: every word of `query` has to be in the title, in any order and case.
+ *  The list keeps its order (pins first), and an empty query keeps all of it. */
+export function filterTitles(items: BrowseItem[], query: string): BrowseItem[] {
+	const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+	if (!terms.length) return items;
+	return items.filter((i) => {
+		const title = i.title.toLowerCase();
+		return terms.every((term) => title.includes(term));
+	});
+}
+
 export function togglePin(p: Personal, id: string): 'pinned' | 'unpinned' | 'full' {
 	if (p.pins.includes(id)) {
 		p.pins = p.pins.filter((x) => x !== id);
@@ -349,12 +360,31 @@ export function togglePin(p: Personal, id: string): 'pinned' | 'unpinned' | 'ful
 	return 'pinned';
 }
 
+export const SIDEBAR_SORTS = ['played', 'created_desc', 'created_asc'] as const;
+export type SidebarSort = (typeof SIDEBAR_SORTS)[number];
+
+/** A stored choice, or the default for anything this build doesn't know. */
+export const parseSidebarSort = (v: string | null): SidebarSort =>
+	SIDEBAR_SORTS.find((s) => s === v) ?? 'played';
+
 /**
  * Pinned first in pin order, then everything else by last played (ties and never-played items keep
- * the backend's order). Pinned ids are resolved through the live list and excluded from the tail,
+ * the backend's order), or by the day it was created: `created` is browseId → unix seconds, and one
+ * without a known date comes last in either direction, by last played. Pinned ids are resolved through the live list and excluded from the tail,
  * so a playlist can never appear twice and a pin left over from a deleted playlist just vanishes.
  */
-export function orderLibrary(items: BrowseItem[], p: Personal): BrowseItem[] {
+export function orderLibrary(
+	items: BrowseItem[],
+	p: Personal,
+	sort: SidebarSort = 'played',
+	created: Record<string, number> = {}
+): BrowseItem[] {
+	const byCreated = (a: string, b: string) => {
+		if (sort === 'played') return 0;
+		const [x, y] = [created[a], created[b]];
+		if (x === undefined || y === undefined) return Number(x === undefined) - Number(y === undefined);
+		return sort === 'created_desc' ? y - x : x - y;
+	};
 	const byId = new Map(items.map((i) => [i.id, i]));
 	const pinned = p.pins.map((id) => byId.get(id)).filter((i): i is BrowseItem => !!i);
 	const pinnedIds = new Set(pinned.map((i) => i.id));
@@ -363,7 +393,9 @@ export function orderLibrary(items: BrowseItem[], p: Personal): BrowseItem[] {
 		.filter(({ item }) => !pinnedIds.has(item.id))
 		.sort(
 			(a, b) =>
-				(p.recent[b.item.id]?.at ?? 0) - (p.recent[a.item.id]?.at ?? 0) || a.index - b.index
+				byCreated(a.item.id, b.item.id) ||
+				(p.recent[b.item.id]?.at ?? 0) - (p.recent[a.item.id]?.at ?? 0) ||
+				a.index - b.index
 		)
 		.map(({ item }) => item);
 	return [...pinned, ...rest];

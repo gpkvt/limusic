@@ -915,6 +915,9 @@ export const getPlaylistSuggestions = (playlistId: string, token?: string) =>
  * answers instantly and is empty until `syncPlaylistIndex` has filled it in at least once.
  */
 export const playlistIndex = () => invoke<Record<string, string[]>>('playlist_index');
+/** browseId → when the playlist was created, unix seconds. YouTube doesn't say, so for a playlist
+ *  not made in this app it is when its oldest track was added. Without one: no date is known. */
+export const playlistDates = () => invoke<Record<string, number>>('playlist_dates');
 /**
  * Re-walk your own playlists and answer with the rebuilt map. Skips the crawl while the stored one
  * is still inside its window, so calling this on every launch is cheap.

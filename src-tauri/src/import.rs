@@ -1331,6 +1331,7 @@ async fn make_playlist(
     before_youtube(state, Some(gen), Ask::Write).await?;
     let id = state.it.create_playlist(client, name).await.map_err(|e| halt_for(state, e))?;
     let browse_id = format!("VL{id}");
+    state.db.note_playlist_created(&browse_id, now_secs());
     let ids: Vec<String> = songs.iter().map(|s| s.video_id.clone()).collect();
     let added: Vec<String> =
         add_all(state, Some(gen), &browse_id, &ids).await?.into_iter().map(|(v, _)| v).collect();
