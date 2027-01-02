@@ -25,3 +25,13 @@ echo "=== PULL ==="
 git pull --ff-only
 echo "=== DONE ==="
 ```
+
+## Default repository configuration
+
+Every repository of gpkvt follows these defaults. If this one does not, tell gpkvt and offer to fix it.
+
+- It must use the MIT license or a GNU license (GPL, LGPL or AGPL), with the full text in `LICENSE` and the same license in the package metadata. Ask gpkvt before you choose or change a license.
+- It must have a `README.md` and should have a `docs/` directory.
+- It must have the usual files in the root directory: `.gitignore`, `Makefile`, `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `SUPPORT.md`, `AUTHORS.md`, `ACCESSIBILITY.md` and `AI_USAGE.md`.
+- The default branch, `master`, must be protected: changes only through pull requests, no force-pushes and no deletion. Ask gpkvt before you change the protection.
+- Pull request branches must be deleted after the merge. Keep "Automatically delete head branches" turned on.
